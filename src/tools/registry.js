@@ -12,6 +12,7 @@ import { createDiagnosticsTools } from "./diagnostics.js";
 import { createFilesystemTools } from "./filesystem.js";
 import { createWindowsGuiTools } from "./gui-windows.js";
 import { createPortProxyTools } from "./port-proxy.js";
+import { createOpenVikingTools } from "./openviking.js";
 import { createSystemTools } from "./system.js";
 
 const WIN_ONLY_TOOLS = new Set([
@@ -32,6 +33,14 @@ const AGENT_TOOLS = new Set([
   "agent_dispatch",
   "agent_result",
   "agent_notify",
+]);
+
+const OPENVIKING_TOOLS = new Set([
+  "ov_find",
+  "ov_search",
+  "ov_read",
+  "ov_list",
+  "ov_remember",
 ]);
 
 function stripControlPinFromSchema(schema) {
@@ -57,9 +66,10 @@ export function createToolRegistry({ config, auth, audit, agentHub, portProxy, o
   const cuaTools = createDesktopCuaTools({ config, auth });
   const agentTools = createAgentTools({ config, auth, agentHub });
   const proxyTools = createPortProxyTools({ config, auth, portProxy });
+  const openVikingTools = createOpenVikingTools({ config, auth });
 
   const byName = new Map();
-  for (const tool of [...systemTools, ...diagTools, ...fsTools, ...guiTools, ...cuaTools, ...agentTools, ...proxyTools]) {
+  for (const tool of [...systemTools, ...diagTools, ...fsTools, ...guiTools, ...cuaTools, ...agentTools, ...proxyTools, ...openVikingTools]) {
     byName.set(tool.name, tool);
   }
 
@@ -95,6 +105,11 @@ export function createToolRegistry({ config, auth, audit, agentHub, portProxy, o
     "agent_dispatch",
     "agent_result",
     "agent_notify",
+    "ov_find",
+    "ov_search",
+    "ov_read",
+    "ov_list",
+    "ov_remember",
   ];
 
   const orderedTools = orderedNames.map((name) => {
@@ -106,8 +121,9 @@ export function createToolRegistry({ config, auth, audit, agentHub, portProxy, o
   const descriptors = orderedTools.map(({ handler: _handler, ...descriptor }) => descriptor);
   const descriptorCache = new Map();
 
-  function isToolVisibleOnPlatform(name, platform, allowAgents) {
+  function isToolVisibleOnPlatform(name, platform, allowAgents, allowOpenViking) {
     if (!allowAgents && AGENT_TOOLS.has(name)) return false;
+    if (!allowOpenViking && OPENVIKING_TOOLS.has(name)) return false;
     if (platform === "win32" && MAC_ONLY_TOOLS.has(name)) return false;
     if (platform !== "win32" && WIN_ONLY_TOOLS.has(name)) return false;
     if (platform !== "darwin" && MAC_ONLY_TOOLS.has(name)) return false;
@@ -117,6 +133,7 @@ export function createToolRegistry({ config, auth, audit, agentHub, portProxy, o
   function descriptorsFor(authContext) {
     const platform = config.state.platform;
     const allowAgents = config.state.allowAgents !== false;
+    const allowOpenViking = config.state.openVikingEnabled !== false;
     const isOAuth = Boolean(authContext?.kind === "oauth" && config.getCapabilities().oauth);
     const showPin = Boolean(
       authContext?.kind !== "secret-key" &&
@@ -124,12 +141,12 @@ export function createToolRegistry({ config, auth, audit, agentHub, portProxy, o
         (config.state.controlPin || config.state.requireOAuthApprovalPin)
     );
 
-    const cacheKey = `${platform}|${allowAgents ? 1 : 0}|${isOAuth ? 1 : 0}|${showPin ? 1 : 0}`;
+    const cacheKey = `${platform}|${allowAgents ? 1 : 0}|${allowOpenViking ? 1 : 0}|${isOAuth ? 1 : 0}|${showPin ? 1 : 0}`;
     const hit = descriptorCache.get(cacheKey);
     if (hit) return hit;
 
     const filtered = descriptors
-      .filter((d) => isToolVisibleOnPlatform(d.name, platform, allowAgents))
+      .filter((d) => isToolVisibleOnPlatform(d.name, platform, allowAgents, allowOpenViking))
       .map((descriptor) => {
         const inputSchema = showPin ? descriptor.inputSchema : stripControlPinFromSchema(descriptor.inputSchema);
         if (isOAuth) {

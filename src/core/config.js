@@ -122,7 +122,7 @@ const DEFAULT_SAFE_EXECUTABLES = [
 export function childEnvironment(baseEnv = process.env) {
   const env = { ...(baseEnv || process.env) };
   for (const key of Object.keys(env)) {
-    if (/^(SECRET_KEY|LOCAL_CONTROL_PIN|MCP_GUIDE_FILE|DOTENV_CONFIG_PATH|ELECTRON_RUN_AS_NODE|NODE_CHANNEL_FD|NODE_CHANNEL_SERIALIZATION_MODE)$/i.test(key)) delete env[key];
+    if (/^(SECRET_KEY|LOCAL_CONTROL_PIN|OPENVIKING_API_KEY|MCP_GUIDE_FILE|DOTENV_CONFIG_PATH|ELECTRON_RUN_AS_NODE|NODE_CHANNEL_FD|NODE_CHANNEL_SERIALIZATION_MODE)$/i.test(key)) delete env[key];
   }
   return env;
 }
@@ -271,6 +271,14 @@ export function createRuntimeConfig({ cwd = process.cwd(), env = process.env, co
     allowAppleScript: (env.ALLOW_APPLESCRIPT ?? (platform === "darwin" ? "1" : "0")) === "1",
     allowGui: env.ALLOW_GUI === "1",
     allowAgents: (env.ALLOW_AGENTS ?? "1") === "1",
+    openVikingEnabled: (env.OPENVIKING_ENABLED ?? "1") !== "0",
+    openVikingUrl: String(env.OPENVIKING_URL ?? "http://127.0.0.1:1933/mcp").trim() || "http://127.0.0.1:1933/mcp",
+    openVikingApiKey: String(env.OPENVIKING_API_KEY ?? "").trim(),
+    openVikingConfPath: expandHome(String(env.OPENVIKING_CONF_PATH ?? "").trim()),
+    openVikingAccount: String(env.OPENVIKING_ACCOUNT ?? "webcodex").trim() || "webcodex",
+    openVikingUser: String(env.OPENVIKING_USER ?? "ysdmh").trim() || "ysdmh",
+    openVikingLockSpace: (env.OPENVIKING_LOCK_SPACE ?? "1") !== "0",
+    openVikingTimeoutMs: Number(env.OPENVIKING_TIMEOUT_MS ?? 30000),
     controlPin: String(env.LOCAL_CONTROL_PIN ?? ""),
     requireOAuthApprovalPin: env.OAUTH_REQUIRE_APPROVAL_PIN === "1",
     oauthTokenTtlSeconds: Number(env.OAUTH_TOKEN_TTL_SECONDS ?? 2592000),
@@ -316,6 +324,14 @@ export function createRuntimeConfig({ cwd = process.cwd(), env = process.env, co
       state.allowAppleScript = (pick("ALLOW_APPLESCRIPT") ?? (platform === "darwin" ? "1" : "0")) === "1";
       state.allowGui = pick("ALLOW_GUI") === "1";
       state.allowAgents = (pick("ALLOW_AGENTS") ?? "1") === "1";
+      state.openVikingEnabled = (pick("OPENVIKING_ENABLED") ?? "1") !== "0";
+      state.openVikingUrl = String(pick("OPENVIKING_URL") ?? "http://127.0.0.1:1933/mcp").trim() || "http://127.0.0.1:1933/mcp";
+      state.openVikingApiKey = String(pick("OPENVIKING_API_KEY") ?? "").trim();
+      state.openVikingConfPath = expandHome(String(pick("OPENVIKING_CONF_PATH") ?? "").trim());
+      state.openVikingAccount = String(pick("OPENVIKING_ACCOUNT") ?? "webcodex").trim() || "webcodex";
+      state.openVikingUser = String(pick("OPENVIKING_USER") ?? "ysdmh").trim() || "ysdmh";
+      state.openVikingLockSpace = (pick("OPENVIKING_LOCK_SPACE") ?? "1") !== "0";
+      state.openVikingTimeoutMs = Number(pick("OPENVIKING_TIMEOUT_MS") ?? 30000);
       state.controlPin = String(pick("LOCAL_CONTROL_PIN") ?? "");
       state.requireOAuthApprovalPin = pick("OAUTH_REQUIRE_APPROVAL_PIN") === "1";
       state.publicMcpUrl = String(pick("PUBLIC_MCP_URL") ?? "").trim();
@@ -386,6 +402,7 @@ export function createRuntimeConfig({ cwd = process.cwd(), env = process.env, co
       appleScript: state.allowAppleScript,
       gui: state.allowGui,
       agents: state.allowAgents,
+      openViking: Boolean(state.openVikingEnabled),
       powerShell: platform === "win32",
       readToolsRequireAuth: state.connectionMode !== "local",
       oauth: state.connectionMode !== "local" && !state.quickTunnel,
