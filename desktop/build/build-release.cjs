@@ -7,9 +7,12 @@ const rceditMod = require("rcedit");
 const { buildWindowsIcon } = require("./build-ico.cjs");
 const { ensureMsiAssets } = require("./build-msi-assets.cjs");
 const {
+  buildBundledPackageManifest,
+  copyPackagedMetaFiles,
   ensureCloudflaredBinary,
   ensureCuaDriverBinaries,
   ensureEverythingBinary,
+  ensureReleaseTsfunnelBinary,
   resolveWindowsOpenSsh,
 } = require("./release-bins.cjs");
 
@@ -37,7 +40,7 @@ const WIX_UNINSTALL_SEQUENCE_ITEM =
   '<Custom Action="cleanupOnUninstall" After="InstallInitialize"><![CDATA[REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE]]></Custom>';
 
 const WIX_CLOSE_APP_CUSTOM_ACTION =
-  '<CustomAction Id="closeRunningApp" Directory="APPLICATIONFOLDER" ExeCommand="powershell.exe -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -Command &quot;$raw=&apos;[APPLICATIONFOLDER]&apos;.Trim(); if(-not $raw -or $raw -match &apos;^\[.*\]$&apos;){$la=[Environment]::GetFolderPath(&apos;LocalApplicationData&apos;); if($la){$raw=Join-Path $la &apos;Programs\LocalMCP&apos;}}; if($raw){$d=$raw.TrimEnd(&apos;\&apos;).ToLowerInvariant()+&apos;\&apos;; foreach($n in @(&apos;LocalMCP&apos;,&apos;cloudflared&apos;,&apos;frpc&apos;,&apos;Everything&apos;,&apos;cua-driver&apos;,&apos;node&apos;)){Get-Process -Name $n -ErrorAction SilentlyContinue|ForEach-Object{$p=&apos;&apos;;try{$p=[string]$_.Path}catch{};if($p -and $p.ToLowerInvariant().StartsWith($d)){Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue}}}}; Start-Sleep -Milliseconds 600&quot;" Execute="immediate" Impersonate="yes" Return="ignore"/>';
+  '<CustomAction Id="closeRunningApp" Directory="APPLICATIONFOLDER" ExeCommand="powershell.exe -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -Command &quot;$raw=&apos;[APPLICATIONFOLDER]&apos;.Trim(); if(-not $raw -or $raw -match &apos;^\[.*\]$&apos;){$la=[Environment]::GetFolderPath(&apos;LocalApplicationData&apos;); if($la){$raw=Join-Path $la &apos;Programs\LocalMCP&apos;}}; if($raw){$d=$raw.TrimEnd(&apos;\&apos;).ToLowerInvariant()+&apos;\&apos;; foreach($n in @(&apos;LocalMCP&apos;,&apos;cloudflared&apos;,&apos;frpc&apos;,&apos;localmcp-tsfunnel&apos;,&apos;Everything&apos;,&apos;cua-driver&apos;,&apos;node&apos;)){Get-Process -Name $n -ErrorAction SilentlyContinue|ForEach-Object{$p=&apos;&apos;;try{$p=[string]$_.Path}catch{};if($p -and $p.ToLowerInvariant().StartsWith($d)){Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue}}}}; Start-Sleep -Milliseconds 600&quot;" Execute="immediate" Impersonate="yes" Return="ignore"/>';
 
 const WIX_CLOSE_APP_SEQUENCE_ITEM =
   '<Custom Action="closeRunningApp" Before="InstallValidate">1</Custom>';
@@ -265,7 +268,7 @@ function buildAndEmbedLocalizedMsiTransforms({ baseMsiPath, savedWxsPath, appOut
       execFileSync(
         candleExe,
         ["-arch", "x64", `-dappDir=${appOutDir}`, "-out", locObjPath, locWxsPath],
-        { cwd: workDir, stdio: "inherit" }
+        { cwd: workDir, stdio: "inherit", windowsHide: true }
       );
       execFileSync(
         lightExe,
@@ -285,7 +288,7 @@ function buildAndEmbedLocalizedMsiTransforms({ baseMsiPath, savedWxsPath, appOut
           cabCacheDir,
           locObjPath,
         ],
-        { cwd: workDir, stdio: "inherit" }
+        { cwd: workDir, stdio: "inherit", windowsHide: true }
       );
       transformSpecs.push(`${loc.lcid}=${locMsiPath}`);
     }
@@ -306,7 +309,7 @@ function buildAndEmbedLocalizedMsiTransforms({ baseMsiPath, savedWxsPath, appOut
         "-TransformsSpec",
         transformSpecs.join(";"),
       ],
-      { cwd: ROOT_DIR, stdio: "inherit" }
+      { cwd: ROOT_DIR, stdio: "inherit", windowsHide: true }
     );
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
@@ -358,6 +361,7 @@ async function buildBaseUnpacked(targetDir, { portable, icoPath }) {
       cwd: ROOT_DIR,
       stdio: "inherit",
       env: process.env,
+      windowsHide: true,
     });
   }
   if (!fs.existsSync(electronExeSrc)) {
@@ -405,28 +409,14 @@ async function buildBaseUnpacked(targetDir, { portable, icoPath }) {
   const appResDir = path.join(targetDir, "resources", "app");
   fs.mkdirSync(path.join(appResDir, "desktop"), { recursive: true });
 
-  const rootPkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, "package.json"), "utf8"));
-  const prodPkg = {
-    name: "local-mcp",
-    productName: DISPLAY_NAME,
-    version: PKG_VERSION,
-    license: rootPkg.license || "Apache-2.0",
-    type: "module",
-    main: "desktop/main.cjs",
-    dependencies: { ...rootPkg.dependencies },
-  };
-  delete prodPkg.dependencies.cloudflared;
+  const { prodPkg } = buildBundledPackageManifest({ rootDir: ROOT_DIR, productName: DISPLAY_NAME });
   fs.writeFileSync(path.join(appResDir, "package.json"), JSON.stringify(prodPkg, null, 2), "utf8");
-  for (const legalFile of ["LICENSE", "NOTICE"]) {
-    const legalSrc = path.join(ROOT_DIR, legalFile);
-    if (fs.existsSync(legalSrc)) {
-      fs.copyFileSync(legalSrc, path.join(appResDir, legalFile));
-    }
-  }
+  copyPackagedMetaFiles(ROOT_DIR, appResDir);
 
   for (const rel of [
     "desktop/main.cjs",
     "desktop/device-icon.cjs",
+    "desktop/mac-menu.cjs",
     "desktop/hot-updater.cjs",
     "desktop/migration.cjs",
     "desktop/perf-profile.cjs",
@@ -434,6 +424,7 @@ async function buildBaseUnpacked(targetDir, { portable, icoPath }) {
     "desktop/runtime-manager.cjs",
     "desktop/tunnel-subdomain.cjs",
     "desktop/frp-helper.cjs",
+    "desktop/tsfunnel-helper.cjs",
     "desktop/icon-gen.cjs",
     "desktop/win-uninstall-cleanup.ps1",
   ]) {
@@ -449,6 +440,7 @@ async function buildBaseUnpacked(targetDir, { portable, icoPath }) {
   execSync("npm install --omit=dev --prefer-offline --ignore-scripts --no-audit --no-fund", {
     cwd: appResDir,
     stdio: "inherit",
+    windowsHide: true,
   });
   const pruned = pruneNodeModules(path.join(appResDir, "node_modules"));
   console.log(`[release] Pruned ${pruned.removedFiles} non-runtime files and ${pruned.removedDirs} dirs from node_modules.`);
@@ -458,6 +450,9 @@ async function buildBaseUnpacked(targetDir, { portable, icoPath }) {
 
   const cfSrc = await ensureCloudflaredBinary({ rootDir: ROOT_DIR, platform: "win32", arch: "x64" });
   copyFileChecked(cfSrc, path.join(binDir, "cloudflared.exe"));
+
+  const tsfSrc = await ensureReleaseTsfunnelBinary({ rootDir: ROOT_DIR, platform: "win32", arch: "x64" });
+  copyFileChecked(tsfSrc, path.join(binDir, "localmcp-tsfunnel.exe"));
 
   const sshInfo = resolveWindowsOpenSsh();
   if (sshInfo) {
@@ -502,8 +497,9 @@ async function main() {
 
   const skipSetup = process.argv.includes("--portable-only");
 
-  console.log("[release] Building renderer UI and Windows icon...");
-  execSync("npm run desktop:ui", { cwd: ROOT_DIR, stdio: "inherit" });
+  console.log("[release] Building renderer UI, Web UI bundle, and Windows icon...");
+  execSync("npm run desktop:ui", { cwd: ROOT_DIR, stdio: "inherit", windowsHide: true });
+  execSync("npm run ui:web", { cwd: ROOT_DIR, stdio: "inherit", windowsHide: true });
   const icoPath = buildWindowsIcon();
 
   fs.mkdirSync(RELEASE_DIR, { recursive: true });
@@ -521,7 +517,7 @@ async function main() {
     execFileSync(
       "7z",
       ["a", "-tzip", "-mmt=on", "-mx=5", "-mcu=on", portableZip, path.basename(portableDir)],
-      { cwd: RELEASE_DIR, stdio: "inherit" }
+      { cwd: RELEASE_DIR, stdio: "inherit", windowsHide: true }
     );
     zippedWith7z = true;
   } catch {
@@ -538,6 +534,7 @@ async function main() {
       ],
       {
         stdio: "inherit",
+        windowsHide: true,
         env: {
           ...process.env,
           ZIP_SRC: portableDir,
@@ -625,6 +622,7 @@ async function main() {
     execSync(`"${ebBin}" --win msi --x64 --publish never --prepackaged "${portableDir}" --config "${ebConfigPath}"`, {
       cwd: ROOT_DIR,
       stdio: "inherit",
+      windowsHide: true,
     });
 
     buildAndEmbedLocalizedMsiTransforms({

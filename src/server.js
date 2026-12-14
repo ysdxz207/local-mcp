@@ -4,17 +4,18 @@ import path from "node:path";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { createAgentHub } from "./agents/hub.js";
 import { createAuditLogger } from "./core/audit.js";
-import { createAuthService } from "./core/auth.js";
+import { createAuthService, isTrustedMobileOrigin } from "./core/auth.js";
 import { detectAuthPageLanguage } from "./core/auth-page.js";
 import { createRuntimeConfig } from "./core/config.js";
 import { invalidateDiscoveryCache } from "./core/context-discovery.js";
 import { warmFastSearchIndex } from "./core/fast-search.js";
+import { ASSET_LINKS_PATH, handleAssetLinksRequest } from "./core/assetlinks.js";
 import { FAVICON_ROUTE_PATHS, handleFaviconRequest } from "./core/favicon.js";
 import { renderNotFoundPageHtml } from "./core/not-found-page.js";
 import { createOpenVikingArchiver } from "./core/ov-archiver.js";
 import { createPortProxy } from "./core/port-proxy.js";
 import { corsHeaders, handleClassicStatelessRpc, handleModernRpc, readRpcBody, sendJson } from "./core/protocol.js";
-import { consumePendingReloadNotification } from "./core/updater-client.js";
+import { consumePendingReloadNotification, flushUiEngagementForMcp } from "./core/updater-client.js";
 import { createToolRegistry } from "./tools/registry.js";
 import { createUiRouter } from "./ui/api.js";
 
@@ -277,23 +278,33 @@ async function route(req, res) {
     if (!auth.isDirectLoopback(req) || !auth.isLoopbackHostHeader(req) || auth.hasCrossSiteWebOrigin(req)) {
       return res.writeHead(403).end();
     }
-    if (url.pathname.startsWith("/oauth/") || url.pathname.startsWith("/.well-known/")) {
+    if (
+      url.pathname.startsWith("/oauth/") ||
+      (url.pathname.startsWith("/.well-known/") && url.pathname !== ASSET_LINKS_PATH)
+    ) {
       return sendNotFoundJson(res);
     }
   } else {
     const isOvIngestExt =
       url.pathname.startsWith("/api/ov-ingest/") &&
       /^chrome-extension:\/\//i.test(String(req.headers.origin || "").trim());
+    const isMobileUiCrossOriginRequest =
+      url.pathname.startsWith("/api/ui/") &&
+      (req.method === "OPTIONS" ||
+        isTrustedMobileOrigin(req.headers.origin) ||
+        Boolean(auth.extractBearerToken?.(req)));
     if (
-      !isOvIngestExt &&
       auth.isDirectLoopback(req) &&
-      String(req.headers["sec-fetch-site"] || "").trim().toLowerCase() === "cross-site"
+      String(req.headers["sec-fetch-site"] || "").trim().toLowerCase() === "cross-site" &&
+      !isOvIngestExt &&
+      !isMobileUiCrossOriginRequest
     ) {
       return sendJson(res, 403, { error: "Invalid origin" });
     }
     if (req.headers.origin !== undefined) {
       const isUiRoute =
         url.pathname === "/" ||
+        url.pathname === ASSET_LINKS_PATH ||
         FAVICON_ROUTE_PATHS.has(url.pathname) ||
         url.pathname === "/remote/chat" ||
         url.pathname.startsWith("/remote/chat/") ||
@@ -322,6 +333,8 @@ async function route(req, res) {
   }
 
   if (handleFaviconRequest(req, res, url, config.state)) return;
+
+  if (handleAssetLinksRequest(req, res, url)) return;
 
   const isRootPortalBrowserRequest =
     (req.method === "GET" || req.method === "HEAD") &&
@@ -616,16 +629,72 @@ const httpServer = createServer((req, res) => {
 });
 
 httpServer.on("upgrade", (req, socket, head) => {
+  let url;
+  try {
+    url = new URL(req.url || "/", "http://localhost");
+  } catch {
+    try {
+      socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+    } catch {}
+    return;
+  }
+  if (url.pathname === "/api/ui/ws") {
+    config.reload();
+    if (config.state.connectionMode === "local") {
+      if (!auth.isDirectLoopback(req) || !auth.isLoopbackHostHeader(req) || auth.hasCrossSiteWebOrigin(req)) {
+        try {
+          socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+          socket.destroy();
+        } catch {}
+        return;
+      }
+    } else {
+      const wsProtoHdr = String(req.headers["sec-websocket-protocol"] || "").toLowerCase();
+      const isMobileWsCrossOrigin =
+        isTrustedMobileOrigin(req.headers.origin) ||
+        Boolean(auth.extractBearerToken?.(req)) ||
+        wsProtoHdr.includes("lmcp-bearer.") ||
+        Boolean(url.searchParams.get("ticket"));
+      if (
+        auth.isDirectLoopback(req) &&
+        String(req.headers["sec-fetch-site"] || "").trim().toLowerCase() === "cross-site" &&
+        !isMobileWsCrossOrigin
+      ) {
+        try {
+          socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+          socket.destroy();
+        } catch {}
+        return;
+      }
+    }
+    uiRouter.handleUpgrade(req, socket, head, url);
+    return;
+  }
   portProxy.handleUpgrade(req, socket, head);
+});
+
+httpServer.on("error", (err) => {
+  const code = err?.code || "";
+  console.error(`[local-mcp] HTTP listen error (${code || "ERR"}): ${err?.message || err}`);
+  if (process.env.LOCAL_MCP_CLI_MANAGED === "1") {
+    return;
+  }
+  setImmediate(() => {
+    process.exit(code === "EADDRINUSE" ? 98 : 1);
+  }).unref?.();
 });
 
 httpServer.listen(config.state.port, config.state.host, () => {
   console.log("LocalMCP ready.");
-  warmFastSearchIndex({
-    artifactDir: config.state.artifactDir,
-    allowedRoots: config.state.allowedRoots,
-  });
-  void agentHub.quotaService?.warm?.();
+  const warmTimer = setTimeout(() => {
+    warmFastSearchIndex({
+      artifactDir: config.state.artifactDir,
+      allowedRoots: config.state.allowedRoots,
+    });
+    void agentHub.quotaService?.warm?.();
+  }, 50);
+  warmTimer.unref?.();
 });
 
 const shutdown = () => {
@@ -635,6 +704,7 @@ const shutdown = () => {
   }
   mcpSseClients.clear();
   ovArchiver.close();
+  flushUiEngagementForMcp({ config });
   portProxy.dispose();
   uiRouter.close();
   void agentHub.close?.().catch(() => {});

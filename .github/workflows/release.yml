@@ -78,8 +78,10 @@ jobs:
         with:
           node-version: "24"
           cache: npm
-      - name: Install runtime dependencies
-        run: npm ci --omit=dev --ignore-scripts
+      - name: Install dependencies (for Web UI bundle & checks)
+        run: npm ci --ignore-scripts
+      - name: Build Web UI bundle
+        run: npm run ui:web
       - name: Check syntax & version consistency
         run: npm run check
       - name: Prepare CLI package
@@ -127,9 +129,10 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build UI, check syntax, and run unit tests
+      - name: Build UI, Web bundle, check syntax, and run unit tests
         run: |
           npm run desktop:ui
+          npm run ui:web
           npm run check
           npm test
 
@@ -205,6 +208,7 @@ jobs:
           Copy-Item $zipPath -Destination "release-out/"
           Copy-Item $setupPath -Destination "release-out/LocalMCP-win-x64.msi"
           Copy-Item $zipPath -Destination "release-out/LocalMCP-win-x64-portable.zip"
+          node scripts/pack-app-delta.mjs --app-dir (Join-Path $unpackedDir "resources\app") --out-dir "release-out"
           $hashes = Get-FileHash "release-out/*" -Algorithm SHA256
           $hashes | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } | Set-Content "release-out/SHA256SUMS-win.txt" -Encoding UTF8
           Get-Content "release-out/SHA256SUMS-win.txt"
@@ -238,9 +242,10 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build UI, check syntax, and run unit tests
+      - name: Build UI, Web bundle, check syntax, and run unit tests
         run: |
           npm run desktop:ui
+          npm run ui:web
           npm run check
           npm test
 

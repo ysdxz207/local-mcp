@@ -5,6 +5,7 @@ import { platformLabel } from "./config.js";
 import { resolveRuntimeLocale } from "../ui/copy.js";
 import { resolveActiveShellInfo } from "./shell-resolve.js";
 import { TOOL_CATALOG, resolveCatalogSkillDir } from "./tool-catalog.js";
+import { scanAgentEcosystem } from "../agents/ecosystem-discovery.js";
 
 const SKILLS_CACHE_TTL_MS = 5000;
 const skillsCache = new Map();
@@ -16,11 +17,33 @@ export function invalidateDiscoveryCache() {
 }
 
 export function getStandardSkillCandidates(homedir = os.homedir()) {
-  return TOOL_CATALOG.map((entry) => ({
+  const candidates = TOOL_CATALOG.map((entry) => ({
     id: entry.id,
     label: entry.label,
     dir: resolveCatalogSkillDir(entry, homedir),
   }));
+  const seenDirs = new Set(
+    candidates.map((c) => (process.platform === "win32" ? path.resolve(c.dir).toLowerCase() : path.resolve(c.dir)))
+  );
+  const usedIds = new Set(candidates.map((c) => c.id));
+  try {
+    const eco = scanAgentEcosystem({ home: homedir });
+    for (const sk of eco.dynamicSkills || []) {
+      const resolved = path.resolve(sk.dir);
+      const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+      if (seenDirs.has(key)) continue;
+      seenDirs.add(key);
+      let candId = sk.engine;
+      let idx = 2;
+      while (usedIds.has(candId)) {
+        candId = `${sk.engine}-${idx}`;
+        idx += 1;
+      }
+      usedIds.add(candId);
+      candidates.push({ id: candId, label: sk.label, dir: sk.dir });
+    }
+  } catch {}
+  return candidates;
 }
 
 function meshPointsToPrimary(dir, primary) {
@@ -500,10 +523,10 @@ export function buildDefaultHints(platform = process.platform, localePref = "aut
   const locale = resolveRuntimeLocale(localePref);
   const editHint =
     locale === "en"
-      ? "Prefer edit_file or apply_patch over full-file write_file overwrites; use search_files for indexed filename lookup and read_file offset/limit for large files."
+      ? "Prefer edit_file or apply_patch over full-file write_file overwrites; use search_files for indexed lookup (skips worktrees/node_modules/build/caches by default; pass filterDirs: false to disable) and read_file offset/limit for large files."
       : locale === "ja"
-      ? "既存ファイルの変更には edit_file または apply_patch を優先し、search_files と read_file (offset/limit) を活用してください。"
-      : "改代码优先用 edit_file 或 apply_patch；找文件用 search_files 毫秒索引，读大文件用 read_file 分页。";
+      ? "既存ファイルの変更には edit_file または apply_patch を優先し、search_files（既定で worktrees/node_modules/build 等を除外、filterDirs: false で解除）と read_file (offset/limit) を活用してください。"
+      : "改代码优先用 edit_file 或 apply_patch；找文件用 search_files 毫秒索引（默认过滤 worktrees/node_modules/build 等大目录，传 filterDirs: false 可关闭），读大文件用 read_file 分页。";
 
   if (isWindowsPowerShellActive(platform, shellInfo)) {
     return [editHint, ...buildWindowsPowerShellRules(locale, shellInfo.shellVersion)];
@@ -769,7 +792,14 @@ export function buildServerInstructions({ config, guideRawOverride } = {}) {
     lines.push("", `User guide (${guide.path}): empty.`);
   }
 
-  lines.push("", "Default working practices:", ...defaults.map((d) => `- ${d}`));
+  const instrLocale = resolveRuntimeLocale(config.state.uiLanguage || "auto");
+  const sessionPreviewHint =
+    instrLocale === "en"
+      ? "When agent_dispatch / agent_result returns a key-free sessionUrl (or build one from localmcp_info / agent_list sessionUrlTemplate + { engine, sessionId }), share it so the user can open Remote Workbench live."
+      : instrLocale === "ja"
+      ? "agent_dispatch / agent_result が返すキー不要の sessionUrl（または localmcp_info / agent_list の sessionUrlTemplate と { engine, sessionId } による連結URL）を共有すると、ユーザーはリモートワークベンチで即座にライブ確認できます。"
+      : "拿到 agent_dispatch / agent_result 返回的无密钥 sessionUrl（或用 localmcp_info / agent_list 的 sessionUrlTemplate 拼接 { engine, sessionId }）时，可直接发给用户打开远程工作台实时预览或接管。";
+  lines.push("", "Default working practices:", ...defaults.map((d) => `- ${d}`), `- ${sessionPreviewHint}`);
 
   if (skills.skills.length > 0) {
     const preview =

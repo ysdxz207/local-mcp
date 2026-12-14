@@ -1,27 +1,41 @@
 import { execFile } from "node:child_process";
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createReadStream, readFileSync } from "node:fs";
-import { chmod, lstat, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 
 import {
+  isTrustedMobileOrigin,
+  signUiSessionToken,
+  UI_SESSION_RENEW_INTERVAL_MS,
+  UI_SESSION_TTL_MS,
+  UI_SESSION_TTL_SECONDS,
+  verifyUiSessionToken,
+} from "../core/auth.js";
+import {
+  analyzeAuthInput,
   detectAuthPageLanguage,
-  extractCredentialFromInput,
+  getAuthSessionLinkHint,
   renderAuthPageHtml,
 } from "../core/auth-page.js";
 import { discoverLocalSkills } from "../core/context-discovery.js";
 import { isPathInside } from "../core/config.js";
 import { renderPortalPageHtml } from "../core/portal-page.js";
 import { corsHeaders } from "../core/protocol.js";
-import { getUnifiedUpdateStatus } from "../core/updater-client.js";
+import { getUnifiedUpdateStatus, recordUiActivityForMcp } from "../core/updater-client.js";
+import { acceptWebSocketUpgrade } from "../core/ws-server.js";
 import {
   createAttachmentStore,
   isSafeInlinePreviewMime,
   MAX_ATTACHMENT_BYTES,
 } from "./attachments.js";
+import {
+  buildWorkflowPresetInstruction,
+  parseSlashPresetCommand,
+} from "../agents/workflow-presets.js";
 import { getUiCopy } from "./copy.js";
 import {
   AMBIGUOUS_MPEG_TS_EXTS,
@@ -40,12 +54,25 @@ import { createSessionController } from "./sessions.js";
 import { DEFAULT_DETAIL_PAGE_LIMIT } from "./sessions/io-cache.js";
 import { createShellManager } from "./shell-manager.js";
 import { createUiStaticAssets, UI_STATIC_ASSET_DEFS } from "./static-assets.js";
+import { DEFAULT_BROWSER_ICE_SERVERS, WebRtcPeerManager } from "./webrtc/peer-session.js";
 import { parseSessionFilterValues } from "./ui-db.js";
 
 const UI_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(UI_DIR, "public");
+const PUBLIC_DIST_DIR = path.join(UI_DIR, "public-dist");
 const COOKIE_NAME = "lmcp_ui_sess";
-const COOKIE_TTL_SECONDS = 30 * 24 * 3600;
+const COOKIE_TTL_SECONDS = UI_SESSION_TTL_SECONDS;
+const RENEWED_TOKEN_HEADER = "X-LocalMCP-Renewed-Token";
+const TOKEN_EXPIRES_HEADER = "X-LocalMCP-Token-Expires-At";
+const WS_SUBPROTOCOL_UI = "lmcp-ui-v1";
+const WS_SUBPROTOCOL_BEARER_PREFIX = "lmcp-bearer.";
+const WS_TICKET_TTL_MS = 60 * 1000;
+const MAX_WS_TICKETS = 256;
+const UI_CORS_ALLOW_METHODS = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
+const UI_CORS_ALLOW_HEADERS =
+  "Content-Type, Authorization, Accept, X-LocalMCP-Client, X-Session-Id, X-Attachment-Name, X-Workspace-Cwd, x-secret-key, X-Peer-Token";
+const UI_CORS_EXPOSE_HEADERS =
+  "X-LocalMCP-Renewed-Token, X-LocalMCP-Token-Expires-At, X-Original-Size, X-Original-Type, X-Preview-Format, X-Preview-Size, X-Preview-Width, X-Preview-Height, X-Original-Width, X-Original-Height, X-Cache-Status";
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const LOGIN_MAX_FAILURES = 8;
 const MAX_TEXT_PREVIEW_BYTES = 512 * 1024;
@@ -65,11 +92,15 @@ function mergeVaryHeader(existingVary, token) {
 export function sendJson(res, statusCode, payload, extraHeaders = {}, req = res?.req) {
   const jsonBuf = Buffer.from(JSON.stringify(payload), "utf8");
   const acceptEnc = String(req?.headers?.["accept-encoding"] || "");
+  const managedUiHeaders = res?._lmcpUiCorsManaged ? res._lmcpUiHeaders || {} : null;
   const headers = {
-    ...corsHeaders(),
+    ...(managedUiHeaders ? managedUiHeaders : corsHeaders()),
     "content-type": "application/json; charset=utf-8",
     ...extraHeaders,
   };
+  if (managedUiHeaders?.Vary && extraHeaders?.Vary && managedUiHeaders.Vary !== extraHeaders.Vary) {
+    headers.Vary = mergeVaryHeader(managedUiHeaders.Vary, extraHeaders.Vary);
+  }
   if (req?.method !== "HEAD" && jsonBuf.length > GZIP_MIN_BYTES && /\bgzip\b/i.test(acceptEnc)) {
     const gz = zlib.gzipSync(jsonBuf, { level: 6 });
     const varyKey = Object.keys(headers).find((k) => k.toLowerCase() === "vary") || "Vary";
@@ -239,6 +270,99 @@ const SECURITY_HEADERS = {
   "Cache-Control": "no-cache",
 };
 
+const MAX_WORKSPACE_DELETE_BATCH = 200;
+
+function normalizePathForCompare(rawPath) {
+  let clean = path.resolve(String(rawPath || ""));
+  const root = path.parse(clean).root;
+  while (clean.length > root.length && (clean.endsWith("/") || clean.endsWith("\\"))) {
+    clean = clean.slice(0, -1);
+  }
+  return process.platform === "win32" ? clean.toLowerCase() : clean;
+}
+
+async function resolveNormalizedComparePath(targetPath) {
+  const resolved = path.resolve(String(targetPath || ""));
+  try {
+    return normalizePathForCompare(await realpath(resolved));
+  } catch {
+    const parent = path.dirname(resolved);
+    try {
+      const realParent = await realpath(parent);
+      return normalizePathForCompare(path.join(realParent, path.basename(resolved)));
+    } catch {
+      return normalizePathForCompare(resolved);
+    }
+  }
+}
+
+function isSameOrSubPath(parentNorm, childNorm) {
+  if (!parentNorm || !childNorm) return false;
+  if (parentNorm === childNorm) return true;
+  const rel = path.relative(parentNorm, childNorm);
+  return Boolean(rel && rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function validateWorkspaceEntryRelName(rawName, kind) {
+  if (typeof rawName !== "string") {
+    return { ok: false, error: "Invalid name" };
+  }
+  let cleaned = rawName.trim().replace(/\\/g, "/");
+  if (kind === "dir") {
+    cleaned = cleaned.replace(/\/+$/, "");
+  }
+  if (!cleaned || cleaned.startsWith("/") || /^[A-Za-z]:/.test(cleaned) || /[\x00-\x1f]/.test(cleaned)) {
+    return { ok: false, error: "Invalid name or path" };
+  }
+  const segments = cleaned.split("/");
+  if (segments.length === 0 || segments.length > 24) {
+    return { ok: false, error: "Invalid path depth" };
+  }
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === ".." || seg.length > 255) {
+      return { ok: false, error: "Invalid path segment" };
+    }
+    if (seg === ".env" || seg.startsWith(".env.")) {
+      return { ok: false, error: "Managing .env files here is not allowed" };
+    }
+    if (process.platform === "win32" && /[<>:"|?*]/.test(seg)) {
+      return { ok: false, error: "Name contains characters not allowed on Windows" };
+    }
+  }
+  return { ok: true, relPath: segments.join("/"), segments };
+}
+
+async function assertSafeWorkspaceDeleteTarget(targetPath, rootDir, config) {
+  const rootNorm = await resolveNormalizedComparePath(rootDir);
+  const targetNorm = normalizePathForCompare(targetPath);
+  const parsedRoot = normalizePathForCompare(path.parse(targetNorm).root);
+  if (targetNorm === parsedRoot) {
+    throw new Error("Refusing to delete filesystem root.");
+  }
+  const homeNorm = await resolveNormalizedComparePath(os.homedir());
+  if (targetNorm === homeNorm) {
+    throw new Error("Refusing to delete user home directory.");
+  }
+  if (targetNorm === rootNorm) {
+    throw new Error("Refusing to delete workspace root directory.");
+  }
+  if (!isSameOrSubPath(rootNorm, targetNorm)) {
+    throw new Error("Target escapes workspace root.");
+  }
+  const roots = Array.isArray(config?.state?.allowedRoots) ? config.state.allowedRoots : [];
+  for (const r of roots) {
+    const allowedNorm = await resolveNormalizedComparePath(r);
+    if (targetNorm === allowedNorm) {
+      throw new Error("Refusing to delete authorized root directory.");
+    }
+  }
+  const baseName = path.basename(targetPath);
+  if (baseName === ".env" || baseName.startsWith(".env.")) {
+    throw new Error("Refusing to delete .env file via workspace explorer.");
+  }
+  return targetNorm;
+}
+
 function buildSessionListQuery(searchParams) {
   const engineFilters = parseSessionFilterValues(searchParams.getAll("engine"), { splitComma: true });
   const projectFilters = parseSessionFilterValues(searchParams.getAll("project"), { splitComma: false });
@@ -269,15 +393,44 @@ export function createUiRouter({
   imgCacheDir,
   attachmentsDir,
   publicDir = PUBLIC_DIR,
+  publicDistDir,
   uiDir = UI_DIR,
+  webrtc = {},
+  now = () => Date.now(),
+  resolvePeerCredential = null,
 }) {
   const loginFailures = new Map();
+  const wsTickets = new Map();
   const sseClients = new Map();
+  const wsClients = new Map();
+  const wsClientsById = new Map();
+  const sseClientsById = new Map();
+  const browserIceServers = Array.isArray(webrtc?.browserIceServers)
+    ? webrtc.browserIceServers
+    : webrtc?.enableStun === false
+    ? []
+    : DEFAULT_BROWSER_ICE_SERVERS;
+  const webrtcMgr = new WebRtcPeerManager({
+    maxPeersPerClient: webrtc?.maxPeersPerClient ?? 2,
+    maxTotalPeers: webrtc?.maxTotalPeers ?? 32,
+    stunServers: webrtc?.stunServers,
+    enableIpv6: webrtc?.enableIpv6 ?? true,
+    enableStun: webrtc?.enableStun ?? true,
+    stunTimeoutMs: webrtc?.stunTimeoutMs ?? 1500,
+    handshakeTimeoutMs: webrtc?.handshakeTimeoutMs ?? 12_000,
+    idleTimeoutMs: webrtc?.idleTimeoutMs ?? 45_000,
+  });
   const sessionCtl = createSessionController({ config, agentHub, homeDir, dbPath });
   const sessionStream = createSessionStreamManager({ sessionCtl });
   const shellMgr = createShellManager({ config });
   const imgCache = createImagePreviewCache({ homeDir, cacheDir: imgCacheDir });
-  const staticAssets = createUiStaticAssets({ publicDir, uiDir });
+  const resolvedDistDir =
+    publicDistDir !== undefined
+      ? publicDistDir
+      : path.resolve(publicDir) === path.resolve(PUBLIC_DIR)
+      ? PUBLIC_DIST_DIR
+      : "";
+  const staticAssets = createUiStaticAssets({ publicDir, publicDistDir: resolvedDistDir, uiDir });
   const attachmentStore = createAttachmentStore({
     homeDir,
     attachmentsDir,
@@ -316,29 +469,217 @@ export function createUiRouter({
   }
   let lastSeenSecretKey = String(config.state.secretKey || "");
 
+  function normalizeLiveClientId(rawId) {
+    const clean = String(rawId || "").trim();
+    return /^[A-Za-z0-9_-]{8,96}$/.test(clean) ? clean : randomUUID();
+  }
+
+  function detachP2pFromMeta(meta, { closePeer = false, reason = "downgraded", notifyWs = false } = {}) {
+    if (!meta) return;
+    const oldPeer = meta.p2pPeer;
+    const wasP2p = meta.activeTransport === "p2p" || Boolean(oldPeer);
+    meta.activeTransport = meta.kind;
+    meta.p2pPeer = null;
+    meta.p2pRouteKind = "";
+    if (closePeer && oldPeer) {
+      try {
+        oldPeer.close(reason);
+      } catch {}
+    }
+    if (notifyWs && wasP2p && meta.kind === "ws" && meta.transport && !meta.transport.closed) {
+      try {
+        meta.transport.sendJson({
+          type: "p2p_downgraded",
+          reason,
+          peerId: oldPeer?.peerId || "",
+          time: new Date().toISOString(),
+        });
+      } catch {}
+    }
+  }
+
+  function cleanupLiveClient(meta) {
+    if (!meta) return;
+    sessionStream.unsubscribe(meta);
+    detachP2pFromMeta(meta, { closePeer: true, reason: "client_closed", notifyWs: false });
+    if (meta.id) {
+      webrtcMgr.closeClientPeers(meta.id, "client_closed");
+    }
+    if (meta.kind === "ws") {
+      wsClients.delete(meta.transport);
+      if (meta.id && wsClientsById.get(meta.id) === meta) {
+        wsClientsById.delete(meta.id);
+      }
+      return;
+    }
+    sseClients.delete(meta.transport);
+    if (meta.id && sseClientsById.get(meta.id) === meta) {
+      sseClientsById.delete(meta.id);
+    }
+  }
+
+  function sendToLiveClient(meta, eventObj, prebuiltSsePayload = "", prebuiltJson = "") {
+    if (!meta) return false;
+    if (meta.activeTransport === "p2p" && meta.p2pPeer) {
+      if (meta.p2pPeer.isOpen()) {
+        const text = prebuiltJson || JSON.stringify(eventObj);
+        if (meta.p2pPeer.sendText(text)) {
+          return true;
+        }
+      }
+      // 0ms seamless downgrade to relay transport without dropping the event.
+      detachP2pFromMeta(meta, { closePeer: true, reason: "p2p_send_failed", notifyWs: true });
+    }
+    if (meta.kind === "ws") {
+      const ws = meta.transport;
+      if (!ws || ws.closed) {
+        cleanupLiveClient(meta);
+        return false;
+      }
+      const ok = prebuiltJson ? ws.sendText(prebuiltJson) : ws.sendJson(eventObj);
+      if (!ok) {
+        cleanupLiveClient(meta);
+        return false;
+      }
+      return true;
+    }
+    const res = meta.transport;
+    if (!res || res.writableEnded || res.destroyed) {
+      cleanupLiveClient(meta);
+      return false;
+    }
+    try {
+      const payload = prebuiltSsePayload || `data: ${prebuiltJson || JSON.stringify(eventObj)}\n\n`;
+      res.write(payload);
+      return true;
+    } catch {
+      cleanupLiveClient(meta);
+      return false;
+    }
+  }
+
+  function createLiveClientMeta({ kind, transport, clientId, sessionId = "", terminalId = "", workspaceCwd = "" }) {
+    const meta = {
+      id: clientId,
+      kind,
+      activeTransport: kind,
+      transport,
+      p2pPeer: null,
+      p2pRouteKind: "",
+      secretKey: String(config.state.secretKey || ""),
+      connectionMode: config.state.connectionMode,
+      sessionId: String(sessionId || "").trim(),
+      terminalId: String(terminalId || "").trim(),
+      workspaceCwd: String(workspaceCwd || "").trim(),
+      sendEvent(eventObj) {
+        return sendToLiveClient(meta, eventObj);
+      },
+    };
+    return meta;
+  }
+
+  function applyClientSubscription(meta, rawParams = {}) {
+    if (!meta || !rawParams || typeof rawParams !== "object") {
+      return { sessionId: "", terminalId: "", workspaceCwd: "" };
+    }
+    const prevSessionId = meta.sessionId;
+    const hasSession = "sessionId" in rawParams;
+    const hasTerminal = "terminalId" in rawParams;
+    const hasWorkspace = "workspaceCwd" in rawParams;
+    const sinceVersion = String(rawParams.sinceVersion ?? rawParams.version ?? "").trim();
+
+    if (hasSession) {
+      meta.sessionId = String(rawParams.sessionId || "").trim();
+    }
+    if (hasTerminal) {
+      meta.terminalId = String(rawParams.terminalId || "").trim();
+    }
+    if (hasWorkspace) {
+      meta.workspaceCwd = String(rawParams.workspaceCwd || "").trim();
+    }
+
+    if (hasSession && (meta.sessionId !== prevSessionId || rawParams.forceCatchup)) {
+      if (meta.sessionId) {
+        sessionStream.subscribe(meta, meta.sessionId, { sinceVersion });
+      } else {
+        sessionStream.unsubscribe(meta);
+      }
+    }
+
+    if (hasTerminal && meta.terminalId && rawParams.sinceShellSeq !== undefined) {
+      try {
+        const shellData = shellMgr.readOutput(meta.terminalId, Number(rawParams.sinceShellSeq || 0));
+        if (shellData && ((Array.isArray(shellData.chunks) && shellData.chunks.length > 0) || shellData.truncated)) {
+          sendToLiveClient(meta, {
+            type: "shell_output",
+            shellId: meta.terminalId,
+            seq: Number(shellData.latestSeq || 0),
+            status: shellData.shell?.status || "running",
+            chunks: shellData.chunks,
+            shell: shellData.shell,
+            truncated: Boolean(shellData.truncated),
+          });
+        }
+      } catch {}
+    }
+
+    return {
+      sessionId: meta.sessionId,
+      terminalId: meta.terminalId,
+      workspaceCwd: meta.workspaceCwd,
+    };
+  }
+
   function syncSecretRotationState() {
     const activeSecret = String(config.state.secretKey || "");
     if (activeSecret !== lastSeenSecretKey) {
       lastSeenSecretKey = activeSecret;
       loginFailures.clear();
-      revokeStaleSseClients();
+      wsTickets.clear();
+      revokeStaleLiveClients();
     }
   }
 
-  function revokeStaleSseClients() {
-    if (sseClients.size === 0) return;
+  function revokeStaleLiveClients() {
+    if (sseClients.size === 0 && wsClients.size === 0 && webrtcMgr.getActiveCount() === 0) return;
     if (config.state.connectionMode === "local") return;
     const activeSecret = String(config.state.secretKey || "");
-    for (const [clientRes, meta] of sseClients.entries()) {
+    const revokedPayload = { type: "auth_revoked", time: new Date().toISOString() };
+    const revokedJson = JSON.stringify(revokedPayload);
+    const revokedSse = `data: ${revokedJson}\n\n`;
+    for (const [clientRes, meta] of Array.from(sseClients.entries())) {
       if (meta.secretKey !== activeSecret) {
-        sseClients.delete(clientRes);
-        sessionStream.unsubscribe(clientRes);
+        cleanupLiveClient(meta);
         try {
-          clientRes.write(`data: ${JSON.stringify({ type: "auth_revoked", time: new Date().toISOString() })}\n\n`);
+          clientRes.write(revokedSse);
         } catch {}
         try {
           clientRes.end();
         } catch {}
+      }
+    }
+    for (const [ws, meta] of Array.from(wsClients.entries())) {
+      if (meta.secretKey !== activeSecret) {
+        if (meta.p2pPeer?.isOpen()) {
+          try {
+            meta.p2pPeer.sendText(revokedJson);
+          } catch {}
+        }
+        cleanupLiveClient(meta);
+        try {
+          ws.sendText(revokedJson);
+        } catch {}
+        try {
+          ws.close(1008, "auth_revoked");
+        } catch {}
+      }
+    }
+    for (const peer of Array.from(webrtcMgr.peers.values())) {
+      if (peer._secretKey && peer._secretKey !== activeSecret) {
+        try {
+          if (peer.isOpen()) peer.sendText(revokedJson);
+        } catch {}
+        peer.close("auth_revoked");
       }
     }
   }
@@ -346,7 +687,8 @@ export function createUiRouter({
   config?.onSecretRotated?.(() => {
     lastSeenSecretKey = String(config.state.secretKey || "");
     loginFailures.clear();
-    revokeStaleSseClients();
+    wsTickets.clear();
+    revokeStaleLiveClients();
   });
 
   function requestCopy(req) {
@@ -354,68 +696,626 @@ export function createUiRouter({
     return getUiCopy(config.state.uiLanguage || "auto", acceptLang);
   }
 
-  function signSessionToken(expiresAtMs) {
-    const payload = String(expiresAtMs);
-    const sig = createHmac("sha256", `lmcp-ui-session-v2:${config.state.secretKey}`)
-      .update(payload)
-      .digest("base64url");
-    return `${payload}.${sig}`;
+  function currentNowMs() {
+    const val = Number(typeof now === "function" ? now() : Date.now());
+    return Number.isFinite(val) ? val : Date.now();
   }
 
-  function verifySessionCookie(req) {
-    const cookies = parseCookies(req.headers.cookie);
-    const raw = cookies[COOKIE_NAME];
-    if (!raw || !raw.includes(".")) return false;
-    const [expStr, sig] = raw.split(".", 2);
-    const exp = Number(expStr);
-    if (!Number.isFinite(exp) || exp <= Date.now()) return false;
-    const expected = createHmac("sha256", `lmcp-ui-session-v2:${config.state.secretKey}`)
-      .update(expStr)
-      .digest("base64url");
-    return safeEqualStr(sig, expected);
+  function extractBearerHeaderToken(req) {
+    if (typeof auth?.extractBearerToken === "function") {
+      return auth.extractBearerToken(req);
+    }
+    const header = req?.headers?.authorization;
+    if (typeof header !== "string") return "";
+    const match = header.match(/^Bearer\s+(.+)$/i);
+    return match ? match[1].trim() : "";
+  }
+
+  function isMobileClientHeader(req) {
+    const client = String(req?.headers?.["x-localmcp-client"] || "").trim().toLowerCase();
+    return client === "mobile-app" || client.startsWith("mobile");
+  }
+
+  function isTrustedMobileOriginHeader(req) {
+    return isTrustedMobileOrigin(req?.headers?.origin);
+  }
+
+  function signUiSession({ nowMs = currentNowMs(), peerToken = "", peerDeviceId = "", permission = "" } = {}) {
+    return signUiSessionToken({
+      secretKey: config.state.secretKey,
+      peerToken,
+      peerDeviceId,
+      permission,
+      nowMs,
+      ttlMs: UI_SESSION_TTL_MS,
+    });
+  }
+
+  function verifyUiToken(rawToken, nowMs = currentNowMs()) {
+    return verifyUiSessionToken(rawToken, {
+      secretKey: config.state.secretKey,
+      resolvePeerCredential,
+      nowMs,
+      ttlMs: UI_SESSION_TTL_MS,
+      renewIntervalMs: UI_SESSION_RENEW_INTERVAL_MS,
+    });
+  }
+
+  function extractWsSubprotocolAuth(req) {
+    const raw = String(req?.headers?.["sec-websocket-protocol"] || "").trim();
+    if (!raw) return { token: "", selectedSubprotocol: "" };
+    const tokens = raw.split(",").map((part) => part.trim()).filter(Boolean);
+    let bearerToken = "";
+    let hasUiProto = false;
+    for (const item of tokens) {
+      if (item === WS_SUBPROTOCOL_UI) {
+        hasUiProto = true;
+      } else if (!bearerToken && item.startsWith(WS_SUBPROTOCOL_BEARER_PREFIX)) {
+        bearerToken = item.slice(WS_SUBPROTOCOL_BEARER_PREFIX.length).trim();
+      } else if (!bearerToken && item.startsWith("lmcp-auth.")) {
+        bearerToken = item.slice("lmcp-auth.".length).trim();
+      }
+    }
+    return {
+      token: bearerToken,
+      selectedSubprotocol: hasUiProto ? WS_SUBPROTOCOL_UI : "",
+    };
+  }
+
+  function pruneWsTickets(nowMs = currentNowMs()) {
+    for (const [k, entry] of wsTickets.entries()) {
+      if (!entry || entry.expiresAt <= nowMs) {
+        wsTickets.delete(k);
+      }
+    }
+    while (wsTickets.size >= MAX_WS_TICKETS) {
+      const oldest = wsTickets.keys().next().value;
+      if (!oldest) break;
+      wsTickets.delete(oldest);
+    }
+  }
+
+  function issueWsTicket(authState, nowMs = currentNowMs()) {
+    pruneWsTickets(nowMs);
+    const ticket = `lmcp_wst_${randomBytes(24).toString("base64url")}`;
+    const expiresAt = nowMs + WS_TICKET_TTL_MS;
+    wsTickets.set(ticket, {
+      secretKey: String(config.state.secretKey || ""),
+      session: authState?.session || null,
+      token: authState?.token || "",
+      expiresAt,
+    });
+    return { ticket, expiresAt };
+  }
+
+  function consumeWsTicket(rawTicket, nowMs = currentNowMs()) {
+    const clean = String(rawTicket || "").trim();
+    if (!clean) return null;
+    pruneWsTickets(nowMs);
+    const entry = wsTickets.get(clean);
+    if (!entry) return null;
+    wsTickets.delete(clean);
+    if (entry.expiresAt <= nowMs) return null;
+    if (entry.secretKey && entry.secretKey !== String(config.state.secretKey || "")) return null;
+    if (entry.token) {
+      const rechecked = verifyUiToken(entry.token, nowMs);
+      if (!rechecked) return null;
+      return { session: rechecked, token: entry.token };
+    }
+    return { session: entry.session || null, token: "" };
+  }
+
+  function buildSessionCookie(req, token) {
+    const secureAttr = isSecureRequest(req, config) ? "; Secure" : "";
+    return `${COOKIE_NAME}=${encodeURIComponent(token)}; HttpOnly; Path=/; Max-Age=${COOKIE_TTL_SECONDS}; SameSite=Lax${secureAttr}`;
+  }
+
+  function buildClearSessionCookie(req) {
+    const secureAttr = isSecureRequest(req, config) ? "; Secure" : "";
+    return `${COOKIE_NAME}=; HttpOnly; Path=/; Max-Age=0; SameSite=Lax${secureAttr}`;
+  }
+
+  function resolveUiAuth(req, url, { allowWsSubprotocol = false, allowWsTicket = false } = {}) {
+    const nowMs = currentNowMs();
+    const wsSub = allowWsSubprotocol ? extractWsSubprotocolAuth(req) : { token: "", selectedSubprotocol: "" };
+    const bearer = extractBearerHeaderToken(req);
+    if (bearer) {
+      const verifiedBearer = verifyUiToken(bearer, nowMs);
+      if (verifiedBearer) {
+        return {
+          authenticated: true,
+          via: "bearer",
+          session: verifiedBearer,
+          token: bearer,
+          isBearerLike: true,
+          selectedSubprotocol: wsSub.selectedSubprotocol,
+        };
+      }
+    }
+
+    if (allowWsSubprotocol && wsSub.token) {
+      const verifiedWsSub = verifyUiToken(wsSub.token, nowMs);
+      if (verifiedWsSub) {
+        return {
+          authenticated: true,
+          via: "ws-subprotocol",
+          session: verifiedWsSub,
+          token: wsSub.token,
+          isBearerLike: true,
+          selectedSubprotocol: wsSub.selectedSubprotocol,
+        };
+      }
+    }
+
+    if (allowWsTicket) {
+      const rawTicket = String(url?.searchParams?.get("ticket") || "").trim();
+      if (rawTicket) {
+        const consumed = consumeWsTicket(rawTicket, nowMs);
+        if (consumed) {
+          return {
+            authenticated: true,
+            via: "ws-ticket",
+            session: consumed.session,
+            token: consumed.token,
+            isBearerLike: true,
+            selectedSubprotocol: wsSub.selectedSubprotocol,
+          };
+        }
+      }
+    }
+
+    const cookies = parseCookies(req?.headers?.cookie);
+    const cookieToken = cookies[COOKIE_NAME];
+    if (cookieToken) {
+      const verifiedCookie = verifyUiToken(cookieToken, nowMs);
+      if (verifiedCookie) {
+        return {
+          authenticated: true,
+          via: "cookie",
+          session: verifiedCookie,
+          token: cookieToken,
+          isBearerLike: false,
+          selectedSubprotocol: "",
+        };
+      }
+    }
+
+    if (auth.hasValidSecretKey(req, url)) {
+      return {
+        authenticated: true,
+        via: "secret-key",
+        session: null,
+        token: "",
+        isBearerLike: Boolean(bearer),
+        selectedSubprotocol: "",
+      };
+    }
+
+    if (config.state.connectionMode === "local" && auth.isDirectLoopback(req)) {
+      return {
+        authenticated: true,
+        via: "local",
+        session: null,
+        token: "",
+        isBearerLike: false,
+        selectedSubprotocol: "",
+      };
+    }
+
+    return {
+      authenticated: false,
+      via: "none",
+      session: null,
+      token: "",
+      isBearerLike: false,
+      selectedSubprotocol: "",
+    };
+  }
+
+  function buildSlidingRenewal(req, authState, { forceSecretKeyCookie = false, includeBearerHeader = false } = {}) {
+    if (!authState?.authenticated) {
+      return { headers: {}, renewed: null };
+    }
+    const nowMs = currentNowMs();
+    const session = authState.session;
+
+    if (session) {
+      if (!session.needsRenewal) {
+        return { headers: {}, renewed: null };
+      }
+      const next = signUiSession({
+        nowMs,
+        peerToken: session.kind === "peer" ? session.peerToken : "",
+        peerDeviceId: session.kind === "peer" ? session.peerDeviceId : "",
+        permission: session.kind === "peer" ? session.permission : "",
+      });
+      if (!next) {
+        return { headers: {}, renewed: null };
+      }
+      const headers = {};
+      if (authState.via === "cookie") {
+        headers["Set-Cookie"] = buildSessionCookie(req, next.token);
+      }
+      if (
+        authState.isBearerLike ||
+        includeBearerHeader ||
+        isMobileClientHeader(req) ||
+        isTrustedMobileOriginHeader(req)
+      ) {
+        headers[RENEWED_TOKEN_HEADER] = next.token;
+        headers[TOKEN_EXPIRES_HEADER] = String(next.expiresAt);
+      }
+      return { headers, renewed: next };
+    }
+
+    if (forceSecretKeyCookie && authState.via === "secret-key" && config.state.secretKey) {
+      const next = signUiSession({ nowMs });
+      if (!next) return { headers: {}, renewed: null };
+      const headers = { "Set-Cookie": buildSessionCookie(req, next.token) };
+      if (includeBearerHeader || isMobileClientHeader(req) || isTrustedMobileOriginHeader(req)) {
+        headers[RENEWED_TOKEN_HEADER] = next.token;
+        headers[TOKEN_EXPIRES_HEADER] = String(next.expiresAt);
+      }
+      return { headers, renewed: next };
+    }
+
+    return { headers: {}, renewed: null };
   }
 
   function isUiAuthenticated(req, url) {
-    if (config.state.connectionMode === "local" && auth.isDirectLoopback(req)) return true;
-    if (auth.hasValidSecretKey(req, url)) return true;
-    return verifySessionCookie(req);
+    return resolveUiAuth(req, url).authenticated;
   }
 
-  function checkSameOriginPost(req) {
-    if (req.method === "GET" || req.method === "HEAD") return true;
-    const origin = req.headers.origin;
-    if (!origin) return true;
+  function isAllowedOriginUrl(rawUrl, req) {
+    const str = String(rawUrl || "").trim();
+    if (!str || str.toLowerCase() === "null") return false;
     try {
-      const originHost = new URL(origin).host.toLowerCase();
+      const parsed = new URL(str);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+      const originHost = parsed.host.toLowerCase();
       const fwdHost = String(req.headers["x-forwarded-host"] || "").split(",")[0].trim().toLowerCase();
       const reqHost = String(req.headers.host || "").trim().toLowerCase();
-      if (originHost && (originHost === fwdHost || originHost === reqHost)) return true;
-      if (config.state.publicMcpUrl && new URL(config.state.publicMcpUrl).origin === origin) return true;
+      const fwdProto = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim().toLowerCase();
+      if (config.state.publicMcpUrl) {
+        try {
+          if (new URL(config.state.publicMcpUrl).origin.toLowerCase() === parsed.origin.toLowerCase()) {
+            return true;
+          }
+        } catch {}
+      }
+      if (originHost && fwdHost && originHost === fwdHost) {
+        if (fwdProto === "https" && parsed.protocol !== "https:") return false;
+        return true;
+      }
+      if (originHost && reqHost && originHost === reqHost) {
+        if (!fwdHost && fwdProto === "https" && parsed.protocol !== "https:") return false;
+        return true;
+      }
     } catch {}
     return false;
   }
 
-  function broadcastSse(event) {
-    revokeStaleSseClients();
-    if (sseClients.size === 0) return;
-    const data = `data: ${JSON.stringify(event)}\n\n`;
-    for (const [res] of sseClients) {
-      try {
-        res.write(data);
-      } catch {
-        sseClients.delete(res);
-        sessionStream.unsubscribe(res);
+  function checkSameOriginRequest(req) {
+    const secFetchSite = String(req.headers["sec-fetch-site"] || "").trim().toLowerCase();
+    if (secFetchSite && secFetchSite !== "same-origin") {
+      return false;
+    }
+    if (req.headers.origin !== undefined) {
+      return isAllowedOriginUrl(req.headers.origin, req);
+    }
+    if (req.headers.referer !== undefined && String(req.headers.referer || "").trim()) {
+      return isAllowedOriginUrl(req.headers.referer, req);
+    }
+    return true;
+  }
+
+  function isAllowedCrossOriginUiRequest(req, authState = null, { isLogin = false, isLogout = false } = {}) {
+    if (authState?.authenticated && authState.isBearerLike) {
+      return true;
+    }
+    if (isTrustedMobileOriginHeader(req)) {
+      if (isLogin || isLogout) return true;
+      // Allow trusted Android WebViewAssetLoader origin unless attempting cookie-only state mutation.
+      if (!authState || authState.via !== "cookie") return true;
+    }
+    return false;
+  }
+
+  function checkUiOriginForRequest(req, authState = null, { isLogin = false, isLogout = false } = {}) {
+    if (isAllowedCrossOriginUiRequest(req, authState, { isLogin, isLogout })) {
+      return true;
+    }
+    return checkSameOriginRequest(req);
+  }
+
+  function checkSameOriginMutation(req, authState = null, { isLogin = false, isLogout = false } = {}) {
+    const method = String(req.method || "GET").toUpperCase();
+    if (method === "GET" || method === "HEAD" || method === "OPTIONS") return true;
+    return checkUiOriginForRequest(req, authState, { isLogin, isLogout });
+  }
+
+  function buildUiCorsHeaders(req, { allowOrigin = false, isPreflight = false } = {}) {
+    const rawOrigin = String(req?.headers?.origin || "").trim();
+    if (!allowOrigin || !rawOrigin || rawOrigin.toLowerCase() === "null") {
+      return {};
+    }
+    try {
+      const parsed = new URL(rawOrigin);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return {};
+    } catch {
+      return {};
+    }
+    const headers = {
+      "Access-Control-Allow-Origin": rawOrigin,
+      "Access-Control-Allow-Methods": UI_CORS_ALLOW_METHODS,
+      "Access-Control-Allow-Headers": UI_CORS_ALLOW_HEADERS,
+      "Access-Control-Expose-Headers": UI_CORS_EXPOSE_HEADERS,
+      Vary: isPreflight
+        ? "Origin, Access-Control-Request-Method, Access-Control-Request-Headers"
+        : "Origin",
+    };
+    if (isPreflight) {
+      headers["Access-Control-Max-Age"] = "86400";
+      if (String(req?.headers?.["access-control-request-private-network"] || "").trim().toLowerCase() === "true") {
+        headers["Access-Control-Allow-Private-Network"] = "true";
       }
+    }
+    return headers;
+  }
+
+  function shouldAllowUiCorsOrigin(req, authState = null) {
+    const rawOrigin = String(req?.headers?.origin || "").trim();
+    if (!rawOrigin || rawOrigin.toLowerCase() === "null") return false;
+    if (isTrustedMobileOrigin(rawOrigin)) return true;
+    if (isAllowedOriginUrl(rawOrigin, req)) return true;
+    if (authState?.authenticated && authState.isBearerLike) return true;
+    return false;
+  }
+
+  function shouldIncludeSessionTokenInJson(req, authState = null) {
+    if (authState?.isBearerLike) return true;
+    if (isMobileClientHeader(req) || isTrustedMobileOriginHeader(req)) return true;
+    return checkSameOriginRequest(req);
+  }
+
+  async function executeLiveRpc(method, rawParams = {}) {
+    const params = rawParams && typeof rawParams === "object" ? rawParams : {};
+    if (method === "ping") {
+      return { status: 200, ok: true, data: { ok: true, t: Date.now() } };
+    }
+    if (method === "shell_list") {
+      return { status: 200, ok: true, data: { ok: true, shells: shellMgr.listShells() } };
+    }
+    if (method === "shell_output") {
+      try {
+        const id = String(params.id || "").trim();
+        const since = Number(params.since || 0);
+        const data = shellMgr.readOutput(id, since);
+        return { status: 200, ok: true, data: { ok: true, ...data } };
+      } catch (err) {
+        return { status: 404, ok: false, data: { ok: false, error: err.message || "Shell not found" } };
+      }
+    }
+    if (method === "shell_input") {
+      try {
+        const shell = shellMgr.sendInput(params.id, params.data, {
+          echo: params.echo !== false,
+          signal: params.signal ? String(params.signal) : "",
+        });
+        return { status: 200, ok: true, data: { ok: true, shell } };
+      } catch (err) {
+        return { status: 400, ok: false, data: { ok: false, error: err.message || "Failed to send input" } };
+      }
+    }
+    if (method === "shell_complete") {
+      try {
+        const result = await shellMgr.completeInput(params.id, params.line, params.cursor);
+        return { status: 200, ok: true, data: result };
+      } catch (err) {
+        return { status: 400, ok: false, data: { ok: false, error: err.message || "Failed to complete shell input" } };
+      }
+    }
+    if (method === "shell_interrupt") {
+      try {
+        const shell = shellMgr.interruptShell(params.id);
+        return { status: 200, ok: true, data: { ok: true, shell } };
+      } catch (err) {
+        return { status: 400, ok: false, data: { ok: false, error: err.message || "Failed to interrupt shell" } };
+      }
+    }
+    if (method === "shell_clear") {
+      try {
+        const shell = shellMgr.clearBuffer(params.id);
+        return { status: 200, ok: true, data: { ok: true, shell } };
+      } catch (err) {
+        return { status: 400, ok: false, data: { ok: false, error: err.message || "Failed to clear shell" } };
+      }
+    }
+    if (method === "sessions_list") {
+      const qs = new URLSearchParams();
+      if (typeof params.query === "string") {
+        const parsedQs = new URLSearchParams(params.query.replace(/^\?/, ""));
+        for (const [k, v] of parsedQs.entries()) qs.append(k, v);
+      } else {
+        for (const [k, v] of Object.entries(params)) {
+          if (v === undefined || v === null || v === "") continue;
+          if (Array.isArray(v)) {
+            for (const item of v) qs.append(k, String(item));
+          } else {
+            qs.set(k, String(v));
+          }
+        }
+      }
+      const listing = sessionCtl.listSessions(buildSessionListQuery(qs));
+      return { status: 200, ok: true, data: { ok: true, ...listing } };
+    }
+    if (method === "session_detail") {
+      const detailId = String(params.detail || params.id || "").trim();
+      if (!detailId) {
+        return { status: 400, ok: false, data: { ok: false, error: "Missing detail id" } };
+      }
+      const stepId = String(params.step || "").trim();
+      if (stepId) {
+        const stepDetail = sessionCtl.getSessionStepDetail(detailId, stepId);
+        if (!stepDetail) {
+          return { status: 404, ok: false, data: { ok: false, error: "Step detail not found" } };
+        }
+        return { status: 200, ok: true, data: { ok: true, ...stepDetail } };
+      }
+      const before = Number(params.before || 0) || 0;
+      const rawLimit = Number(params.limit || 0);
+      const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(200, Math.floor(rawLimit)) : DEFAULT_DETAIL_PAGE_LIMIT;
+      const version = String(params.version || "");
+      const includeStepDetails = params.includeStepDetails === true || params.includeStepDetails === "1";
+      const detail = sessionCtl.getSessionDetail(detailId, { before, limit, version, includeStepDetails });
+      return { status: 200, ok: true, data: { ok: true, ...detail } };
+    }
+    return { status: 404, ok: false, data: { ok: false, error: "Unsupported RPC method" } };
+  }
+
+  function handleLiveProtocolMessage(meta, msg, { via = "ws", peer = null } = {}) {
+    if (!msg || typeof msg !== "object") return;
+    syncSecretRotationState();
+    const activeSecret = String(config.state.secretKey || "");
+    if (config.state.connectionMode !== "local") {
+      const boundSecret = meta ? meta.secretKey : peer?._secretKey || "";
+      if (boundSecret && boundSecret !== activeSecret) {
+        if (peer) peer.close("auth_revoked");
+        if (meta) cleanupLiveClient(meta);
+        return;
+      }
+    }
+
+    const reply = (payload) => {
+      if (via === "p2p" && peer) {
+        return peer.sendJson(payload);
+      }
+      if (meta?.kind === "ws" && meta.transport && !meta.transport.closed) {
+        return meta.transport.sendJson(payload);
+      }
+      return false;
+    };
+
+    if (msg.type === "ping") {
+      if (via === "p2p" && peer && meta && peer.isOpen()) {
+        if (meta.p2pPeer && meta.p2pPeer !== peer) {
+          try {
+            meta.p2pPeer.close("superseded");
+          } catch {}
+        }
+        meta.p2pPeer = peer;
+        meta.p2pRouteKind = peer.routeKind || "p2p";
+        meta.activeTransport = "p2p";
+      }
+      reply({
+        type: "pong",
+        ts: msg.ts ?? null,
+        serverTime: Date.now(),
+        transport: via,
+        ...(via === "p2p" && peer ? { routeKind: peer.routeKind, pair: peer.getPairSummary() } : {}),
+      });
+      return;
+    }
+
+    if (msg.type === "subscribe" && meta) {
+      const nextSub = applyClientSubscription(meta, msg);
+      reply({
+        type: "subscribed",
+        ...nextSub,
+        transport: meta.activeTransport || via,
+        time: new Date().toISOString(),
+      });
+      return;
+    }
+
+    if (msg.type === "unsubscribe" && meta) {
+      const nextSub = applyClientSubscription(meta, { sessionId: "", terminalId: "", workspaceCwd: "" });
+      reply({
+        type: "subscribed",
+        ...nextSub,
+        transport: meta.activeTransport || via,
+        time: new Date().toISOString(),
+      });
+      return;
+    }
+
+    if (msg.type === "rpc") {
+      const reqId = msg.reqId ?? null;
+      const method = String(msg.method || "").trim();
+      void executeLiveRpc(method, msg.params).then((rpcRes) => {
+        reply({
+          type: "rpc_res",
+          reqId,
+          status: rpcRes.status,
+          ok: rpcRes.ok,
+          data: rpcRes.data,
+        });
+      });
+    }
+  }
+
+  function createBoundWebRtcPeer({ meta = null, clientId = "", secretKey = String(config.state.secretKey || "") }) {
+    const resolvedClientId = meta?.id || normalizeLiveClientId(clientId);
+    const peer = webrtcMgr.createPeer({
+      clientId: resolvedClientId,
+      replaceExisting: true,
+      onLocalCandidate: ({ peerId, candidate }) => {
+        if (meta?.kind === "ws" && meta.transport && !meta.transport.closed) {
+          meta.transport.sendJson({ type: "webrtc_ice", peerId, candidate });
+        }
+      },
+      onRouteChange: (pair) => {
+        if (!meta || meta.p2pPeer !== peer) return;
+        meta.p2pRouteKind = pair?.routeKind || "p2p";
+        if (peer.isOpen()) {
+          peer.sendJson({ type: "p2p_route", routeKind: meta.p2pRouteKind, pair });
+        }
+      },
+      onMessage: ({ data, isBinary }) => {
+        if (isBinary) return;
+        let msg;
+        try {
+          msg = JSON.parse(String(data || ""));
+        } catch {
+          return;
+        }
+        handleLiveProtocolMessage(meta, msg, { via: "p2p", peer });
+      },
+      onClose: (reason) => {
+        if (meta && meta.p2pPeer === peer) {
+          detachP2pFromMeta(meta, { closePeer: false, reason: reason || "p2p_closed", notifyWs: true });
+        }
+      },
+    });
+    peer._secretKey = secretKey;
+    return peer;
+  }
+
+  function broadcastLiveEvent(event) {
+    revokeStaleLiveClients();
+    if (sseClients.size === 0 && wsClients.size === 0) return;
+    const json = JSON.stringify(event);
+    const sseData = `data: ${json}\n\n`;
+    const isShellTargetEvent =
+      (event?.type === "shell_output" || event?.type === "shell_exit") && Boolean(event?.shellId);
+
+    for (const meta of Array.from(wsClients.values())) {
+      if (isShellTargetEvent && meta.terminalId && meta.terminalId !== event.shellId) continue;
+      sendToLiveClient(meta, event, sseData, json);
+    }
+    for (const meta of Array.from(sseClients.values())) {
+      if (isShellTargetEvent && meta.terminalId && meta.terminalId !== event.shellId) continue;
+      sendToLiveClient(meta, event, sseData, json);
     }
   }
 
   sessionCtl.events.on("change", (ev) => {
     if (ev?.type !== "task_output_chunk" && ev?.type !== "acp_update") {
-      broadcastSse(ev);
+      broadcastLiveEvent(ev);
     }
     sessionStream.notifyEvent(ev);
   });
-  shellMgr.events.on("change", (ev) => broadcastSse(ev));
+  shellMgr.events.on("change", (ev) => broadcastLiveEvent(ev));
 
   function listEnabledSkills() {
     const res = discoverLocalSkills({
@@ -451,8 +1351,9 @@ export function createUiRouter({
     browser_task: "Browser Automation: Use the browser capability to inspect or interact with the live web page directly.",
   };
 
-  function buildEnhancedPrompt({ prompt, skills, capabilities, goalMode, attachments = [], snippets = [] }) {
-    const basePrompt = String(prompt || "").trim();
+  function buildEnhancedPrompt({ prompt, skills, capabilities, presets = [], goalMode, attachments = [], snippets = [] }) {
+    const parsedSlash = parseSlashPresetCommand(prompt);
+    const basePrompt = parsedSlash.matched ? parsedSlash.remainingPrompt : String(prompt || "").trim();
     const cleanAttachments = Array.isArray(attachments) ? attachments.filter((a) => a && a.path) : [];
     const cleanSnippets = Array.isArray(snippets)
       ? snippets
@@ -463,8 +1364,20 @@ export function createUiRouter({
           .filter((s) => s.content)
           .slice(0, 8)
       : [];
-    if (!basePrompt && cleanAttachments.length === 0 && cleanSnippets.length === 0) return "";
+    const combinedPresets = [
+      ...(Array.isArray(presets) ? presets : []),
+      ...(parsedSlash.matched && parsedSlash.presetId ? [parsedSlash.presetId] : []),
+    ];
+    if (!basePrompt && combinedPresets.length === 0 && cleanAttachments.length === 0 && cleanSnippets.length === 0) return "";
     const parts = [];
+    const presetBlock = buildWorkflowPresetInstruction({
+      presets: combinedPresets,
+      profileArg: parsedSlash.profileArg,
+      forwardedSkills: parsedSlash.forwardedSkills,
+    });
+    if (presetBlock) {
+      parts.push(presetBlock);
+    }
     if (goalMode) {
       parts.push(
         "[GOAL MODE]\nWork continuously toward the user's goal: plan, implement, verify with real checks, fix blockers on your own, and summarize concrete verified results before stopping."
@@ -520,17 +1433,33 @@ export function createUiRouter({
     return parts.join("\n\n");
   }
 
-  // Adaptive lightweight pulse: 1.5s while any session is active, 6s when all sessions are idle
+  // Adaptive lightweight pulse: 1.5s while any session is active, 6s when all sessions are idle.
+  // Also emit SSE comment keepalive ticks so reverse proxies / tunnels never drop quiet connections.
   let idlePulseTicks = 0;
+  let keepaliveTicks = 0;
   const pulseTimer = setInterval(() => {
-    if (sseClients.size === 0) return;
+    if (sseClients.size === 0 && wsClients.size === 0) return;
     const active = Boolean(sessionCtl.hasActiveSessions?.());
+    keepaliveTicks += 1;
     if (!active) {
       idlePulseTicks += 1;
-      if (idlePulseTicks < 4) return;
+      if (idlePulseTicks < 4) {
+        if (keepaliveTicks >= 10) {
+          keepaliveTicks = 0;
+          for (const [res, meta] of Array.from(sseClients.entries())) {
+            try {
+              res.write(": keepalive\n\n");
+            } catch {
+              cleanupLiveClient(meta);
+            }
+          }
+        }
+        return;
+      }
     }
     idlePulseTicks = 0;
-    broadcastSse({
+    keepaliveTicks = 0;
+    broadcastLiveEvent({
       type: "pulse",
       active,
       uiVersion: staticAssets.getVersion(),
@@ -543,10 +1472,11 @@ export function createUiRouter({
     UI_STATIC_ASSET_DEFS.filter((def) => def.kind !== "html").map((def) => [def.routePath, def.relFile])
   );
 
-  function sendSsrHtml(req, res, html) {
+  function sendSsrHtml(req, res, html, extraHeaders = null) {
     const buf = Buffer.from(html, "utf8");
     res.writeHead(200, {
       ...SECURITY_HEADERS,
+      ...(extraHeaders || {}),
       "Content-Type": "text/html; charset=utf-8",
       "Content-Length": String(buf.length),
       "Cache-Control": "no-store",
@@ -600,7 +1530,8 @@ export function createUiRouter({
         if (!/(?:text\/html|application\/xhtml\+xml)/i.test(accept)) {
           return false;
         }
-        if (!isUiAuthenticated(req, url)) {
+        const topAuth = resolveUiAuth(req, url);
+        if (!topAuth.authenticated) {
           return sendSsrHtml(req, res, renderUnauthPage(req, url));
         }
         const explicitLang = url?.searchParams?.get("lang") || "";
@@ -609,6 +1540,12 @@ export function createUiRouter({
           explicitLang,
           config.state.uiLanguage || "auto"
         );
+        recordUiActivityForMcp({ config, consumeJustUpdated: true });
+        const renewal =
+          req.method === "GET"
+            ? buildSlidingRenewal(req, topAuth, { forceSecretKeyCookie: true })
+            : { headers: {} };
+        const extraHeaders = Object.keys(renewal.headers).length > 0 ? renewal.headers : null;
         return sendSsrHtml(
           req,
           res,
@@ -622,14 +1559,15 @@ export function createUiRouter({
             version: config.state.version || "",
             connectionMode: config.state.connectionMode || "tunnel",
             assetVersion: staticAssets.getVersion(),
-          })
+          }),
+          extraHeaders
         );
       }
       if (pathname === "/assets/version.json") {
         staticAssets.serveVersionManifest(req, res, { securityHeaders: SECURITY_HEADERS });
         return true;
       }
-      const mappedRelFile = STATIC_ROUTE_FILES.get(pathname);
+      const mappedRelFile = STATIC_ROUTE_FILES.get(pathname) || staticAssets.resolveRoute?.(pathname);
       if (mappedRelFile) {
         staticAssets.serveAsset(req, res, url, mappedRelFile, { securityHeaders: SECURITY_HEADERS });
         return true;
@@ -639,32 +1577,77 @@ export function createUiRouter({
         pathname === "/remote/chat/" ||
         (pathname.startsWith("/remote/chat/") && !/\.(?:js|css|map|svg|png|ico|json|woff2)$/i.test(pathname));
       if (isRemoteChatHtmlRoute) {
-        if (!isUiAuthenticated(req, url)) {
+        const topAuth = resolveUiAuth(req, url);
+        if (!topAuth.authenticated) {
           return sendSsrHtml(req, res, renderUnauthPage(req, url));
         }
-        staticAssets.serveAsset(req, res, url, "index.html", { securityHeaders: SECURITY_HEADERS });
+        recordUiActivityForMcp({ config, consumeJustUpdated: true });
+        const renewal =
+          req.method === "GET"
+            ? buildSlidingRenewal(req, topAuth, { forceSecretKeyCookie: true })
+            : { headers: {} };
+        const extraHeaders = Object.keys(renewal.headers).length > 0 ? renewal.headers : null;
+        staticAssets.serveAsset(req, res, url, "index.html", {
+          securityHeaders: SECURITY_HEADERS,
+          extraHeaders,
+        });
         return true;
       }
     }
 
     if (!pathname.startsWith("/api/ui/")) return false;
 
-    if (!checkSameOriginPost(req)) {
+    res._lmcpUiCorsManaged = true;
+    res._lmcpUiHeaders = {};
+
+    // CORS preflight handling for trusted mobile containers (`appassets.androidplatform.net`), same-origin, or Bearer-auth preflights
+    if (req.method === "OPTIONS") {
+      const origin = String(req.headers.origin || "").trim();
+      const requestedHeaders = String(req.headers["access-control-request-headers"] || "")
+        .toLowerCase()
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const allowsPreflight =
+        !origin ||
+        isTrustedMobileOrigin(origin) ||
+        isAllowedOriginUrl(origin, req) ||
+        requestedHeaders.includes("authorization");
+      if (!allowsPreflight) {
+        sendJson(res, 403, { ok: false, error: "Invalid origin" }, SECURITY_HEADERS);
+        return true;
+      }
+      const preflightCors = buildUiCorsHeaders(req, { allowOrigin: Boolean(origin), isPreflight: true });
+      res.writeHead(204, {
+        ...SECURITY_HEADERS,
+        ...preflightCors,
+      });
+      res.end();
+      return true;
+    }
+
+    const isLoginRoute = req.method === "POST" && pathname === "/api/ui/login";
+    const isLogoutRoute = req.method === "POST" && pathname === "/api/ui/logout";
+    const authState = resolveUiAuth(req, url, { allowWsTicket: pathname === "/api/ui/stream" });
+    const uiCorsHeaders = buildUiCorsHeaders(req, { allowOrigin: shouldAllowUiCorsOrigin(req, authState) });
+    res._lmcpUiHeaders = { ...uiCorsHeaders };
+
+    if (!checkSameOriginMutation(req, authState, { isLogin: isLoginRoute, isLogout: isLogoutRoute })) {
       sendJson(res, 403, { ok: false, error: "Invalid origin" }, SECURITY_HEADERS);
       return true;
     }
 
     // 2. Auth endpoints
-    if (req.method === "POST" && pathname === "/api/ui/login") {
+    if (isLoginRoute) {
       const copy = requestCopy(req);
       const ip = clientIp(req);
-      const now = Date.now();
+      const nowMs = currentNowMs();
       const bucket = loginFailures.get(ip);
-      if (bucket && bucket.resetAt > now && bucket.count >= LOGIN_MAX_FAILURES) {
+      if (bucket && bucket.resetAt > nowMs && bucket.count >= LOGIN_MAX_FAILURES) {
         sendJson(
           res,
           429,
-          { ok: false, error: copy.auth.rateLimited, retryAfterSec: Math.ceil((bucket.resetAt - now) / 1000) },
+          { ok: false, error: copy.auth.rateLimited, retryAfterSec: Math.ceil((bucket.resetAt - nowMs) / 1000) },
           SECURITY_HEADERS
         );
         return true;
@@ -678,39 +1661,124 @@ export function createUiRouter({
         return true;
       }
 
-      const providedKey = extractCredentialFromInput(body.key || body.url || "");
+      const analyzedInput = analyzeAuthInput(body.key || body.url || "");
+      const providedKey = analyzedInput.key;
+      let peerLoginMatch = null;
+      const rawPeerToken = String(body.peerToken || "").trim();
+      if (rawPeerToken && typeof resolvePeerCredential === "function") {
+        const candidate = resolvePeerCredential(String(body.peerDeviceId || "").trim(), rawPeerToken);
+        const activePeerToken = String(candidate?.peerToken || candidate?.token || "").trim();
+        if (activePeerToken && safeEqualStr(activePeerToken, rawPeerToken)) {
+          peerLoginMatch = {
+            peerToken: activePeerToken,
+            peerDeviceId: String(candidate.deviceId || body.peerDeviceId || "").trim(),
+            permission: String(candidate.permission || "readonly").trim() || "readonly",
+          };
+        }
+      }
       const valid =
+        Boolean(peerLoginMatch) ||
         (config.state.connectionMode === "local" && auth.isDirectLoopback(req)) ||
         (Boolean(providedKey) && Boolean(config.state.secretKey) && safeEqualStr(providedKey, config.state.secretKey));
 
       if (!valid) {
-        const nextCount = bucket && bucket.resetAt > now ? bucket.count + 1 : 1;
-        loginFailures.set(ip, { count: nextCount, resetAt: now + LOGIN_WINDOW_MS });
+        if (analyzedInput.kind === "session_link_without_key") {
+          const { lang } = detectAuthPageLanguage(req, "", config.state.uiLanguage || "auto");
+          sendJson(
+            res,
+            401,
+            {
+              ok: false,
+              code: "SESSION_LINK_WITHOUT_KEY",
+              redirectPath: analyzedInput.targetPath,
+              error: getAuthSessionLinkHint(lang),
+            },
+            SECURITY_HEADERS
+          );
+          return true;
+        }
+        const nextCount = bucket && bucket.resetAt > nowMs ? bucket.count + 1 : 1;
+        loginFailures.set(ip, { count: nextCount, resetAt: nowMs + LOGIN_WINDOW_MS });
         sendJson(res, 401, { ok: false, error: copy.auth.invalidKey }, SECURITY_HEADERS);
         return true;
       }
 
       loginFailures.delete(ip);
-      const token = signSessionToken(now + COOKIE_TTL_SECONDS * 1000);
-      const secureAttr = isSecureRequest(req, config) ? "; Secure" : "";
-      const cookie = `${COOKIE_NAME}=${encodeURIComponent(token)}; HttpOnly; Path=/; Max-Age=${COOKIE_TTL_SECONDS}; SameSite=Strict${secureAttr}`;
-      sendJson(res, 200, { ok: true }, { ...SECURITY_HEADERS, "Set-Cookie": cookie });
-      return true;
-    }
-
-    if (req.method === "POST" && pathname === "/api/ui/logout") {
-      const cookie = `${COOKIE_NAME}=; HttpOnly; Path=/; Max-Age=0; SameSite=Strict`;
-      sendJson(res, 200, { ok: true }, { ...SECURITY_HEADERS, "Set-Cookie": cookie });
-      return true;
-    }
-
-    if (req.method === "GET" && pathname === "/api/ui/session-check") {
+      const issued = signUiSession({
+        nowMs,
+        peerToken: peerLoginMatch?.peerToken || "",
+        peerDeviceId: peerLoginMatch?.peerDeviceId || "",
+        permission: peerLoginMatch?.permission || "",
+      });
+      const responseHeaders = { ...SECURITY_HEADERS };
+      if (issued?.token) {
+        responseHeaders["Set-Cookie"] = buildSessionCookie(req, issued.token);
+      }
+      const includeTokenPayload = Boolean(issued?.token) && shouldIncludeSessionTokenInJson(req, authState);
       sendJson(
         res,
         200,
         {
           ok: true,
-          authenticated: isUiAuthenticated(req, url),
+          ...(includeTokenPayload
+            ? {
+                token: issued.token,
+                expiresAt: issued.expiresAt,
+                issuedAt: issued.issuedAt,
+                ttlSeconds: issued.ttlSeconds,
+              }
+            : {}),
+        },
+        responseHeaders
+      );
+      return true;
+    }
+
+    if (isLogoutRoute) {
+      const cookie = buildClearSessionCookie(req);
+      sendJson(res, 200, { ok: true }, { ...SECURITY_HEADERS, "Set-Cookie": cookie });
+      return true;
+    }
+
+    const renewal = authState.authenticated
+      ? buildSlidingRenewal(req, authState, {
+          includeBearerHeader:
+            authState.isBearerLike || isMobileClientHeader(req) || isTrustedMobileOriginHeader(req),
+        })
+      : { headers: {}, renewed: null };
+    if (Object.keys(renewal.headers).length > 0) {
+      res._lmcpUiHeaders = { ...res._lmcpUiHeaders, ...renewal.headers };
+    }
+
+    if (req.method === "GET" && pathname === "/api/ui/session-check") {
+      let tokenInfo = null;
+      if (authState.authenticated && shouldIncludeSessionTokenInJson(req, authState)) {
+        if (renewal.renewed) {
+          tokenInfo = {
+            token: renewal.renewed.token,
+            expiresAt: renewal.renewed.expiresAt,
+            issuedAt: renewal.renewed.issuedAt,
+            renewed: true,
+            ttlSeconds: renewal.renewed.ttlSeconds,
+          };
+        } else if (authState.session) {
+          tokenInfo = {
+            token: authState.token,
+            expiresAt: authState.session.expiresAt,
+            issuedAt: authState.session.issuedAt,
+            renewed: false,
+            ttlSeconds: COOKIE_TTL_SECONDS,
+          };
+        }
+      }
+      sendJson(
+        res,
+        200,
+        {
+          ok: true,
+          authenticated: authState.authenticated,
+          ...(authState.authenticated ? { authMode: authState.via } : {}),
+          ...(tokenInfo || {}),
           connectionMode: config.state.connectionMode,
           serverName: config.state.serverName,
           deviceId: config.state.deviceId || "",
@@ -722,14 +1790,103 @@ export function createUiRouter({
     }
 
     // All endpoints below require authenticated UI session
-    if (!isUiAuthenticated(req, url)) {
-      sendJson(res, 401, { ok: false, error: requestCopy(req).auth.sessionExpired }, SECURITY_HEADERS);
+    if (!authState.authenticated) {
+      sendJson(
+        res,
+        401,
+        { ok: false, authenticated: false, error: requestCopy(req).auth.sessionExpired },
+        SECURITY_HEADERS
+      );
+      return true;
+    }
+
+    if (req.method === "GET" && pathname === "/api/ui/session") {
+      let tokenInfo = null;
+      if (shouldIncludeSessionTokenInJson(req, authState)) {
+        if (renewal.renewed) {
+          tokenInfo = {
+            token: renewal.renewed.token,
+            expiresAt: renewal.renewed.expiresAt,
+            issuedAt: renewal.renewed.issuedAt,
+            renewed: true,
+            ttlSeconds: renewal.renewed.ttlSeconds,
+          };
+        } else if (authState.session) {
+          tokenInfo = {
+            token: authState.token,
+            expiresAt: authState.session.expiresAt,
+            issuedAt: authState.session.issuedAt,
+            renewed: false,
+            ttlSeconds: COOKIE_TTL_SECONDS,
+          };
+        } else if (config.state.secretKey) {
+          const fresh = signUiSession({ nowMs: currentNowMs() });
+          if (fresh) {
+            tokenInfo = {
+              token: fresh.token,
+              expiresAt: fresh.expiresAt,
+              issuedAt: fresh.issuedAt,
+              renewed: false,
+              ttlSeconds: fresh.ttlSeconds,
+            };
+          }
+        }
+      }
+      sendJson(
+        res,
+        200,
+        {
+          ok: true,
+          authenticated: true,
+          authMode: authState.via,
+          ...(tokenInfo || {}),
+          connectionMode: config.state.connectionMode,
+          serverName: config.state.serverName,
+          deviceId: config.state.deviceId || "",
+          language: config.state.uiLanguage || "auto",
+        },
+        { ...SECURITY_HEADERS, "Cache-Control": "no-store" }
+      );
+      return true;
+    }
+
+    if (req.method === "POST" && pathname === "/api/ui/ws-ticket") {
+      const issuedTicket = issueWsTicket(authState, currentNowMs());
+      sendJson(
+        res,
+        200,
+        { ok: true, ticket: issuedTicket.ticket, expiresAt: issuedTicket.expiresAt },
+        { ...SECURITY_HEADERS, "Cache-Control": "no-store" }
+      );
+      return true;
+    }
+
+    if (req.method === "GET" && pathname === "/api/ui/ping") {
+      sendJson(
+        res,
+        200,
+        { ok: true, t: Date.now() },
+        { ...SECURITY_HEADERS, "Cache-Control": "no-store" },
+        req
+      );
       return true;
     }
 
     if (req.method === "GET" && pathname === "/api/ui/bootstrap") {
-      const listing = sessionCtl.listSessions(buildSessionListQuery(url.searchParams));
+      const listQuery = buildSessionListQuery(url.searchParams);
+      const listing = sessionCtl.listSessions({ ...listQuery, detailId: "" });
       const updateStatus = getUnifiedUpdateStatus({ config, agentHub });
+      const explicitDetailId = String(url.searchParams.get("detailId") || "").trim();
+      const autoDetail = url.searchParams.get("autoDetail") === "1";
+      const detailLimit = Math.max(1, Math.min(200, Number(url.searchParams.get("detailLimit") || 30) || 30));
+      let initialDetail = null;
+      const targetDetailId = explicitDetailId || (autoDetail ? listing.sessions?.[0]?.id || "" : "");
+      if (targetDetailId) {
+        try {
+          const dRes = sessionCtl.getSessionDetail(targetDetailId, { limit: detailLimit });
+          if (dRes?.session) initialDetail = dRes.session;
+        } catch {}
+      }
       sendJson(
         res,
         200,
@@ -749,6 +1906,7 @@ export function createUiRouter({
           quota: sessionCtl.getQuotaCached?.() || null,
           projects: listing.projects || [],
           sessions: listing.sessions,
+          ...(initialDetail ? { initialDetail } : {}),
           stats: listing.stats || null,
           totalMatching: listing.totalMatching ?? listing.sessions.length,
           offset: listing.offset ?? 0,
@@ -933,6 +2091,7 @@ export function createUiRouter({
         const inlineSafe = isSafeInlinePreviewMime(rec.mimeType);
         const headers = {
           ...SECURITY_HEADERS,
+          ...(res._lmcpUiHeaders || {}),
           "Cache-Control": "private, max-age=3600",
           "Content-Length": String(st.size),
           "Content-Type": inlineSafe ? rec.mimeType : "application/octet-stream",
@@ -960,6 +2119,7 @@ export function createUiRouter({
           prompt: body.prompt,
           skills: body.skills,
           capabilities: body.capabilities,
+          presets: body.presets,
           goalMode: Boolean(body.goalMode),
           attachments: verifiedAttachments,
           snippets: body.snippets,
@@ -992,6 +2152,7 @@ export function createUiRouter({
           prompt: body.prompt,
           skills: body.skills,
           capabilities: body.capabilities,
+          presets: body.presets,
           goalMode: Boolean(body.goalMode),
           attachments: verifiedAttachments,
           snippets: body.snippets,
@@ -1004,11 +2165,18 @@ export function createUiRouter({
           mode: body.mode ? String(body.mode).trim() : "",
           forceQueue: Boolean(body.queue),
         });
-        await audit.record({ tool: "ui_session_send", ok: true, queued: Boolean(result.queued), authKind: "ui-session" });
-        sessionStream.refreshSession?.(String(body.id || ""), {
-          reason: result?.queued ? "session_queued" : "session_dispatched",
-        });
         sendJson(res, 200, result, SECURITY_HEADERS);
+        void Promise.resolve(
+          audit.record({ tool: "ui_session_send", ok: true, queued: Boolean(result.queued), authKind: "ui-session" })
+        ).catch(() => {});
+        const targetId = String(body.id || "");
+        setImmediate(() => {
+          try {
+            sessionStream.refreshSession?.(targetId, {
+              reason: result?.queued ? "session_queued" : "session_dispatched",
+            });
+          } catch {}
+        });
       } catch (err) {
         sendJson(res, 400, { ok: false, error: err.message || "发送失败" }, SECURITY_HEADERS);
       }
@@ -1161,6 +2329,7 @@ export function createUiRouter({
             entries: visibleEntries,
             totalEntries,
             truncated: totalEntries > visibleEntries.length,
+            writable: Boolean(config.getCapabilities().writes),
           },
           SECURITY_HEADERS
         );
@@ -1311,6 +2480,7 @@ export function createUiRouter({
         }
         const htmlContent = readFileSync(realPath, "utf8");
         res.writeHead(200, {
+          ...(res._lmcpUiHeaders || {}),
           "Referrer-Policy": "no-referrer",
           "X-Content-Type-Options": "nosniff",
           "X-Frame-Options": "SAMEORIGIN",
@@ -1355,6 +2525,225 @@ export function createUiRouter({
         );
       } catch (err) {
         sendJson(res, 403, { ok: false, error: err.message || "Failed to save file" }, SECURITY_HEADERS);
+      }
+      return true;
+    }
+
+    if (req.method === "POST" && pathname === "/api/ui/workspace/create") {
+      try {
+        if (!config.getCapabilities().writes) {
+          sendJson(res, 403, { ok: false, error: "File writes are disabled in LocalMCP permissions." }, SECURITY_HEADERS);
+          return true;
+        }
+        let body;
+        try {
+          body = await readJsonBody(req, MAX_TEXT_PREVIEW_BYTES + 16384);
+        } catch (parseErr) {
+          const status = parseErr instanceof RangeError ? 413 : 400;
+          sendJson(res, status, { ok: false, error: parseErr?.message || "Invalid JSON body" }, SECURITY_HEADERS);
+          return true;
+        }
+        const rawCwd = String(body.cwd || "").trim();
+        const rawSub = String(body.sub || "").trim();
+        const kind = body.kind === "dir" ? "dir" : body.kind === "file" ? "file" : "";
+        if (!rawCwd || !kind) {
+          sendJson(res, 400, { ok: false, error: "Missing cwd or valid kind (file|dir)" }, SECURITY_HEADERS);
+          return true;
+        }
+        const nameCheck = validateWorkspaceEntryRelName(body.name, kind);
+        if (!nameCheck.ok) {
+          sendJson(res, 400, { ok: false, code: "INVALID_NAME", error: nameCheck.error }, SECURITY_HEADERS);
+          return true;
+        }
+        const content = kind === "file" && typeof body.content === "string" ? body.content : "";
+        if (kind === "file" && Buffer.byteLength(content, "utf8") > MAX_TEXT_PREVIEW_BYTES) {
+          sendJson(res, 413, { ok: false, error: "Initial file content exceeds 512 KB limit." }, SECURITY_HEADERS);
+          return true;
+        }
+
+        const rootDir = await config.resolveAllowedPath(rawCwd, { mustExist: true, accessMode: "write" });
+        const baseDir = rawSub
+          ? await config.resolveAllowedPath(path.resolve(rootDir, rawSub), { mustExist: true, accessMode: "write" })
+          : rootDir;
+        if (!isPathInside(rootDir, baseDir)) {
+          sendJson(res, 403, { ok: false, error: "Subpath escapes project root" }, SECURITY_HEADERS);
+          return true;
+        }
+        const baseStat = await stat(baseDir);
+        if (!baseStat.isDirectory()) {
+          sendJson(res, 400, { ok: false, error: "Parent path is not a directory" }, SECURITY_HEADERS);
+          return true;
+        }
+
+        const candidate = path.resolve(baseDir, nameCheck.relPath);
+        if (!isPathInside(baseDir, candidate) || !isPathInside(rootDir, candidate)) {
+          sendJson(res, 403, { ok: false, error: "Target escapes workspace directory" }, SECURITY_HEADERS);
+          return true;
+        }
+        const targetPath = await config.resolveAllowedPath(candidate, { mustExist: false, accessMode: "write" });
+        if (!isPathInside(rootDir, targetPath) || normalizePathForCompare(targetPath) === normalizePathForCompare(rootDir)) {
+          sendJson(res, 403, { ok: false, error: "Target escapes project root" }, SECURITY_HEADERS);
+          return true;
+        }
+
+        const existingStat = await lstat(targetPath).catch(() => null);
+        if (existingStat) {
+          sendJson(res, 409, { ok: false, code: "ALREADY_EXISTS", error: "Target already exists" }, SECURITY_HEADERS);
+          return true;
+        }
+
+        if (kind === "dir") {
+          await mkdir(targetPath, { recursive: true });
+        } else {
+          await mkdir(path.dirname(targetPath), { recursive: true });
+          await writeFile(targetPath, content, { encoding: "utf8", flag: "wx" });
+        }
+        const st = await stat(targetPath);
+        const relPath = path.relative(rootDir, targetPath).replace(/\\/g, "/");
+        await audit.record({
+          tool: kind === "dir" ? "ui_dir_create" : "ui_file_create",
+          path: targetPath,
+          ok: true,
+          authKind: "ui-session",
+        });
+        sendJson(
+          res,
+          201,
+          {
+            ok: true,
+            entry: {
+              name: path.basename(targetPath),
+              path: targetPath,
+              relPath,
+              kind,
+              size: st.size,
+              mtimeMs: st.mtimeMs,
+            },
+          },
+          SECURITY_HEADERS
+        );
+      } catch (err) {
+        if (err?.code === "EEXIST") {
+          sendJson(res, 409, { ok: false, code: "ALREADY_EXISTS", error: "Target already exists" }, SECURITY_HEADERS);
+        } else {
+          sendJson(res, 403, { ok: false, error: err?.message || "Failed to create entry" }, SECURITY_HEADERS);
+        }
+      }
+      return true;
+    }
+
+    if (req.method === "POST" && pathname === "/api/ui/workspace/delete") {
+      try {
+        if (!config.getCapabilities().writes) {
+          sendJson(res, 403, { ok: false, error: "File writes are disabled in LocalMCP permissions." }, SECURITY_HEADERS);
+          return true;
+        }
+        let body;
+        try {
+          body = await readJsonBody(req, 131072);
+        } catch (parseErr) {
+          const status = parseErr instanceof RangeError ? 413 : 400;
+          sendJson(res, status, { ok: false, error: parseErr?.message || "Invalid JSON body" }, SECURITY_HEADERS);
+          return true;
+        }
+        const rawCwd = String(body.cwd || "").trim();
+        const rawList = Array.isArray(body.paths)
+          ? body.paths
+          : typeof body.path === "string" && body.path.trim()
+            ? [body.path]
+            : [];
+        if (!rawCwd || rawList.length === 0) {
+          sendJson(res, 400, { ok: false, error: "Missing cwd or paths" }, SECURITY_HEADERS);
+          return true;
+        }
+        if (rawList.length > MAX_WORKSPACE_DELETE_BATCH) {
+          sendJson(
+            res,
+            400,
+            { ok: false, error: `Cannot delete more than ${MAX_WORKSPACE_DELETE_BATCH} items in one request.` },
+            SECURITY_HEADERS
+          );
+          return true;
+        }
+
+        const rootDir = await config.resolveAllowedPath(rawCwd, { mustExist: true, accessMode: "write" });
+        const validated = [];
+        const seenNorm = new Set();
+        for (const item of rawList) {
+          const rawItem = String(item || "").trim();
+          if (!rawItem) continue;
+          const candidate = path.isAbsolute(rawItem) ? path.resolve(rawItem) : path.resolve(rootDir, rawItem);
+          const linkStat = await lstat(candidate).catch(() => null);
+          let resolvedTarget = "";
+          if (linkStat?.isSymbolicLink()) {
+            const realParent = await config.resolveAllowedPath(path.dirname(candidate), {
+              mustExist: true,
+              accessMode: "write",
+            });
+            resolvedTarget = path.join(realParent, path.basename(candidate));
+            config.assertPublicPath(resolvedTarget);
+          } else {
+            resolvedTarget = await config.resolveAllowedPath(candidate, {
+              mustExist: true,
+              accessMode: "write",
+            });
+          }
+          const targetNorm = await assertSafeWorkspaceDeleteTarget(resolvedTarget, rootDir, config);
+          if (seenNorm.has(targetNorm)) continue;
+          seenNorm.add(targetNorm);
+          validated.push({
+            path: resolvedTarget,
+            norm: targetNorm,
+            relPath: path.relative(rootDir, resolvedTarget).replace(/\\/g, "/"),
+          });
+        }
+
+        // Prune descendants when an ancestor directory is also selected in the same batch.
+        validated.sort((a, b) => a.norm.length - b.norm.length);
+        const toDelete = [];
+        for (const entry of validated) {
+          if (toDelete.some((parent) => isSameOrSubPath(parent.norm, entry.norm))) continue;
+          toDelete.push(entry);
+        }
+
+        const deleted = [];
+        const failed = [];
+        for (const entry of toDelete) {
+          try {
+            await rm(entry.path, { recursive: true, force: false });
+            deleted.push({ path: entry.path, relPath: entry.relPath });
+          } catch (delErr) {
+            failed.push({
+              path: entry.path,
+              relPath: entry.relPath,
+              error: delErr?.message || "Failed to delete",
+            });
+          }
+        }
+
+        await audit.record({
+          tool: "ui_workspace_delete",
+          cwd: rootDir,
+          count: deleted.length,
+          failedCount: failed.length,
+          ok: failed.length === 0,
+          authKind: "ui-session",
+        });
+
+        sendJson(
+          res,
+          200,
+          {
+            ok: failed.length === 0,
+            deleted,
+            failed,
+            deletedCount: deleted.length,
+          },
+          SECURITY_HEADERS
+        );
+      } catch (err) {
+        const status = err?.code === "ENOENT" ? 404 : 403;
+        sendJson(res, status, { ok: false, error: err?.message || "Failed to delete target" }, SECURITY_HEADERS);
       }
       return true;
     }
@@ -1468,7 +2857,7 @@ export function createUiRouter({
       return handleWorkspaceMediaRequest(req, res, url, {
         config,
         cache: imgCache,
-        securityHeaders: SECURITY_HEADERS,
+        securityHeaders: { ...SECURITY_HEADERS, ...(res._lmcpUiHeaders || {}) },
         sendJson,
       });
     }
@@ -1556,10 +2945,24 @@ export function createUiRouter({
     if (req.method === "POST" && pathname === "/api/ui/shell/input") {
       try {
         const body = await readJsonBody(req);
-        const shell = shellMgr.sendInput(body.id, body.data, { echo: body.echo !== false });
+        const shell = shellMgr.sendInput(body.id, body.data, {
+          echo: body.echo !== false,
+          signal: body.signal ? String(body.signal) : "",
+        });
         sendJson(res, 200, { ok: true, shell }, SECURITY_HEADERS);
       } catch (err) {
         sendJson(res, 400, { ok: false, error: err.message || "Failed to send input" }, SECURITY_HEADERS);
+      }
+      return true;
+    }
+
+    if (req.method === "POST" && pathname === "/api/ui/shell/complete") {
+      try {
+        const body = await readJsonBody(req);
+        const result = await shellMgr.completeInput(body.id, body.line, body.cursor);
+        sendJson(res, 200, result, SECURITY_HEADERS);
+      } catch (err) {
+        sendJson(res, 400, { ok: false, error: err.message || "Failed to complete shell input" }, SECURITY_HEADERS);
       }
       return true;
     }
@@ -1612,36 +3015,349 @@ export function createUiRouter({
 
     if (req.method === "GET" && pathname === "/api/ui/stream") {
       const subscribedSessionId = String(url.searchParams.get("sessionId") || "").trim();
-      const sinceVersion = String(url.searchParams.get("version") || "").trim();
+      const subscribedTerminalId = String(url.searchParams.get("terminalId") || "").trim();
+      const subscribedWorkspaceCwd = String(url.searchParams.get("workspaceCwd") || "").trim();
+      const sinceVersion = String(url.searchParams.get("version") || url.searchParams.get("sinceVersion") || "").trim();
+      const clientId = normalizeLiveClientId(url.searchParams.get("clientId"));
+
+      const prevDup = sseClientsById.get(clientId);
+      if (prevDup) {
+        cleanupLiveClient(prevDup);
+        try {
+          prevDup.transport.end();
+        } catch {}
+      }
+
       res.writeHead(200, {
         ...SECURITY_HEADERS,
-        "Content-Type": "text/event-stream",
+        ...(res._lmcpUiHeaders || {}),
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        Pragma: "no-cache",
+        "X-Accel-Buffering": "no",
         Connection: "keep-alive",
       });
+      res.flushHeaders?.();
       res.write(
         `data: ${JSON.stringify({
           type: "connected",
+          transport: "sse",
+          clientId,
+          ...(renewal.renewed
+            ? { renewedToken: renewal.renewed.token, expiresAt: renewal.renewed.expiresAt }
+            : {}),
           sessionId: subscribedSessionId || undefined,
+          ...(subscribedTerminalId ? { terminalId: subscribedTerminalId } : {}),
+          ...(subscribedWorkspaceCwd ? { workspaceCwd: subscribedWorkspaceCwd } : {}),
           uiVersion: staticAssets.getVersion(),
           time: new Date().toISOString(),
         })}\n\n`
       );
-      sseClients.set(res, {
-        secretKey: String(config.state.secretKey || ""),
-        connectionMode: config.state.connectionMode,
+      const meta = createLiveClientMeta({
+        kind: "sse",
+        transport: res,
+        clientId,
         sessionId: subscribedSessionId,
+        terminalId: subscribedTerminalId,
+        workspaceCwd: subscribedWorkspaceCwd,
       });
+      sseClients.set(res, meta);
+      sseClientsById.set(clientId, meta);
       if (subscribedSessionId) {
-        sessionStream.subscribe(res, subscribedSessionId, { sinceVersion });
+        sessionStream.subscribe(meta, subscribedSessionId, { sinceVersion });
       }
-      req.on("close", () => {
-        sseClients.delete(res);
-        sessionStream.unsubscribe(res);
-      });
+      const onClose = () => cleanupLiveClient(meta);
+      req.on("close", onClose);
+      res.on("close", onClose);
+      return true;
+    }
+
+    if (req.method === "POST" && pathname === "/api/ui/webrtc/signal") {
+      if (!checkUiOriginForRequest(req, authState)) {
+        sendJson(res, 403, { ok: false, error: "Invalid origin" }, SECURITY_HEADERS);
+        return true;
+      }
+      let body;
+      try {
+        body = await readJsonBody(req, 128 * 1024);
+      } catch {
+        sendJson(res, 400, { ok: false, error: "Invalid signaling payload" }, SECURITY_HEADERS);
+        return true;
+      }
+      const action = String(body.action || "offer").trim().toLowerCase();
+      const rawClientId = String(body.clientId || "").trim();
+      const linkedMeta = rawClientId ? wsClientsById.get(rawClientId) || sseClientsById.get(rawClientId) || null : null;
+
+      if (action === "offer") {
+        const sdp = String(body.sdp || "");
+        if (!sdp.trim()) {
+          sendJson(res, 400, { ok: false, error: "Missing SDP offer" }, SECURITY_HEADERS);
+          return true;
+        }
+        let peer;
+        try {
+          peer = createBoundWebRtcPeer({
+            meta: linkedMeta,
+            clientId: linkedMeta?.id || rawClientId,
+            secretKey: String(config.state.secretKey || ""),
+          });
+          const ans = await peer.acceptOffer(sdp);
+          sendJson(
+            res,
+            200,
+            {
+              ok: true,
+              peerId: ans.peerId,
+              clientId: peer.clientId,
+              sdp: ans.sdp,
+              candidates: ans.candidates,
+              iceServers: browserIceServers,
+            },
+            { ...SECURITY_HEADERS, "Cache-Control": "no-store" }
+          );
+        } catch (err) {
+          if (peer) {
+            try {
+              peer.close("offer_failed");
+            } catch {}
+          }
+          const code = Number(err?.statusCode) === 429 ? 429 : 400;
+          sendJson(res, code, { ok: false, error: err?.message || "Failed to negotiate WebRTC offer" }, SECURITY_HEADERS);
+        }
+        return true;
+      }
+
+      if (action === "candidate") {
+        const peerId = String(body.peerId || "").trim();
+        const candidate = String(body.candidate || "").trim();
+        const peer = webrtcMgr.getPeer(peerId);
+        if (!peer || (rawClientId && peer.clientId !== rawClientId)) {
+          sendJson(res, 404, { ok: false, error: "WebRTC peer not found" }, SECURITY_HEADERS);
+          return true;
+        }
+        if (candidate) {
+          peer.addRemoteCandidate(candidate);
+        }
+        sendJson(res, 200, { ok: true }, { ...SECURITY_HEADERS, "Cache-Control": "no-store" });
+        return true;
+      }
+
+      if (action === "close") {
+        const peerId = String(body.peerId || "").trim();
+        const peer = webrtcMgr.getPeer(peerId);
+        if (peer && (!rawClientId || peer.clientId === rawClientId)) {
+          if (linkedMeta && linkedMeta.p2pPeer === peer) {
+            detachP2pFromMeta(linkedMeta, { closePeer: true, reason: "client_signal_close", notifyWs: false });
+          } else {
+            peer.close("client_signal_close");
+          }
+        }
+        sendJson(res, 200, { ok: true }, { ...SECURITY_HEADERS, "Cache-Control": "no-store" });
+        return true;
+      }
+
+      sendJson(res, 400, { ok: false, error: "Unsupported signaling action" }, SECURITY_HEADERS);
+      return true;
+    }
+
+    if (req.method === "POST" && pathname === "/api/ui/stream/subscribe") {
+      let body;
+      try {
+        body = await readJsonBody(req, 32 * 1024);
+      } catch {
+        sendJson(res, 400, { ok: false, error: "Invalid request payload" }, SECURITY_HEADERS);
+        return true;
+      }
+      const clientId = String(body.clientId || "").trim();
+      const meta = clientId ? sseClientsById.get(clientId) : null;
+      if (!meta) {
+        sendJson(res, 404, { ok: false, error: "Stream client not found" }, SECURITY_HEADERS);
+        return true;
+      }
+      const nextSub = applyClientSubscription(meta, body);
+      sendJson(
+        res,
+        200,
+        { ok: true, clientId: meta.id, ...nextSub },
+        { ...SECURITY_HEADERS, "Cache-Control": "no-store" }
+      );
       return true;
     }
 
     sendJson(res, 404, { ok: false, error: "Not Found" }, SECURITY_HEADERS);
+    return true;
+  }
+
+  function handleUpgrade(req, socket, head, parsedUrl = null) {
+    let url = parsedUrl;
+    if (!url) {
+      try {
+        url = new URL(req.url || "/", "http://localhost");
+      } catch {
+        try {
+          socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+          socket.destroy();
+        } catch {}
+        return true;
+      }
+    }
+    if (url.pathname !== "/api/ui/ws") return false;
+
+    syncSecretRotationState();
+    const wsAuth = resolveUiAuth(req, url, { allowWsSubprotocol: true, allowWsTicket: true });
+    if (!checkUiOriginForRequest(req, wsAuth)) {
+      try {
+        socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+        socket.destroy();
+      } catch {}
+      return true;
+    }
+    if (!wsAuth.authenticated) {
+      try {
+        socket.write(
+          'HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json; charset=utf-8\r\nConnection: close\r\n\r\n{"ok":false,"error":"Unauthorized"}'
+        );
+        socket.destroy();
+      } catch {}
+      return true;
+    }
+
+    const wsRenewal = buildSlidingRenewal(req, wsAuth, {
+      includeBearerHeader:
+        wsAuth.isBearerLike || isMobileClientHeader(req) || isTrustedMobileOriginHeader(req),
+    });
+    const wsExtraHeaders = {
+      ...SECURITY_HEADERS,
+      ...wsRenewal.headers,
+      ...(wsAuth.selectedSubprotocol ? { "Sec-WebSocket-Protocol": wsAuth.selectedSubprotocol } : {}),
+    };
+
+    const subscribedSessionId = String(url.searchParams.get("sessionId") || "").trim();
+    const subscribedTerminalId = String(url.searchParams.get("terminalId") || "").trim();
+    const subscribedWorkspaceCwd = String(url.searchParams.get("workspaceCwd") || "").trim();
+    const sinceVersion = String(url.searchParams.get("version") || url.searchParams.get("sinceVersion") || "").trim();
+    const clientId = normalizeLiveClientId(url.searchParams.get("clientId"));
+
+    const meta = createLiveClientMeta({
+      kind: "ws",
+      transport: null,
+      clientId,
+      sessionId: subscribedSessionId,
+      terminalId: subscribedTerminalId,
+      workspaceCwd: subscribedWorkspaceCwd,
+    });
+
+    const ws = acceptWebSocketUpgrade(req, socket, head, {
+      maxMessageBytes: 1024 * 1024,
+      keepaliveMs: 25_000,
+      extraHeaders: wsExtraHeaders,
+      onText(text) {
+        syncSecretRotationState();
+        if (ws.closed) return;
+        let msg;
+        try {
+          msg = JSON.parse(text);
+        } catch {
+          return;
+        }
+        if (!msg || typeof msg !== "object") return;
+        if (msg.type === "webrtc_offer") {
+          const sdp = String(msg.sdp || "");
+          const attemptId = String(msg.attemptId || "");
+          if (!sdp.trim()) return;
+          let peer = null;
+          try {
+            peer = createBoundWebRtcPeer({
+              meta,
+              clientId: meta.id,
+              secretKey: meta.secretKey,
+            });
+          } catch (err) {
+            ws.sendJson({
+              type: "webrtc_error",
+              attemptId,
+              error: err?.message || "WebRTC limit reached",
+            });
+            return;
+          }
+          void peer
+            .acceptOffer(sdp)
+            .then((ans) => {
+              if (ws.closed) {
+                peer.close("ws_closed_during_offer");
+                return;
+              }
+              ws.sendJson({
+                type: "webrtc_answer",
+                peerId: ans.peerId,
+                attemptId,
+                sdp: ans.sdp,
+                iceServers: browserIceServers,
+              });
+            })
+            .catch((err) => {
+              peer.close("offer_failed");
+              if (!ws.closed) {
+                ws.sendJson({
+                  type: "webrtc_error",
+                  attemptId,
+                  error: err?.message || "Invalid SDP offer",
+                });
+              }
+            });
+          return;
+        }
+        if (msg.type === "webrtc_ice") {
+          const peerId = String(msg.peerId || "").trim();
+          const peer = peerId ? webrtcMgr.getPeer(peerId) : null;
+          if (peer && peer.clientId === meta.id && msg.candidate) {
+            peer.addRemoteCandidate(String(msg.candidate));
+          }
+          return;
+        }
+        if (msg.type === "webrtc_close") {
+          const peerId = String(msg.peerId || "").trim();
+          const peer = peerId ? webrtcMgr.getPeer(peerId) : meta.p2pPeer;
+          if (peer && peer.clientId === meta.id) {
+            if (meta.p2pPeer === peer) {
+              detachP2pFromMeta(meta, { closePeer: true, reason: "client_ws_close", notifyWs: false });
+            } else {
+              peer.close("client_ws_close");
+            }
+          }
+          return;
+        }
+        handleLiveProtocolMessage(meta, msg, { via: "ws" });
+      },
+      onClose() {
+        cleanupLiveClient(meta);
+      },
+    });
+    if (!ws) return true;
+
+    meta.transport = ws;
+    wsClients.set(ws, meta);
+    wsClientsById.set(clientId, meta);
+    ws.sendJson({
+      type: "connected",
+      transport: "ws",
+      clientId,
+      ...(wsRenewal.renewed
+        ? { renewedToken: wsRenewal.renewed.token, expiresAt: wsRenewal.renewed.expiresAt }
+        : {}),
+      webrtc: {
+        enabled: true,
+        iceServers: browserIceServers,
+      },
+      ...(subscribedSessionId ? { sessionId: subscribedSessionId } : {}),
+      ...(subscribedTerminalId ? { terminalId: subscribedTerminalId } : {}),
+      ...(subscribedWorkspaceCwd ? { workspaceCwd: subscribedWorkspaceCwd } : {}),
+      uiVersion: staticAssets.getVersion(),
+      time: new Date().toISOString(),
+    });
+    if (subscribedSessionId) {
+      sessionStream.subscribe(meta, subscribedSessionId, { sinceVersion });
+    }
     return true;
   }
 
@@ -1650,11 +3366,37 @@ export function createUiRouter({
     sessionStream.close();
     shellMgr.closeAll();
     sessionCtl.close();
-    for (const [res] of sseClients) {
-      try { res.end(); } catch {}
+    webrtcMgr.closeAll("server_shutdown");
+    for (const [ws] of Array.from(wsClients.entries())) {
+      try {
+        ws.close(1001, "server_shutdown");
+      } catch {}
+    }
+    wsClients.clear();
+    wsClientsById.clear();
+    for (const [res] of Array.from(sseClients.entries())) {
+      try {
+        res.end();
+      } catch {}
     }
     sseClients.clear();
+    sseClientsById.clear();
+    wsTickets.clear();
   }
 
-  return { handle, close, sessionCtl, shellMgr, getAssetVersion: () => staticAssets.getVersion() };
+  return {
+    handle,
+    handleUpgrade,
+    close,
+    sessionCtl,
+    shellMgr,
+    webrtcMgr,
+    getAssetVersion: () => staticAssets.getVersion(),
+    getLiveClientCounts: () => ({
+      ws: wsClients.size,
+      sse: sseClients.size,
+      webrtc: webrtcMgr.getActiveCount(),
+      webrtcOpen: webrtcMgr.getOpenCount(),
+    }),
+  };
 }

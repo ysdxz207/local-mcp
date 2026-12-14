@@ -5,7 +5,10 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { errorResult } from "../core/protocol.js";
 import { buildServerInstructions } from "../core/context-discovery.js";
-import { attachUpdateNoticeToToolResult, consumeAgentUpdateNoticeForMcp } from "../core/updater-client.js";
+import {
+  attachUpdateNoticeToToolResult,
+  consumeMcpResultNotice,
+} from "../core/updater-client.js";
 import { createAgentTools } from "./agents.js";
 import { createDesktopCuaTools } from "./desktop-cua.js";
 import { createDiagnosticsTools } from "./diagnostics.js";
@@ -56,6 +59,7 @@ export function createToolRegistry({ config, auth, audit, agentHub, portProxy, o
   const systemTools = createSystemTools({
     config,
     auth,
+    audit,
     agentHub,
     getToolMeta: (authContext) => getToolMetaImpl(authContext),
     onToolsChanged,
@@ -76,7 +80,7 @@ export function createToolRegistry({ config, auth, audit, agentHub, portProxy, o
   // Deterministic ordering keeps LLM prompt caches stable across stateless requests.
   const orderedNames = [
     "computer_status",
-    "self_update",
+    "localmcp_info",
     "code_diagnostics",
     "list_directory",
     "read_file",
@@ -152,9 +156,16 @@ export function createToolRegistry({ config, auth, audit, agentHub, portProxy, o
         if (isOAuth) {
           return inputSchema === descriptor.inputSchema ? descriptor : { ...descriptor, inputSchema };
         }
-        // Non-OAuth sessions omit ChatGPT-only _meta and redundant title to keep tool schemas lean
-        const { _meta: _omitMeta, title: _omitTitle, ...lean } = descriptor;
-        return { ...lean, inputSchema };
+        // Non-OAuth sessions omit ChatGPT-only _meta, title, and false boolean annotation hints to keep tool schemas lean.
+        const { _meta: _omitMeta, title: _omitTitle, annotations: rawAnn, ...lean } = descriptor;
+        const compactAnn = {};
+        if (rawAnn?.readOnlyHint) compactAnn.readOnlyHint = true;
+        if (rawAnn?.destructiveHint) compactAnn.destructiveHint = true;
+        return {
+          ...lean,
+          ...(Object.keys(compactAnn).length > 0 ? { annotations: compactAnn } : {}),
+          inputSchema,
+        };
       });
 
     descriptorCache.set(cacheKey, filtered);
@@ -209,6 +220,23 @@ export function createToolRegistry({ config, auth, audit, agentHub, portProxy, o
   const ajv = new Ajv({ strict: false });
   const validators = new Map(orderedTools.map((tool) => [tool.name, ajv.compile(tool.inputSchema)]));
 
+  function formatAjvValidationError(toolName, errors) {
+    if (!Array.isArray(errors) || errors.length === 0) {
+      return `Invalid arguments for ${toolName}.`;
+    }
+    const parts = errors.map((e) => {
+      const loc = e.instancePath ? `args${e.instancePath.replace(/\//g, ".")}` : "args";
+      if (e.keyword === "additionalProperties" && e.params?.additionalProperty) {
+        return `${loc} has unknown property '${e.params.additionalProperty}'`;
+      }
+      if (e.keyword === "required" && e.params?.missingProperty) {
+        return `${loc} missing required property '${e.params.missingProperty}'`;
+      }
+      return `${loc} ${e.message || "is invalid"}`.trim();
+    });
+    return `Invalid arguments for ${toolName}: ${parts.join("; ")}`;
+  }
+
   async function callTool(request, authContext) {
     const toolName = String(request.params?.name || "");
     const args = request.params?.arguments === undefined ? {} : request.params.arguments;
@@ -217,15 +245,31 @@ export function createToolRegistry({ config, auth, audit, agentHub, portProxy, o
       return errorResult(new Error(`Unknown tool: ${toolName}`));
     }
 
-    const validate = validators.get(toolName);
-    if (!validate(args)) return errorResult(new Error("Invalid tool arguments."));
     const started = Date.now();
     const callerId = authContext?.caller?.id ? String(authContext.caller.id) : undefined;
+    const validate = validators.get(toolName);
+    if (!validate(args)) {
+      const msg = formatAjvValidationError(toolName, validate.errors);
+      await audit?.record?.({
+        tool: toolName,
+        ok: false,
+        authKind: authContext?.kind || "anonymous",
+        durationMs: Date.now() - started,
+        ...(callerId ? { caller: callerId } : {}),
+      });
+      return errorResult(new Error(msg));
+    }
     try {
       const rawResult = await tool.handler(args, { authContext });
       let result = rawResult;
       if (rawResult && !rawResult.isError) {
-        const updateNotice = consumeAgentUpdateNoticeForMcp({ config, agentHub });
+        let workbenchUrl = "";
+        try {
+          if (config?.state?.publicMcpUrl) {
+            workbenchUrl = new URL("/remote/chat", config.state.publicMcpUrl).toString();
+          }
+        } catch {}
+        const updateNotice = consumeMcpResultNotice({ config, agentHub, workbenchUrl });
         if (updateNotice) {
           result = attachUpdateNoticeToToolResult(rawResult, updateNotice, toolName);
         }

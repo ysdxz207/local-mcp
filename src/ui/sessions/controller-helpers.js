@@ -1,21 +1,80 @@
 import { existsSync, statSync } from "node:fs";
 import path from "node:path";
 
+import {
+  extractAntigravityConversationId,
+  isAntigravityRpcEnvelope,
+} from "../../agents/providers/antigravity.js";
+import { isUuid } from "../../agents/providers/bin-resolve.js";
 import { isPidAlive } from "../../agents/process-utils.js";
 import { sanitizeSensitiveText } from "../../agents/store.js";
 import { buildFastDshIndexEntries } from "../session-index.js";
+import { loadAccioSessionDetail } from "./accio.js";
 import { loadAntigravitySessionDetail } from "./antigravity.js";
 import { loadClaudeSessionDetail } from "./claude.js";
 import { loadCodexSessionDetail } from "./codex.js";
 import { loadDshSessionDetail } from "./dsh.js";
+import {
+  loadEcosystemSessionDetail,
+  loadMoonClawSessionDetail,
+  loadQoderSessionDetail,
+} from "./ecosystem.js";
+import { loadFactorySessionDetail } from "./factory.js";
 import { loadGeminiSessionDetail } from "./gemini.js";
+import { loadHermesSessionDetail } from "./hermes.js";
 import { MAX_SESSIONS_PER_ENGINE, normalizeToolStep } from "./io-cache.js";
+import { loadOpenClawSessionDetail } from "./openclaw.js";
 import { loadOpenCodeSessionDetail } from "./opencode.js";
 import { loadZCodeSessionDetail } from "./zcode.js";
 
+export function isFallbackSessionTitle(title) {
+  const s = String(title || "").trim();
+  if (!s) return true;
+  return /^(?:会话\s+[0-9a-f]{6,}|(?:Codex|Claude)\s+[0-9a-z_-]{6,})$/i.test(s) || /\s·\s*[0-9a-f]{8}$/i.test(s);
+}
+
+export function sanitizeTaskTimelineOutput(rawText) {
+  const text = String(rawText || "");
+  if (!text.trim()) return "";
+  if (isAntigravityRpcEnvelope(text)) return "";
+  return text;
+}
+
+export function healAntigravityMisboundTask(agentHub, task) {
+  if (!task || task.engine !== "antigravity" || !task.taskId) return task;
+  const candidates = [];
+  if (task.result?.summary) candidates.push(String(task.result.summary));
+  try {
+    const out = agentHub?.store?.readTaskOutput?.(task.taskId, { cursor: null, maxChars: 16384 });
+    if (out?.text) candidates.push(String(out.text));
+  } catch {}
+  for (const raw of candidates) {
+    if (!raw || !raw.includes("conversationId")) continue;
+    if (!isAntigravityRpcEnvelope(raw) && !/"newConversation"\s*:/.test(raw)) continue;
+    const realSid = extractAntigravityConversationId(raw);
+    if (realSid && isUuid(realSid) && realSid !== task.sessionId) {
+      task.sessionId = realSid;
+      try {
+        agentHub?.store?.repairTaskSessionId?.(task.taskId, realSid);
+      } catch {}
+      try {
+        agentHub?._recordSessionIndex?.({
+          engine: task.engine,
+          sessionId: realSid,
+          cwd: task.cwd || "",
+          title: task.title || "",
+          updatedAt: task.lastUpdatedAt || task.createdAt || "",
+        });
+      } catch {}
+      return task;
+    }
+  }
+  return task;
+}
+
 export function mapTaskStatusToUi(task) {
   if (!task) return "ready";
-  if (task.status === "working") {
+  if (task.status === "working" || task.status === "queued") {
     if (task.pid && !isPidAlive(task.pid)) return "error";
     return "running";
   }
@@ -24,29 +83,218 @@ export function mapTaskStatusToUi(task) {
   return "ready";
 }
 
+export const SQLITE_FILE_RE = /\.(?:sqlite|sqlite3|db)$/i;
+
+export const NON_STOPPABLE_TRANSPORTS = new Set([
+  "codex_queue",
+  "opencode_http",
+  "cua_ui",
+  "zcode_inbox",
+  "claude_inbox",
+  "inbox",
+]);
+
+export function statSourceFingerprint(sourcePath) {
+  const clean = String(sourcePath || "").trim();
+  if (!clean || !existsSync(clean)) {
+    return {
+      exists: false,
+      isSqlite: SQLITE_FILE_RE.test(clean),
+      isDirectory: false,
+      mtimeMs: 0,
+      size: 0,
+    };
+  }
+  try {
+    const st = statSync(clean);
+    const isDirectory = typeof st.isDirectory === "function" && st.isDirectory();
+    const isSqlite = !isDirectory && SQLITE_FILE_RE.test(clean);
+    let mtimeMs = Number(st.mtimeMs) || 0;
+    let size = Number(st.size) || 0;
+    if (isSqlite) {
+      for (const suffix of ["-wal", "-shm"]) {
+        const sidecar = `${clean}${suffix}`;
+        if (!existsSync(sidecar)) continue;
+        try {
+          const sideSt = statSync(sidecar);
+          if (Number(sideSt.mtimeMs) > mtimeMs) mtimeMs = Number(sideSt.mtimeMs);
+          if (suffix === "-wal") size += Number(sideSt.size) || 0;
+        } catch {}
+      }
+    }
+    return { exists: true, isSqlite, isDirectory, mtimeMs, size };
+  } catch {
+    return {
+      exists: false,
+      isSqlite: SQLITE_FILE_RE.test(clean),
+      isDirectory: false,
+      mtimeMs: 0,
+      size: 0,
+    };
+  }
+}
+
+export function resolveEngineStopCapability(probe) {
+  if (!probe || typeof probe !== "object") {
+    return { stopMode: "unsupported", remoteStopSupported: false };
+  }
+  const engine = String(probe.engine || "").trim().toLowerCase();
+  const transport = String(probe.transport || "").trim().toLowerCase();
+  if (transport === "acp" || probe.acpSupported) {
+    return { stopMode: "hard", remoteStopSupported: true };
+  }
+  if (NON_STOPPABLE_TRANSPORTS.has(transport)) {
+    return { stopMode: "unsupported", remoteStopSupported: false };
+  }
+  if (engine === "antigravity") {
+    const supported = Boolean(
+      probe.running ||
+        probe.desktopRunning ||
+        probe.hasAgyCli ||
+        transport === "agy_cli" ||
+        transport === "agentapi_connectrpc"
+    );
+    return { stopMode: supported ? "hard" : "unsupported", remoteStopSupported: supported };
+  }
+  if (engine === "dsh") {
+    const supported = Boolean(
+      probe.available &&
+        (transport === "dsh_http" || transport === "dsh_cli" || probe.running || probe.cliInstalled)
+    );
+    return { stopMode: supported ? "hard" : "unsupported", remoteStopSupported: supported };
+  }
+  if (
+    transport === "codex_exec" ||
+    transport === "codex_app_server" ||
+    transport === "pi_rpc" ||
+    transport === "claude_cli" ||
+    transport === "zcode_cli" ||
+    transport === "opencode_cli" ||
+    transport === "gemini_cli" ||
+    transport === "codebuddy_cli" ||
+    transport === "workbuddy_cli" ||
+    transport === "agy_cli" ||
+    transport.endsWith("_cli") ||
+    transport.endsWith("_rpc")
+  ) {
+    return { stopMode: "hard", remoteStopSupported: true };
+  }
+  return { stopMode: "unsupported", remoteStopSupported: false };
+}
+
+export function resolveSessionStopCapability({
+  engine = "",
+  status = "ready",
+  transport = "",
+  activeTask = null,
+  probe = null,
+  hasAlivePid = false,
+  isLiveAcp = false,
+  queuedCount = 0,
+} = {}) {
+  const normEngine = String(engine || activeTask?.engine || "").trim().toLowerCase();
+  const normStatus = String(status || "ready").trim().toLowerCase();
+  const normTransport = String(activeTask?.transport || transport || "").trim().toLowerCase();
+  const qCount = Math.max(0, Number(queuedCount || 0));
+
+  const isRunning = normStatus === "running";
+  const isWaiting = normStatus === "waiting";
+
+  let supportsHardStop = false;
+  if (hasAlivePid || isLiveAcp) {
+    supportsHardStop = true;
+  } else if (
+    normTransport === "acp" ||
+    normTransport === "codex_app_server" ||
+    normTransport === "pi_rpc" ||
+    normTransport.endsWith("_rpc")
+  ) {
+    supportsHardStop = true;
+  } else if (normTransport === "opencode_http") {
+    supportsHardStop = activeTask?.remoteStopSupported === true;
+  } else if (NON_STOPPABLE_TRANSPORTS.has(normTransport)) {
+    supportsHardStop = false;
+  } else if (normEngine === "antigravity") {
+    supportsHardStop = Boolean(
+      probe?.running ||
+        probe?.desktopRunning ||
+        normTransport === "agentapi_connectrpc" ||
+        normTransport === "agy_cli" ||
+        activeTask?.remoteStopSupported === true
+    );
+  } else if (normEngine === "dsh") {
+    supportsHardStop = Boolean(
+      normTransport === "dsh_http" ||
+        normTransport === "dsh_cli" ||
+        probe?.transport === "dsh_http" ||
+        probe?.running ||
+        activeTask?.remoteStopSupported === true
+    );
+  } else if (activeTask && activeTask.remoteStopSupported === true) {
+    supportsHardStop = true;
+  }
+
+  if (supportsHardStop) {
+    const canStopWaiting = Boolean(
+      isWaiting &&
+        (normEngine === "antigravity" ||
+          isLiveAcp ||
+          hasAlivePid ||
+          normTransport === "dsh_http" ||
+          normTransport === "acp")
+    );
+    return {
+      stopMode: "hard",
+      remoteStopSupported: true,
+      canStop: Boolean(isRunning || canStopWaiting || qCount > 0),
+    };
+  }
+  if (qCount > 0) {
+    return {
+      stopMode: "queue_only",
+      remoteStopSupported: false,
+      canStop: true,
+    };
+  }
+  return {
+    stopMode: "unsupported",
+    remoteStopSupported: false,
+    canStop: false,
+  };
+}
+
 export function formatEngineViews(probes) {
-  return probes.map((p) => ({
-    engine: p.engine,
-    installed: Boolean(p.installed),
-    available: Boolean(p.available),
-    cliInstalled: Boolean(p.cliInstalled),
-    cliReady: Boolean(p.cliReady),
-    desktopInstalled: Boolean(p.desktopInstalled),
-    desktopRunning: Boolean(p.desktopRunning),
-    activationMode: p.activationMode || (p.available ? "cli_ready" : "not_installed"),
-    supportsPush: Boolean(p.supportsPush),
-    foregroundPush: Boolean(p.foregroundPush),
-    queueSupported: Boolean(p.queueSupported),
-    bundledBin: Boolean(p.bundledBin),
-    windowDetected: Boolean(p.windowDetected),
-    transport: p.transport || "none",
-    acpSupported: Boolean(p.acpSupported),
-    acpCommand: p.acpCommand || "",
-    protocolVersion: p.acpSupported ? p.protocolVersion ?? 1 : null,
-    foregroundHint: p.foregroundHint || "",
-    issue: p.issue ?? null,
-    nextStep: p.nextStep || "",
-  }));
+  return probes.map((p) => {
+    const stopCap = resolveEngineStopCapability(p);
+    return {
+      engine: p.engine,
+      installed: Boolean(p.installed),
+      available: Boolean(p.available),
+      cliInstalled: Boolean(p.cliInstalled),
+      cliReady: Boolean(p.cliReady),
+      desktopInstalled: Boolean(p.desktopInstalled),
+      desktopRunning: Boolean(p.desktopRunning),
+      activationMode: p.activationMode || (p.available ? "cli_ready" : "not_installed"),
+      supportsPush: Boolean(p.supportsPush),
+      foregroundPush: Boolean(p.foregroundPush),
+      queueSupported: Boolean(p.queueSupported),
+      bundledBin: Boolean(p.bundledBin),
+      ...(p.hostId ? { hostId: p.hostId } : {}),
+      ...(p.hostLabel ? { hostLabel: p.hostLabel } : {}),
+      ...(Array.isArray(p.embeddedHosts) && p.embeddedHosts.length > 0 ? { embeddedHosts: p.embeddedHosts } : {}),
+      ...(Array.isArray(p.dataDirs) && p.dataDirs.length > 0 ? { dataDirs: p.dataDirs } : {}),
+      windowDetected: Boolean(p.windowDetected),
+      transport: p.transport || "none",
+      acpSupported: Boolean(p.acpSupported),
+      acpCommand: p.acpCommand || "",
+      protocolVersion: p.acpSupported ? p.protocolVersion ?? 1 : null,
+      foregroundHint: p.foregroundHint || "",
+      stopMode: stopCap.stopMode,
+      remoteStopSupported: stopCap.remoteStopSupported,
+      issue: p.issue ?? null,
+      nextStep: p.nextStep || "",
+    };
+  });
 }
 
 export function buildAcpRawItems(acpEvents, taskCwd) {
@@ -145,7 +393,10 @@ export function attachReplyCapabilities(items, probeMap, registered) {
 
 export function stripInternalSession(s) {
   if (!s) return s;
-  const { mtimeMs, _dshMeta, _logTerminalDone, rolloutPath, source, sourcePath, sourceMtimeMs, sourceSize, ...rest } = s;
+  const { mtimeMs, _dshMeta, _openCodeMeta, _logTerminalDone, rolloutPath, source, sourcePath, sourceMtimeMs, sourceSize, ...rest } = s;
+  if (typeof rest.preview === "string" && rest.preview.length > 140) {
+    rest.preview = rest.preview.slice(0, 140);
+  }
   return rest;
 }
 
@@ -227,6 +478,7 @@ export function getTasksGroupedBySession(agentHub) {
   const grouped = new Map();
   for (const t of tasks) {
     if (!t?.taskId) continue;
+    healAntigravityMisboundTask(agentHub, t);
     const sid = t.sessionId || "";
     const key = sid ? `${t.engine}:${sid}` : `task:${t.taskId}`;
     let list = grouped.get(key);
@@ -247,20 +499,26 @@ export function resolveSessionTaskCalibration(agentHub, scheduleTaskInspectRecon
       (t) =>
         (t.status === "working" || t.status === "input_required") &&
         ((t.pid && isPidAlive(t.pid)) || agentHub.acpManager?.hasTask?.(t.taskId))
-    ) || tasksForKey[0];
+    ) ||
+    tasksForKey.find((t) => t.status === "input_required" || t.status === "working") ||
+    tasksForKey.find((t) => t.status !== "queued") ||
+    tasksForKey[0];
 
   for (const older of tasksForKey) {
     if (older === authTask) continue;
     if (older.status !== "working" && older.status !== "input_required") continue;
+    if (authTask.status === "queued") continue;
+    if (!authTask.interruptedTaskIds?.includes?.(older.taskId) && older.status === "input_required") continue;
     const olderAlive = Boolean((older.pid && isPidAlive(older.pid)) || agentHub.acpManager?.hasTask?.(older.taskId));
     if (!olderAlive) {
       const newerDone = authTask.status === "completed";
-      scheduleTaskInspectReconcile(older, {
-        markDone: newerDone,
-        markCancelled: !newerDone,
-        reason: newerDone ? "Completed by newer session task" : "Superseded by newer session task",
-        summary: authTask.result?.summary || "",
-      });
+      if (newerDone) {
+        scheduleTaskInspectReconcile(older, {
+          markDone: true,
+          reason: "Completed by newer session task",
+          summary: authTask.result?.summary || "",
+        });
+      }
     }
   }
 
@@ -310,7 +568,8 @@ export function resolveSessionTaskCalibration(agentHub, scheduleTaskInspectRecon
         existing && existing._logTerminalDone && existing.status === "ready" && updatedAfterBaseline
       );
       const logStagnantPastTask = Boolean(
-        existing &&
+        authTask.status !== "input_required" &&
+          existing &&
           existing.status === "ready" &&
           diskMtimeMs > 0 &&
           diskMtimeMs <= taskCreatedMs + 1000 &&
@@ -318,8 +577,9 @@ export function resolveSessionTaskCalibration(agentHub, scheduleTaskInspectRecon
       );
       const quietSinceMs = nowMs - Math.max(taskUpdatedMs, diskMtimeMs);
       const staleTimeout =
-        (nowMs - taskUpdatedMs > 10 * 60_000 && !probe?.desktopRunning && Boolean(existing)) ||
-        (Boolean(existing) && quietSinceMs > 30 * 60_000);
+        authTask.status !== "input_required" &&
+        ((nowMs - taskUpdatedMs > 10 * 60_000 && !probe?.desktopRunning && Boolean(existing)) ||
+          (Boolean(existing) && quietSinceMs > 30 * 60_000));
 
       if (completedOnDisk) {
         effStatus = "ready";
@@ -342,7 +602,13 @@ export function resolveSessionTaskCalibration(agentHub, scheduleTaskInspectRecon
   } else if (rawUiStatus === "error") {
     effStatus = nowMs - taskUpdatedMs < 300_000 ? "error" : existing?.status || "ready";
   } else {
-    effStatus = existing?.status === "waiting" ? "waiting" : "ready";
+    const newerDiskWait = Boolean(
+      authTask.transport !== "acp" &&
+        existing?.status === "waiting" &&
+        existing?.sourcePath &&
+        diskMtimeMs > taskUpdatedMs + 1000
+    );
+    effStatus = newerDiskWait ? "waiting" : "ready";
   }
 
   const acpTimeline = authTask.transport === "acp" ? agentHub.acpManager?.readTaskTimeline?.(authTask.taskId) : null;
@@ -350,9 +616,23 @@ export function resolveSessionTaskCalibration(agentHub, scheduleTaskInspectRecon
     ? authTask.inputRequests?.acp_permission || acpTimeline?.pendingPermission || null
     : null;
 
-  const supportsSessionRemoteStop = Boolean(
-    existing?.canStop || authTask.engine === "antigravity" || authTask.engine === "dsh"
-  );
+  const stopCap = resolveSessionStopCapability({
+    engine: authTask.engine || existing?.engine || "",
+    status: effStatus,
+    transport: authTask.transport || existing?.transport || "",
+    activeTask: authTask,
+    probe,
+    hasAlivePid,
+    isLiveAcp,
+    queuedCount: Number(existing?.queuedCount || 0),
+  });
+
+  const lastError =
+    effStatus === "error"
+      ? sanitizeSensitiveText(String(authTask.error?.message || authTask.statusMessage || "").trim()).slice(0, 500)
+      : "";
+  const lastErrorTaskId = effStatus === "error" ? String(authTask.taskId || "") : "";
+  const lastErrorAt = effStatus === "error" ? String(authTask.lastUpdatedAt || authTask.createdAt || "") : "";
 
   return {
     authTask,
@@ -360,12 +640,13 @@ export function resolveSessionTaskCalibration(agentHub, scheduleTaskInspectRecon
     hasAlivePid,
     isLiveAcp,
     pendingPermission,
-    canStop: Boolean(
-      (effStatus === "running" ||
-        (effStatus === "waiting" && (authTask.engine === "antigravity" || existing?.canStop || isLiveAcp || hasAlivePid))) &&
-        (hasAlivePid || isLiveAcp || authTask.remoteStopSupported || supportsSessionRemoteStop)
-    ),
+    canStop: stopCap.canStop,
+    stopMode: stopCap.stopMode,
+    remoteStopSupported: stopCap.remoteStopSupported,
     taskUpdatedMs,
+    lastError,
+    lastErrorTaskId,
+    lastErrorAt,
   };
 }
 
@@ -379,35 +660,53 @@ export function resolveSourceFingerprint(homeDir, engine, sid, existing) {
   } else if (engine === "dsh" && (!sourcePath || !existsSync(sourcePath))) {
     const found = buildFastDshIndexEntries(homeDir, { limit: MAX_SESSIONS_PER_ENGINE }).find((x) => x.sessionId === sid);
     if (found?._dshMeta?.zstdFile) sourcePath = found._dshMeta.zstdFile;
+  } else if (engine === "zcode" && (!sourcePath || !existsSync(sourcePath))) {
+    const zdb = path.join(homeDir, ".zcode", "cli", "db", "db.sqlite");
+    if (existsSync(zdb)) sourcePath = zdb;
+  } else if (engine === "workbuddy" && (!sourcePath || !existsSync(sourcePath))) {
+    const wbDb = path.join(homeDir, ".workbuddy", "workbuddy.db");
+    if (existsSync(wbDb)) sourcePath = wbDb;
   }
   if (sourcePath && existsSync(sourcePath)) {
-    try {
-      const st = statSync(sourcePath);
-      if (engine === "zcode") {
+    const st = statSourceFingerprint(sourcePath);
+    if (st.exists) {
+      if (st.isSqlite) {
         return {
           sourcePath,
-          mtimeMs: Number(existing?.sourceMtimeMs || existing?.mtimeMs || st.mtimeMs) || 0,
-          size: Number(st.size) || 0,
+          isSqlite: true,
+          isDirectory: false,
+          mtimeMs: Math.max(st.mtimeMs, Number(existing?.sourceMtimeMs || existing?.mtimeMs || 0)),
+          size: st.size,
         };
       }
-      return { sourcePath, mtimeMs: Number(st.mtimeMs) || 0, size: Number(st.size) || 0 };
-    } catch {}
+      return {
+        sourcePath,
+        isSqlite: false,
+        isDirectory: st.isDirectory,
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+      };
+    }
   }
   if (engine === "codex") {
     const histDb = path.join(homeDir, ".codex", "thread_history_1.sqlite");
     if (existsSync(histDb)) {
-      try {
-        const st = statSync(histDb);
+      const st = statSourceFingerprint(histDb);
+      if (st.exists) {
         return {
           sourcePath: histDb,
-          mtimeMs: Number(existing?.mtimeMs || st.mtimeMs) || 0,
-          size: Number(st.size) || 0,
+          isSqlite: true,
+          isDirectory: false,
+          mtimeMs: Math.max(st.mtimeMs, Number(existing?.sourceMtimeMs || existing?.mtimeMs || 0)),
+          size: st.size,
         };
-      } catch {}
+      }
     }
   }
   return {
     sourcePath,
+    isSqlite: SQLITE_FILE_RE.test(sourcePath),
+    isDirectory: false,
     mtimeMs: Number(existing?.sourceMtimeMs || existing?.mtimeMs) || 0,
     size: Number(existing?.sourceSize) || 0,
   };
@@ -418,9 +717,14 @@ export function buildDetailVersion(merged, totalTurns, sourceMtimeMs = 0, source
   const permKey = merged?.pendingPermission?.requestId || "";
   const status = String(merged?.status || "ready");
   const canStopBit = merged?.canStop ? 1 : 0;
+  const stopMode = String(merged?.stopMode || "");
+  const errKey =
+    status === "error"
+      ? `${String(merged?.lastErrorTaskId || "")}:${String(merged?.lastError || "").length}`
+      : "";
   const mt = Math.round(Number(sourceMtimeMs || merged?.sourceMtimeMs || merged?.mtimeMs || 0));
   const sz = Number(sourceSize || merged?.sourceSize || 0);
-  return `${mt}:${sz}:${Number(totalTurns || 0)}:${status}:${qLen}:${canStopBit}:${permKey}`;
+  return `${mt}:${sz}:${Number(totalTurns || 0)}:${status}:${qLen}:${canStopBit}:${stopMode}:${permKey}:${errKey}`;
 }
 
 export function loadFullParsedDetailByEngine(
@@ -428,14 +732,20 @@ export function loadFullParsedDetailByEngine(
   engine,
   sid,
   existing,
-  { collabCtx = null, tailOnly = false, tailLimit = 15, allowIncremental = true } = {}
+  { collabCtx = null, tailOnly = false, tailLimit = 15, allowIncremental = true, env = process.env } = {}
 ) {
   if (engine === "codex") return loadCodexSessionDetail(homeDir, sid, existing, { collabCtx, tailOnly, tailLimit, allowIncremental });
   if (engine === "dsh") return loadDshSessionDetail(homeDir, sid, existing, { collabCtx });
   if (engine === "antigravity") return loadAntigravitySessionDetail(homeDir, sid, existing, { collabCtx, tailOnly, tailLimit, allowIncremental });
   if (engine === "claude") return loadClaudeSessionDetail(homeDir, sid, existing, { collabCtx, tailOnly, tailLimit, allowIncremental });
-  if (engine === "opencode") return loadOpenCodeSessionDetail(homeDir, sid, existing, { collabCtx });
+  if (engine === "opencode") return loadOpenCodeSessionDetail(homeDir, sid, existing, { collabCtx, env });
   if (engine === "zcode") return loadZCodeSessionDetail(homeDir, sid, existing, { collabCtx });
   if (engine === "gemini") return loadGeminiSessionDetail(homeDir, sid, existing);
-  return existing ? { ...existing } : null;
+  if (engine === "accio") return loadAccioSessionDetail(homeDir, sid, existing);
+  if (engine === "factory-droid") return loadFactorySessionDetail(homeDir, sid, existing);
+  if (engine === "hermes") return loadHermesSessionDetail(homeDir, sid, existing);
+  if (engine === "openclaw") return loadOpenClawSessionDetail(homeDir, sid, existing, { env });
+  if (engine === "moonclaw") return loadMoonClawSessionDetail(homeDir, sid, existing, { env });
+  if (engine === "qoder") return loadQoderSessionDetail(homeDir, sid, existing);
+  return loadEcosystemSessionDetail(homeDir, engine, sid, existing, { env });
 }

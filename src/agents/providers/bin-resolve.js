@@ -1,9 +1,10 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, realpathSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 import { pushViaCua } from "../cua-push.js";
+import { inferEngineFromBinNames } from "../embedded-runtimes.js";
 import {
   ISSUE_CODES,
   createStructuredError,
@@ -11,6 +12,7 @@ import {
   findNvmAndNpmGlobalDirs,
   resolveExecutableWithOrigin,
 } from "../availability.js";
+import { scanAgentEcosystem } from "../ecosystem-discovery.js";
 
 export const PLATFORM = os.platform();
 export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -152,6 +154,79 @@ export function findBundledClaudeCandidates({
   return list.filter(Boolean);
 }
 
+function resolveZCodeCandidateTarget(candidatePath) {
+  let target = String(candidatePath || "").trim();
+  if (!target || !existsSync(target)) return { target: "", valid: false };
+  try {
+    target = realpathSync(target);
+  } catch {}
+  if (/entry\.cjs$/i.test(target) && existsSync(target)) {
+    try {
+      const raw = readFileSync(target, "utf8");
+      const m = raw.match(/require\(\s*['"]([^'"]+zcode\.cjs)['"]\s*\)/i);
+      if (m?.[1]) {
+        const shimTarget = m[1].trim();
+        if (!existsSync(shimTarget)) {
+          return { target: shimTarget, valid: false };
+        }
+        try {
+          return { target: realpathSync(shimTarget), valid: true };
+        } catch {
+          return { target: shimTarget, valid: true };
+        }
+      }
+    } catch {}
+  }
+  return { target, valid: existsSync(target) };
+}
+
+function readZCodeBuiltinRevisionForTarget(targetPath) {
+  if (!targetPath) return -1;
+  const dir = path.dirname(targetPath);
+  const candidates = [
+    path.join(dir, "provider", "zcode-builtin.json"),
+    path.resolve(dir, "..", "config", "provider", "zcode-builtin.json"),
+    path.resolve(dir, "../../../../../config/provider/zcode-builtin.json"),
+    path.join(dir, "resources", "config", "provider", "zcode-builtin.json"),
+  ];
+  for (const cfgPath of candidates) {
+    if (!existsSync(cfgPath)) continue;
+    try {
+      const doc = JSON.parse(readFileSync(cfgPath, "utf8"));
+      const rev = Number(doc?.revision);
+      if (Number.isFinite(rev)) return rev;
+    } catch {}
+  }
+  return -1;
+}
+
+function rankExistingZCodeCandidates(candidates) {
+  const existing = [];
+  const missing = [];
+  for (let i = 0; i < candidates.length; i += 1) {
+    const cand = candidates[i];
+    if (!cand || !existsSync(cand)) {
+      missing.push(cand);
+      continue;
+    }
+    const { target, valid } = resolveZCodeCandidateTarget(cand);
+    let mtimeMs = 0;
+    try {
+      if (valid && target) mtimeMs = Number(statSync(target).mtimeMs) || 0;
+    } catch {}
+    const revision = valid ? readZCodeBuiltinRevisionForTarget(target) : -1;
+    existing.push({ cand, valid: valid ? 1 : 0, revision, mtimeMs, idx: i });
+  }
+  existing.sort(
+    (a, b) =>
+      b.valid - a.valid ||
+      b.revision - a.revision ||
+      b.mtimeMs - a.mtimeMs ||
+      a.idx - b.idx
+  );
+  return [...existing.map((e) => e.cand), ...missing];
+}
+
 export function findBundledZCodeCandidates({
   platform = PLATFORM,
   home = os.homedir(),
@@ -160,17 +235,17 @@ export function findBundledZCodeCandidates({
   const localAppData = env.LOCALAPPDATA || path.join(home, "AppData", "Local");
   const progFiles = env.ProgramFiles || "C:\\Program Files";
   if (platform === "win32") {
-    return [
+    return rankExistingZCodeCandidates([
       path.join(home, ".zcode", "cli-shim", "entry.cjs"),
       path.join(progFiles, "ZCode", "resources", "glm", "zcode.cjs"),
       path.join(localAppData, "Programs", "ZCode", "resources", "glm", "zcode.cjs"),
-    ];
+    ]);
   }
   if (platform === "darwin") {
-    return [
+    return rankExistingZCodeCandidates([
       path.join(home, ".zcode", "cli-shim", "entry.cjs"),
       "/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs",
-    ];
+    ]);
   }
   return [path.join(home, ".zcode", "cli-shim", "entry.cjs")];
 }
@@ -220,7 +295,10 @@ export function findBundledAppExecutable(engine, { platform = PLATFORM, home = o
       ? ["/Applications/WorkBuddy.app"]
       : [],
     zcode: platform === "win32"
-      ? [path.join(progFiles, "ZCode", "ZCode.exe"), path.join(localAppData, "Programs", "ZCode", "ZCode.exe")]
+      ? rankExistingZCodeCandidates([
+          path.join(progFiles, "ZCode", "ZCode.exe"),
+          path.join(localAppData, "Programs", "ZCode", "ZCode.exe"),
+        ])
       : platform === "darwin"
       ? ["/Applications/ZCode.app"]
       : [],
@@ -239,10 +317,31 @@ export function findBundledAppExecutable(engine, { platform = PLATFORM, home = o
       : platform === "darwin"
       ? ["/Applications/OpenCode.app", "/Applications/OpenCode.app/Contents/Resources/bin/opencode"]
       : [],
+    accio: platform === "win32"
+      ? [path.join(localAppData, "Programs", "Accio", "Accio.exe")]
+      : platform === "darwin"
+      ? ["/Applications/Accio.app"]
+      : [],
+    cherrystudio: platform === "win32"
+      ? [path.join(localAppData, "Programs", "Cherry Studio", "Cherry Studio.exe"), path.join(progFiles, "Cherry Studio", "Cherry Studio.exe")]
+      : platform === "darwin"
+      ? ["/Applications/Cherry Studio.app"]
+      : [],
+    grokbot: platform === "win32"
+      ? [path.join(progFiles, "Grok Bot", "Grok Bot.exe"), path.join(localAppData, "Programs", "Grok Bot", "Grok Bot.exe")]
+      : platform === "darwin"
+      ? ["/Applications/Grok Bot.app"]
+      : [],
   };
   for (const p of map[engine] || []) {
     if (p && existsSync(p)) return p;
   }
+  try {
+    const eco = scanAgentEcosystem({ platform, home, env });
+    const hit = eco.byEngine.get(engine);
+    const exe = hit?.desktopExecutable || hit?.executable || "";
+    if (exe && existsSync(exe)) return exe;
+  } catch {}
   return "";
 }
 
@@ -255,12 +354,41 @@ const MAC_STANDALONE_CLI_HINTS = Object.freeze({
   dsh: "先手动打开 DeepSeek Harness.app 或将独立 dsh CLI 加入 PATH",
   workbuddy: "先手动打开 WorkBuddy.app 或安装独立 codebuddy CLI",
   zcode: "先手动打开 ZCode.app 或使用 zcode_inbox 通道",
+  openclaw: "npm i -g openclaw 或先手动打开 OpenClaw.app",
+  hermes: "uv tool install hermes-agent 或配置 ~/.hermes",
+  accio: "先手动打开 Accio.app",
+  "factory-droid": "先安装 Factory Desktop 或 droid CLI",
 });
 
-export function extractMacAppBundlePath(targetPath) {
+const QTN_FLAG_USER_APPROVED = 0x0040;
+
+/**
+ * Return true when a macOS com.apple.quarantine attribute carries QTN_FLAG_USER_APPROVED (0x0040).
+ */
+export function isMacQuarantineUserApproved(attrValue) {
+  const raw = String(attrValue ?? "").trim();
+  if (!raw) return false;
+  const hexToken = raw.split(";")[0].trim();
+  if (!/^[0-9a-f]+$/i.test(hexToken)) return false;
+  const flags = Number.parseInt(hexToken, 16);
+  return Number.isFinite(flags) && (flags & QTN_FLAG_USER_APPROVED) !== 0;
+}
+
+function safeRealpath(targetPath, realpathSyncFn = realpathSync) {
   const raw = String(targetPath || "").trim();
   if (!raw) return "";
-  const normalized = raw.replace(/\\/g, "/");
+  try {
+    const resolved = realpathSyncFn.native ? realpathSyncFn.native(raw) : realpathSyncFn(raw);
+    return String(resolved || "").trim() || raw;
+  } catch {
+    return raw;
+  }
+}
+
+export function extractMacAppBundlePath(targetPath, { realpathSyncFn = realpathSync } = {}) {
+  const resolved = safeRealpath(targetPath, realpathSyncFn);
+  if (!resolved) return "";
+  const normalized = resolved.replace(/\\/g, "/");
   const idx = normalized.toLowerCase().indexOf(".app/");
   if (idx > 0) {
     return normalized.slice(0, idx + 4);
@@ -273,16 +401,21 @@ export function extractMacAppBundlePath(targetPath) {
 
 export function inspectMacAppQuarantine(
   binPath,
-  { platform = PLATFORM, execFileSyncFn = execFileSync } = {}
+  { platform = PLATFORM, execFileSyncFn = execFileSync, realpathSyncFn = realpathSync } = {}
 ) {
   if (platform !== "darwin" || !binPath) {
     return { quarantined: false, appBundlePath: "", matchedPath: "", attrValue: "" };
   }
-  const appBundlePath = extractMacAppBundlePath(binPath);
+  const rawBin = String(binPath || "").trim();
+  const resolvedBin = safeRealpath(rawBin, realpathSyncFn);
+  const appBundlePath =
+    extractMacAppBundlePath(resolvedBin, { realpathSyncFn }) ||
+    extractMacAppBundlePath(rawBin, { realpathSyncFn });
   if (!appBundlePath) {
     return { quarantined: false, appBundlePath: "", matchedPath: "", attrValue: "" };
   }
-  const targets = Array.from(new Set([appBundlePath, String(binPath).trim()].filter(Boolean)));
+  const targets = Array.from(new Set([appBundlePath, resolvedBin, rawBin].filter(Boolean)));
+  let approvedAttrValue = "";
   for (const target of targets) {
     try {
       const out = execFileSyncFn("/usr/bin/xattr", ["-p", "com.apple.quarantine", target], {
@@ -291,19 +424,25 @@ export function inspectMacAppQuarantine(
         stdio: ["ignore", "pipe", "pipe"],
       });
       const attrValue = String(out ?? "").trim();
-      if (attrValue) {
-        return {
-          quarantined: true,
-          appBundlePath,
-          matchedPath: target,
-          attrValue,
-        };
+      if (!attrValue) continue;
+      if (isMacQuarantineUserApproved(attrValue)) {
+        approvedAttrValue = approvedAttrValue || attrValue;
+        if (target === appBundlePath) {
+          return { quarantined: false, appBundlePath, matchedPath: "", attrValue: approvedAttrValue };
+        }
+        continue;
       }
+      return {
+        quarantined: true,
+        appBundlePath,
+        matchedPath: target,
+        attrValue,
+      };
     } catch {
       // No com.apple.quarantine xattr on this path; check next target.
     }
   }
-  return { quarantined: false, appBundlePath, matchedPath: "", attrValue: "" };
+  return { quarantined: false, appBundlePath, matchedPath: "", attrValue: approvedAttrValue };
 }
 
 export function createMacQuarantineError({ engine = "", bin = "", appBundlePath = "" } = {}) {
@@ -360,6 +499,7 @@ export function createBinResolver({
   env,
   home,
   allowEverything,
+  engine = "",
 }) {
   return () => {
     if (typeof findBinOverride === "function") {
@@ -370,6 +510,8 @@ export function createBinResolver({
     if (!names.length) return { path: "", onPath: true };
     const extra = typeof extraCandidates === "function" ? extraCandidates() : extraCandidates;
     const opts = { env, home };
+    const targetEngine = engine || inferEngineFromBinNames(names);
+    if (targetEngine) opts.engine = targetEngine;
     if (allowEverything !== undefined) opts.allowEverything = allowEverything;
     return resolveExecutableWithOrigin(names, extra, opts);
   };

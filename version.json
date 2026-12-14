@@ -1,38 +1,42 @@
 {
-  "version": "0.2.7",
-  "releasedAt": "2026-12-11",
+  "version": "0.2.10",
+  "releasedAt": "2026-12-13",
   "releasePage": "https://github.com/ssesweb/local-mcp/releases/latest",
   "notes": [
-    "远程工作台与代码编辑全面升级：新增 5 档响应式架构、SQLite 持久索引与回合自动折叠、文件头魔数嗅探与行号/实时语法高亮/自动缩进编辑器、聊天框疑似密钥本地安全写入 .env，以及设备门户与 /remote/chat 零重定向路由",
-    "多智能体与实时操控增强：接入标准 ACP Client 适配层与共享分钟级额度分层圆环，新增仿 DSH 底部运行态状态条、单槽急停按钮与远程取消，修复 Antigravity 运行态误判与模型思考档位双向同步，并支持 Codex 自定义 Provider 凭证",
-    "Windows 体验与稳定性修复：新增 Windows 五档默认终端配置与 pwsh 7 探测修复，消除桌面端 GPU 黑闪并优化技能目录快捷打开与社区弹窗；修复 install.ps1 字节流解析（#12），升级 cross-spawn 至 7.1.2（#11），补强 Cloudflare QUIC 极速回退（#8）与便携版原地更新 CI 验证（#13）",
-    "安全与更新链路加固：统一 OAuth 与 /ui 标准认证页与静态资源内容指纹缓存破坏，加固更新状态机、Zip Slip 防护与失败安全校验，并补充旧版 Windows 便携版升级指引"
+    "Windows 升级拉起修复与双端静默进程树治理：修复 Windows PowerShell 5.1 二维数组解包导致热更新/全量升级无法自动重拉起新实例的问题（#18），并彻底解决静默命令弹窗与前后台边界问题，实现双端临时子进程树与脱管孙进程回收（#17）",
+    "WebSocket 单连接多路复用与克制型网络状态 UI：重构 /api/ui/ws 原生 WebSocket 长连接多路复用（含无断连持久 SSE 兜底），剥离业务请求测速与 4.5s 防抖静默重连，收敛移动端更多菜单网络诊断层级并修复冷启动延迟失真与 320px/390px 窄屏截断",
+    "移动端乐观秒开、分层返回栈与三栏手势导航：新增 0ms 乐观详情切换、骨架屏、Vite 8 构建分包与窗口化列表增量渲染，补齐手机/平板安卓返回键四层逐级收起（菜单→弹窗→侧栏→列表）、左中右三栏跟手滑动与顶部一键返回当前会话条",
+    "桌面端通道分页对齐、CF 前缀行与顶部居中提醒：通道货架锁定 544px 3 列整页步进分页并消除单页假翻页箭头，整合 CF 固定域名输入框与随机/切换图标按钮，并将桌面端 Toast 统一至顶部居中悬浮队列（最小化时退回系统通知）",
+    "全桌面智能体生态全景扫描与多引擎强兼容：新增宿主内嵌引擎识别（MiniMax Design 内置 OpenCode 等），原生接入阿里 Accio/Qoder/CoPaw、Factory Droid（含 MSIX）、Hermes Agent、OpenClaw/Moltbot/Clawdbot、MoonClaw 及类 Claw 衍生壳（AutoClaw、QClaw、LobsterAI、EasyClaw、MaxClaw、KimiClaw、ArkClaw、XClaw 启发式扫描），支持只读会话聚合、CUA 适配、Skills 自动同步与冷启提速"
   ],
   "notesI18n": {
     "zh": [
-      "远程工作台与代码编辑全面升级：新增 5 档响应式架构、SQLite 持久索引与回合自动折叠、文件头魔数嗅探与行号/实时语法高亮/自动缩进编辑器、聊天框疑似密钥本地安全写入 .env，以及设备门户与 /remote/chat 零重定向路由",
-      "多智能体与实时操控增强：接入标准 ACP Client 适配层与共享分钟级额度分层圆环，新增仿 DSH 底部运行态状态条、单槽急停按钮与远程取消，修复 Antigravity 运行态误判与模型思考档位双向同步，并支持 Codex 自定义 Provider 凭证",
-      "Windows 体验与稳定性修复：新增 Windows 五档默认终端配置与 pwsh 7 探测修复，消除桌面端 GPU 黑闪并优化技能目录快捷打开与社区弹窗；修复 install.ps1 字节流解析（#12），升级 cross-spawn 至 7.1.2（#11），补强 Cloudflare QUIC 极速回退（#8）与便携版原地更新 CI 验证（#13）",
-      "安全与更新链路加固：统一 OAuth 与 /ui 标准认证页与静态资源内容指纹缓存破坏，加固更新状态机、Zip Slip 防护与失败安全校验，并补充旧版 Windows 便携版升级指引"
+      "Windows 升级拉起修复与双端静默进程树治理：修复 Windows PowerShell 5.1 二维数组解包导致热更新/全量升级无法自动重拉起新实例的问题（#18），并彻底解决静默命令弹窗与前后台边界问题，实现双端临时子进程树与脱管孙进程回收（#17）",
+      "WebSocket 单连接多路复用与克制型网络状态 UI：重构 /api/ui/ws 原生 WebSocket 长连接多路复用（含无断连持久 SSE 兜底），剥离业务请求测速与 4.5s 防抖静默重连，收敛移动端更多菜单网络诊断层级并修复冷启动延迟失真与 320px/390px 窄屏截断",
+      "移动端乐观秒开、分层返回栈与三栏手势导航：新增 0ms 乐观详情切换、骨架屏、Vite 8 构建分包与窗口化列表增量渲染，补齐手机/平板安卓返回键四层逐级收起（菜单→弹窗→侧栏→列表）、左中右三栏跟手滑动与顶部一键返回当前会话条",
+      "桌面端通道分页对齐、CF 前缀行与顶部居中提醒：通道货架锁定 544px 3 列整页步进分页并消除单页假翻页箭头，整合 CF 固定域名输入框与随机/切换图标按钮，并将桌面端 Toast 统一至顶部居中悬浮队列（最小化时退回系统通知）",
+      "全桌面智能体生态全景扫描与多引擎强兼容：新增宿主内嵌引擎识别（MiniMax Design 内置 OpenCode 等），原生接入阿里 Accio/Qoder/CoPaw、Factory Droid（含 MSIX）、Hermes Agent、OpenClaw/Moltbot/Clawdbot、MoonClaw 及类 Claw 衍生壳（AutoClaw、QClaw、LobsterAI、EasyClaw、MaxClaw、KimiClaw、ArkClaw、XClaw 启发式扫描），支持只读会话聚合、CUA 适配、Skills 自动同步与冷启提速"
     ],
     "en": [
-      "Web Workbench & code editor upgrade: 5-tier responsive layout, SQLite persistent session index with turn folding, magic-byte file sniffing, line-numbered live syntax-highlighted auto-indent editor, local secret-to-.env modal, and root portal with zero-redirect /remote/chat routing",
-      "Multi-agent & live control enhancements: added standard ACP Client adapter and shared per-minute layered quota rings, bottom live phase bar, single-slot stop button with remote cancel, Antigravity running-state & bidirectional model/effort sync fixes, and Codex custom Provider credential support",
-      "Windows UX & reliability fixes: added 5-mode Windows default shell selector with pwsh 7 detection hardening, fixed desktop GPU hover flicker and refined skill folder & community dialog buttons; fixed install.ps1 byte-stream parsing (#12), upgraded cross-spawn to 7.1.2 (#11), strengthened Cloudflare QUIC fallback (#8), and added portable in-place upgrade CI verification (#13)",
-      "Security & updater hardening: unified OAuth and /ui auth pages with content-hash cache busting, hardened update state machine with Zip Slip & fail-closed SHA-256 guards, and documented legacy Windows portable upgrades"
+      "Windows PS 5.1 Relaunch Fix & Cross-Platform Silent Process Lifecycle (#18, #17): fixed Windows PowerShell 5.1 jagged-array argument unpacking so MSI/portable updates reliably relaunch new instances with --profile preservation (#18), eliminated silent command window popups, and enforced descendant/detached process-tree reaping across Windows, macOS, and Linux (#17)",
+      "Native WebSocket Multiplexing, Seamless SSE Fallback & Calm Network UI: added zero-dependency /api/ui/ws single-connection multiplexing with persistent SSE fallback, decoupled pure-link ping/pong RTT checks with 4.5s silent reconnect debounce, and toned down the mobile More menu diagnostics with cold-start RTT calibration and zero truncation on 320px-390px viewports",
+      "Mobile Optimistic Instant Open, Layered Back Stack & 3-Pane Swipe Navigation: delivered 0ms optimistic session switching, skeleton screens, Vite 8 Rolldown web bundles, windowed list rendering, 4-layer Android back-key dismissal (menus -> modals -> drawers -> list), 3-pane swipe gestures, and a return-to-active-session bar",
+      "Desktop Paginated Provider Shelf, CF Prefix Row & Top-Center Toasts: locked the provider shelf to 544px 3-column whole-page pagination without dummy arrows, unified the 32px Cloudflare domain prefix combo input, and aligned desktop in-app notifications with a top-center toast stack (system fallback when minimized)",
+      "Host Embedded Runtimes & Panoramic Desktop Agent Ecosystem Discovery: added host-bundled runtime detection (MiniMax Design OpenCode, etc.) plus native support for Alibaba Accio/Qoder/CoPaw, Factory Droid (MSIX), Hermes Agent, OpenClaw/Moltbot/Clawdbot, MoonClaw, and Claw-family shells (AutoClaw, QClaw, LobsterAI, EasyClaw, MaxClaw, KimiClaw, ArkClaw, and heuristic *claw*/XClaw scanning) with read-only session parsing, CUA fallback, Skills auto-sync, and faster cold-start probing"
     ],
     "ja": [
-      "Web ワークベンチとコードエディタを大幅強化：5 段階レスポンシブ設計、SQLite 永続インデックスとターン自動折りたたみ、マジックバイト判定、行番号・リアルタイム構文ハイライト・自動インデント対応エディタ、チャット内の機密情報 .env 安全保存、ルートポータルと /remote/chat ゼロリダイレクト導線を追加",
-      "マルチエージェントとリアルタイム制御強化：標準 ACP Client アダプターと共有クォータ多層リングを導入、下部ステータスバー・単一スロット停止ボタンとリモート中断を追加し、Antigravity 実行状態誤判定とモデル/思考レベル双方向同期、Codex カスタム Provider 認証を修正",
-      "Windows 体験と安定性修正：Windows 既定シェル 5 モード選択と pwsh 7 検出を強化、デスクトップ GPU ちらつき修正とスキルフォルダ・コミュニティ UI を改善。install.ps1 のバイト配列解析修正（#12）、cross-spawn 7.1.2 更新（#11）、Cloudflare QUIC フォールバック強化（#8）、ポータブル版上書き更新 CI 検証（#13）を反映",
-      "セキュリティと更新基盤の強化：OAuth と /ui 認証ページ統一およびコンテンツハッシュによるキャッシュ無効化、更新ステートマシンと Zip Slip / SHA-256 保護を強化し、旧 Windows ポータブル版の移行手順を追記"
+      "Windows PS 5.1 自動再起動修正＆両端サイレントプロセス木回収（#18・#17）：Windows PowerShell 5.1 の配列展開不具合による更新後再起動失敗を修正し（#18）、サイレントコマンドのポップアップ抑止・前後台境界制御および Windows/macOS/Linux の子孫/孤立プロセス回収を実装（#17）",
+      "ネイティブ WebSocket 多重化・SSE 継続フォールバック＆控えめ通信状態 UI：/api/ui/ws 単一接続多重化と再接続不要の SSE フォールバックを構築し、4.5秒デバウンス無音再接続・純粋リンク RTT 計測へ分離、モバイル詳細メニューの診断 UI を整理しコールドスタート歪みと 320px/390px 文字切れを解消",
+      "モバイル 0ms 楽観表示・階層バックスタック＆3ペインスワイプ操作：0ms 楽観切替・スケルトン・Vite 8 バンドル分割・増分リスト描画を導入し、Android 戻るキーの4段階階層解除（メニュー→モーダル→ドロワー→一覧）と3ペイン連動スワイプおよび進行中セッション復帰バーを実装",
+      "デスクトップ2段チャネル改ページ・CF 固定ドメイン行＆上部中央トースト：チャネル一覧を 544px 3列の完全改ページへ統一し不要な矢印を除去、CF プレフィックス入力行を一体化し、デスクトップ通知を上部中央トーストへ統一（最小化時は OS 通知へ切替）",
+      "ホスト内蔵ランタイム＆デスクトップAIエコシステム自動検出：ホスト内蔵 CLI（MiniMax Design OpenCode 等）に加え、Alibaba Accio/Qoder/CoPaw、Factory Droid（MSIX対応）、Hermes Agent、OpenClaw/Moltbot/Clawdbot、MoonClaw、各種 Claw 派生シェル（AutoClaw/QClaw/LobsterAI/EasyClaw/MaxClaw/KimiClaw/ArkClaw・XClaw ヒューリスティック検出）にネイティブ対応し、読取専用セッション集約・CUA 連携・Skills 自動同期と起動高速化を実現"
     ]
   },
   "downloads": {
-    "winSetup": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.7/LocalMCP-0.2.7-win-x64.msi",
-    "winPortable": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.7/LocalMCP-0.2.7-win-x64-portable.zip",
-    "macZip": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.7/LocalMCP-0.2.7-mac-arm64.zip",
-    "macDmg": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.7/LocalMCP-0.2.7-mac-arm64.dmg",
-    "checksums": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.7/SHA256SUMS.txt"
+    "winSetup": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.10/LocalMCP-0.2.10-win-x64.msi",
+    "winPortable": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.10/LocalMCP-0.2.10-win-x64-portable.zip",
+    "macZip": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.10/LocalMCP-0.2.10-mac-arm64.zip",
+    "macDmg": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.10/LocalMCP-0.2.10-mac-arm64.dmg",
+    "checksums": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.10/SHA256SUMS.txt"
   }
 }

@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDownUp,
+  ArrowLeftRight,
   ArrowUpRight,
   BookOpen,
   Workflow,
   Check,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Copy,
   Download,
@@ -61,6 +63,14 @@ import {
   resolveUiLocale,
 } from "../../src/ui/copy.js";
 import { renderQrSvg } from "../../src/ui/qr.js";
+import {
+  MAX_TOAST_COUNT,
+  TOAST_EXIT_ANIM_MS,
+  enqueueToastItem,
+  markToastLeaving,
+  removeToastItem,
+  resolveToastDuration,
+} from "../../src/ui/public/toast-queue.js";
 
 const VERNIER_TICKS = Array.from({ length: 60 }, (_, i) => i);
 const AUTHOR_WECHAT = "Quiet_Phoenix";
@@ -79,6 +89,41 @@ const WECHAT_GROUP_QR_URLS = [
 const getAuthorEmail = () => ["tongfeng5861", String.fromCharCode(64), "foxmail.com"].join("");
 
 const api = typeof window !== "undefined" ? window.mcpDesktop : null;
+
+function getModShortBtnClass(label) {
+  const text = String(label || "").trim();
+  const needsFluidWidth = /[^\x00-\x7f]{5,}|[A-Za-z0-9]{8,}/.test(text);
+  return needsFluidWidth
+    ? "h-8 min-w-[64px] shrink-0 px-2 justify-center"
+    : "h-8 w-[64px] shrink-0 px-0 justify-center";
+}
+
+function resolveFooterUpdateBadge(updateInfo, settings, navCopy) {
+  const policy = settings?.updatePolicy || "auto_hot_notify_restart";
+  if (policy === "disabled" || !updateInfo) return null;
+  if (updateInfo.downloading || updateInfo.retrying) {
+    const pct = Math.max(0, Math.min(99, Number(updateInfo.downloadProgress) || 0));
+    return {
+      kind: "downloading",
+      label: String(navCopy?.updateDownloadingTip || "更新下载 {pct}%").replace("{pct}", String(pct)),
+    };
+  }
+  if (updateInfo.verifying) {
+    return {
+      kind: "verifying",
+      label: String(navCopy?.updateVerifyingTip || "更新预检中"),
+    };
+  }
+  if (updateInfo.readyToApply && updateInfo.hasUpdate) {
+    const ver = String(updateInfo.latestVersion || "").trim();
+    if (!ver) return null;
+    return {
+      kind: "ready",
+      label: String(navCopy?.updateReadyTip || "v{ver} 已就绪").replace("{ver}", ver),
+    };
+  }
+  return null;
+}
 
 function deriveCfPrefix(settings) {
   const host = String(settings?.cfAuthHostname || "").trim().toLowerCase();
@@ -442,14 +487,25 @@ function getPermDefs(platform, permsCopy) {
   return list;
 }
 
-const TUNNEL_PROVIDER_IDS = [
+const TEMP_TUNNEL_PROVIDER_IDS = [
   "auto",
+  "cloudflare_quick",
   "tunnl_gg",
   "localhost_run",
-  "cloudflare_quick",
+];
+
+const FIXED_TUNNEL_PROVIDER_IDS = [
   "cloudflare_auth",
+  "tailscale_funnel",
   "frp_custom",
 ];
+
+const TUNNEL_PROVIDER_IDS = [
+  ...TEMP_TUNNEL_PROVIDER_IDS,
+  ...FIXED_TUNNEL_PROVIDER_IDS,
+];
+
+const TUNNEL_SHELF_VISIBLE = 3;
 
 function compactHomePath(rawPath) {
   const str = String(rawPath || "");
@@ -971,7 +1027,16 @@ function LibraryPage({
                 const exeName = row.executable
                   ? String(row.executable).split(/[\\/]/).pop() || row.executable
                   : "—";
-                const compactDir = compactHomePath(row.skillDir) || "—";
+                const hostNames =
+                  Array.isArray(row.embeddedHosts) && row.embeddedHosts.length > 0
+                    ? row.embeddedHosts
+                        .map((h) => (typeof h === "string" ? h : h?.hostLabel || h?.hostId || ""))
+                        .filter(Boolean)
+                    : row.hostLabel
+                    ? [row.hostLabel]
+                    : [];
+                const hostSuffix = hostNames.join(", ");
+                const compactDir = compactHomePath(row.skillDir) || hostSuffix || "—";
                 const countText = libCopy.skillUnit.replace("{n}", String(row.skillCount));
                 const issueStatusText =
                   row.agentIssue === "not_logged_in"
@@ -1035,14 +1100,22 @@ function LibraryPage({
                       className={`truncate font-mono text-[13px] ${
                         row.executable ? "text-foreground" : "text-muted-foreground"
                       }`}
-                      title={row.acpCommand || row.executable || ""}
+                      title={
+                        hostSuffix
+                          ? `${row.acpCommand || row.executable || ""} (${hostSuffix})`
+                          : row.acpCommand || row.executable || ""
+                      }
                     >
                       {exeName}
                     </span>
 
                     <span
                       className="min-w-0 truncate font-mono text-[13px] text-muted-foreground select-text"
-                      title={row.skillDir || row.acpCommand || ""}
+                      title={
+                        hostSuffix && row.skillDir
+                          ? `${row.skillDir} (${hostSuffix})`
+                          : row.skillDir || row.acpCommand || hostSuffix || ""
+                      }
                     >
                       {compactDir}
                     </span>
@@ -1073,7 +1146,12 @@ function LibraryPage({
                           ? "text-muted-foreground"
                           : "text-foreground"
                       }`}
-                      title={resolveAgentAvailabilityHint(row, uiLocale) || row.acpCommand || ""}
+                      title={
+                        resolveAgentAvailabilityHint(row, uiLocale) ||
+                        row.acpCommand ||
+                        hostSuffix ||
+                        ""
+                      }
                     >
                       {row.skillDir ? `${countText} / ${statusText}` : statusText}
                     </span>
@@ -1749,6 +1827,27 @@ export default function App() {
     }
   };
   const [showFrpToken, setShowFrpToken] = useState(false);
+  const [tsHostnameDraft, setTsHostnameDraft] = useState("");
+  const [tsAuthKeyDraft, setTsAuthKeyDraft] = useState("");
+  const [showTsAuthKey, setShowTsAuthKey] = useState(false);
+  const [tsAdvancedOpen, setTsAdvancedOpen] = useState(false);
+  const [tsDownloadModalOpen, setTsDownloadModalOpen] = useState(false);
+  const [tsDownloadError, setTsDownloadError] = useState("");
+  const tsAutoConnectRef = useRef(false);
+  const lastSyncedTsRef = useRef({ tailscaleHostname: "", tailscaleAuthKey: "" });
+  const syncTsDraftsFromSettings = (settingsObj) => {
+    if (!settingsObj) return;
+    const nextHost = String(settingsObj.tailscaleHostname || "");
+    const nextKey = String(settingsObj.tailscaleAuthKey || "");
+    const prev = lastSyncedTsRef.current;
+    if (nextHost !== prev.tailscaleHostname) {
+      setTsHostnameDraft(nextHost);
+    }
+    if (nextKey !== prev.tailscaleAuthKey) {
+      setTsAuthKeyDraft(nextKey);
+    }
+    lastSyncedTsRef.current = { tailscaleHostname: nextHost, tailscaleAuthKey: nextKey };
+  };
   const [cfAuthorizing, setCfAuthorizing] = useState(false);
   const [copiedFlag, setCopiedFlag] = useState(false);
   const [copiedUiFlag, setCopiedUiFlag] = useState(false);
@@ -1760,14 +1859,16 @@ export default function App() {
     setShowUrlSecret(false);
     setShowKeyInput(false);
     setShowFrpToken(false);
+    setShowTsAuthKey(false);
   }, [view]);
 
   useEffect(() => {
-    if (!showUrlSecret && !showKeyInput && !showFrpToken) return;
+    if (!showUrlSecret && !showKeyInput && !showFrpToken && !showTsAuthKey) return;
     const hideAll = () => {
       setShowUrlSecret(false);
       setShowKeyInput(false);
       setShowFrpToken(false);
+      setShowTsAuthKey(false);
     };
     const onPointerDown = (e) => {
       const target = e.target instanceof Element ? e.target : null;
@@ -1779,6 +1880,9 @@ export default function App() {
       }
       if (showFrpToken && !target?.closest('[data-secret-scope="frp"]')) {
         setShowFrpToken(false);
+      }
+      if (showTsAuthKey && !target?.closest('[data-secret-scope="ts"]')) {
+        setShowTsAuthKey(false);
       }
     };
     const onVisibility = () => {
@@ -1792,8 +1896,10 @@ export default function App() {
       document.removeEventListener("visibilitychange", onVisibility);
       document.removeEventListener("pointerdown", onPointerDown, true);
     };
-  }, [showUrlSecret, showKeyInput, showFrpToken]);
+  }, [showUrlSecret, showKeyInput, showFrpToken, showTsAuthKey]);
   const [providerOpen, setProviderOpen] = useState(false);
+  const [tempShelfPage, setTempShelfPage] = useState(0);
+  const [fixedShelfPage, setFixedShelfPage] = useState(0);
   const [manualCommunityOpen, setManualCommunityOpen] = useState(false);
   const [manualGuideOpen, setManualGuideOpen] = useState(false);
   const [autoGuideClosedSession, setAutoGuideClosedSession] = useState(false);
@@ -1840,7 +1946,9 @@ export default function App() {
   }, []);
 
   const [toasts, setToasts] = useState([]);
+  const [applyingCutoverVer, setApplyingCutoverVer] = useState("");
   const lastPhaseRef = useRef("idle");
+  const arrivedToastShownRef = useRef("");
   const stageRef = useRef(null);
   const crosshairXRef = useRef(null);
   const crosshairYRef = useRef(null);
@@ -2256,13 +2364,69 @@ export default function App() {
     };
   }, [hasState, view, liteEffective]);
 
-  const pushToast = (message, isError = false, durationMs = 2200) => {
-    const id = `${Date.now()}-${Math.random()}`;
-    setToasts((prev) => [...prev, { id, message, isError }]);
-    setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, durationMs);
+  const toastTimersRef = useRef(new Map());
+  const pushToastRef = useRef(null);
+
+  const clearToastTimers = (id) => {
+    const entry = toastTimersRef.current.get(id);
+    if (!entry) return;
+    if (entry.autoTimer) clearTimeout(entry.autoTimer);
+    if (entry.exitTimer) clearTimeout(entry.exitTimer);
+    toastTimersRef.current.delete(id);
   };
+
+  const dismissToast = useCallback((id) => {
+    if (!id) return;
+    const prevTimers = toastTimersRef.current.get(id);
+    if (prevTimers?.autoTimer) {
+      clearTimeout(prevTimers.autoTimer);
+      prevTimers.autoTimer = null;
+    }
+    setToasts((prev) => {
+      const { queue, changed } = markToastLeaving(prev, id);
+      return changed ? queue : prev;
+    });
+    if (prevTimers?.exitTimer) return;
+    const exitTimer = setTimeout(() => {
+      clearToastTimers(id);
+      setToasts((prev) => removeToastItem(prev, id));
+    }, TOAST_EXIT_ANIM_MS);
+    toastTimersRef.current.set(id, { autoTimer: null, exitTimer });
+  }, []);
+
+  const pushToast = useCallback((message, isError = false, durationMs = null) => {
+    const text = String(message || "").trim();
+    if (!text) return;
+    const id = `${Date.now()}-${Math.random()}`;
+    const errFlag = Boolean(isError);
+    const dur =
+      Number.isFinite(Number(durationMs)) && Number(durationMs) > 0
+        ? Number(durationMs)
+        : resolveToastDuration(errFlag);
+    setToasts((prev) => {
+      const { queue, evictedIds } = enqueueToastItem(
+        prev,
+        { id, message: text, isError: errFlag, leaving: false },
+        MAX_TOAST_COUNT
+      );
+      for (const eid of evictedIds) {
+        clearToastTimers(eid);
+      }
+      return queue;
+    });
+    const autoTimer = setTimeout(() => {
+      dismissToast(id);
+    }, dur);
+    toastTimersRef.current.set(id, { autoTimer, exitTimer: null });
+  }, [dismissToast]);
+
+  pushToastRef.current = pushToast;
+
+  useEffect(() => () => {
+    for (const id of Array.from(toastTimersRef.current.keys())) {
+      clearToastTimers(id);
+    }
+  }, []);
 
   const langPref = state?.settings?.language || "auto";
   const resolvedLang = useMemo(() => resolveUiLocale(langPref), [langPref]);
@@ -2272,6 +2436,17 @@ export default function App() {
   useEffect(() => {
     document.documentElement.lang = resolvedLang === "zh" ? "zh-CN" : resolvedLang;
   }, [resolvedLang]);
+
+  const showArrivalToastForState = (snap) => {
+    const arrivedVer = String(
+      snap?.updateInfo?.justUpdated?.version || snap?.justUpdated?.version || ""
+    ).trim();
+    if (!arrivedVer || arrivedToastShownRef.current === arrivedVer) return;
+    arrivedToastShownRef.current = arrivedVer;
+    const snapCopy = getUiCopy(snap?.settings?.language || langPref || "auto");
+    const tpl = snapCopy?.desktop?.about?.postUpdateArrivedToast || "Updated to v{ver}";
+    pushToast(tpl.replace("{ver}", arrivedVer), false, 3600);
+  };
 
   useEffect(() => {
     if (!api) return undefined;
@@ -2289,6 +2464,8 @@ export default function App() {
         const initFrp = frpFromSettings(initState.settings);
         lastSyncedFrpRef.current = initFrp;
         setFrpDraft(initFrp);
+        syncTsDraftsFromSettings(initState.settings);
+        showArrivalToastForState(initState);
       })
       .catch(() => {});
 
@@ -2309,7 +2486,9 @@ export default function App() {
       lastPhaseRef.current = next.phase;
       setState(next);
       syncFrpDraftFromSettings(next?.settings);
+      syncTsDraftsFromSettings(next?.settings);
       if (next.phase !== "connected") setRemoteQrOpen(false);
+      showArrivalToastForState(next);
       if (becameConnected) {
         const nextCopy = getUiCopy(next?.settings?.language || "auto");
         const isLocalConn = next?.settings?.connectionMode === "local";
@@ -2324,9 +2503,16 @@ export default function App() {
       }
     });
 
+    const offToast = api.onToast?.((payload) => {
+      if (payload?.message) {
+        pushToastRef.current?.(payload.message, Boolean(payload.isError), payload.durationMs);
+      }
+    });
+
     return () => {
       mounted = false;
       offState?.();
+      offToast?.();
     };
   }, []);
 
@@ -2343,7 +2529,7 @@ export default function App() {
         (typeof entry?.exitCode === "number" && entry.exitCode !== 0);
       const isAgent = /^(?:agent_|ui_session_)/.test(toolName);
       const isWrite =
-        /^(?:write_file|edit_file|apply_patch|run_shell|run_command|run_powershell|run_applescript|desktop_act|move_mouse|mouse_click|press_keys|type_text|gui_|open_target|open_|transfer_file|expose_port|self_update)/.test(
+        /^(?:write_file|edit_file|apply_patch|run_shell|run_command|run_powershell|run_applescript|desktop_act|move_mouse|mouse_click|press_keys|type_text|gui_|open_target|open_|transfer_file|expose_port|localmcp_info)/.test(
           toolName
         );
       const kind = isErr ? "error" : isAgent ? "agent" : isWrite ? "write" : "read";
@@ -2706,7 +2892,7 @@ export default function App() {
     );
   }
 
-  const local = state.settings.connectionMode === "local";
+  const local = state.effectiveLocalMode ?? (state.settings.connectionMode === "local");
   const uiKey = state.platform === "darwin" ? "ALLOW_APPLESCRIPT" : "ALLOW_GUI";
   const curProvider =
     state.settings.tunnelProvider === "cloudflare"
@@ -2715,6 +2901,41 @@ export default function App() {
   const activeProviderMeta =
     tunnelProviders.find((p) => p.id === curProvider) || tunnelProviders[0];
   const resolvedProviderMeta = tunnelProviders.find((p) => p.id === state.activeProvider);
+
+  const tsStatus = state.tailscaleFunnel || {};
+  const tsModalDownloading = tsDownloadModalOpen || Boolean(tsStatus.downloading);
+  const tsGuideActive =
+    !tsModalDownloading &&
+    Boolean(tsStatus.guidanceActive) &&
+    state.phase === "connecting" &&
+    [
+      "auth_login",
+      "enable_https",
+      "enable_funnel",
+      "dns_provisioning",
+      "cert_provisioning",
+      "cert_pending",
+    ].includes(tsStatus.step);
+
+  const startTailscaleDownload = async ({ autoStart = false } = {}) => {
+    tsAutoConnectRef.current = Boolean(autoStart);
+    setTsDownloadError("");
+    setTsDownloadModalOpen(true);
+    try {
+      const res = await api.invoke("installTailscaleFunnel");
+      if (res?.snapshot) setState(res.snapshot);
+      setTsDownloadModalOpen(false);
+      if (tsAutoConnectRef.current) {
+        tsAutoConnectRef.current = false;
+        void api.invoke("startSession");
+      } else {
+        pushToast(dCopy.settings.tsInstalledToast);
+      }
+    } catch (err) {
+      tsAutoConnectRef.current = false;
+      setTsDownloadError(err?.message || String(err));
+    }
+  };
 
   const handleCoreClick = async () => {
     if (state.phase === "disconnecting") return;
@@ -2939,7 +3160,7 @@ export default function App() {
           .replace("{strike}", String(watchdogFailures))
           .replace("{max}", String(watchdogMaxStrikes))
       : state.phase === "connected"
-      ? dCopy.connect.hintConnected
+      ? state.tunnelConflict?.message || dCopy.connect.hintConnected
       : state.phase === "connecting"
       ? reconnectInfo
         ? dCopy.connect.reconnecting
@@ -3373,9 +3594,20 @@ export default function App() {
                                 setShowUrlSecret(false);
                               }
                             }}
-                            className="flex min-h-[40px] items-start gap-1.5 rounded-[3px] border border-border bg-muted/60 px-2.5 py-2 outline-none"
+                            className="flex h-[40px] items-center gap-1.5 rounded-[3px] border border-border bg-muted/60 px-2.5 outline-none"
                           >
-                            <div className="min-w-0 flex-1 break-all font-mono text-[13px] leading-[1.45] font-medium text-foreground select-text">
+                            <div
+                              title={
+                                local || showUrlSecret
+                                  ? state.connectorUrl || state.publicOrigin || ""
+                                  : state.connectorUrlMasked || state.publicOrigin || ""
+                              }
+                              className={`min-w-0 flex-1 font-mono text-[13px] leading-[1.45] font-medium text-foreground select-text ${
+                                !local && showUrlSecret
+                                  ? "overflow-x-auto whitespace-nowrap [&::-webkit-scrollbar]:h-1"
+                                  : "truncate"
+                              }`}
+                            >
                               {local || showUrlSecret
                                 ? state.connectorUrl || state.publicOrigin
                                 : state.connectorUrlMasked || state.publicOrigin || ""}
@@ -3383,7 +3615,7 @@ export default function App() {
                             {!local && (
                               <button
                                 type="button"
-                                className="mt-0.5 inline-flex size-6 shrink-0 cursor-pointer items-center justify-center text-muted-foreground transition-colors hover:text-foreground"
+                                className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center text-muted-foreground transition-colors hover:text-foreground"
                                 aria-label={showUrlSecret ? dCopy.connect.hideSecret : dCopy.connect.showSecret}
                                 title={showUrlSecret ? dCopy.connect.hideSecret : dCopy.connect.showSecret}
                                 onClick={() => setShowUrlSecret((v) => !v)}
@@ -3397,7 +3629,7 @@ export default function App() {
                             )}
                           </div>
                         ) : local ? (
-                          <div className="flex min-h-[40px] items-center rounded-[3px] border border-dashed border-border/80 bg-muted/25 px-2.5 py-2">
+                          <div className="flex h-[40px] items-center rounded-[3px] border border-dashed border-border/80 bg-muted/25 px-2.5">
                             <div className="min-w-0 flex-1 truncate font-mono text-[13px] leading-[1.45] text-muted-foreground">
                               {state.settings.port
                                 ? `http://127.0.0.1:${state.settings.port}/mcp`
@@ -3405,12 +3637,24 @@ export default function App() {
                             </div>
                           </div>
                         ) : (
-                          <Popover open={providerOpen} onOpenChange={setProviderOpen}>
+                          <Popover
+                            open={providerOpen}
+                            onOpenChange={(nextOpen) => {
+                              setProviderOpen(nextOpen);
+                              if (nextOpen) {
+                                const tIdx = TEMP_TUNNEL_PROVIDER_IDS.indexOf(curProvider);
+                                setTempShelfPage(tIdx >= 0 ? Math.floor(tIdx / TUNNEL_SHELF_VISIBLE) : 0);
+                                const fIdx = FIXED_TUNNEL_PROVIDER_IDS.indexOf(curProvider);
+                                setFixedShelfPage(fIdx >= 0 ? Math.floor(fIdx / TUNNEL_SHELF_VISIBLE) : 0);
+                              }
+                            }}
+                          >
                             <PopoverTrigger asChild>
                               <Button
                                 type="button"
                                 variant="outline"
                                 size="sm"
+                                data-tunnel-provider-trigger="true"
                                 disabled={
                                   state.phase === "connecting" || state.phase === "disconnecting"
                                 }
@@ -3437,234 +3681,445 @@ export default function App() {
                               align="end"
                               side="bottom"
                               sideOffset={8}
-                              className="w-[540px] overflow-hidden p-0"
+                              className="w-[544px] overflow-hidden p-0"
                             >
-                              <div className="grid grid-cols-3 border-collapse">
-                                {tunnelProviders.map((p, idx) => {
-                                  const selected = curProvider === p.id;
-                                  return (
-                                    <button
-                                      key={p.id}
-                                      type="button"
-                                      onClick={() => {
-                                        setProviderOpen(false);
-                                        void updateSetting({ tunnelProvider: p.id });
-                                      }}
-                                      className={`relative flex cursor-pointer flex-col gap-1.5 px-3.5 py-3 text-left transition-colors outline-none ${
-                                        idx % 3 !== 0 ? "border-l border-border" : ""
-                                      } ${idx >= 3 ? "border-t border-border" : ""} ${
-                                        selected
-                                          ? "bg-foreground text-background dark:bg-[#dfb053]/16 dark:text-foreground"
-                                          : "bg-transparent hover:bg-muted/60"
-                                      }`}
-                                    >
-                                      {selected && (
-                                        <span className="absolute inset-x-0 top-0 h-[3px] bg-[#e0ac42] dark:bg-[#dfb053]" />
-                                      )}
-                                      <div className="flex items-center justify-between gap-1">
-                                        <span className="truncate text-[14px] font-semibold">
-                                          {p.name}
+                              {[
+                                {
+                                  key: "temp",
+                                  label: dCopy.connect.tempShelfLabel,
+                                  ids: TEMP_TUNNEL_PROVIDER_IDS,
+                                  page: tempShelfPage,
+                                  setPage: setTempShelfPage,
+                                },
+                                {
+                                  key: "fixed",
+                                  label: dCopy.connect.fixedShelfLabel,
+                                  ids: FIXED_TUNNEL_PROVIDER_IDS,
+                                  page: fixedShelfPage,
+                                  setPage: setFixedShelfPage,
+                                },
+                              ].map((shelf, shelfIdx) => {
+                                const shelfItems = shelf.ids
+                                  .map((id) => tunnelProviders.find((item) => item.id === id))
+                                  .filter(Boolean);
+                                const pageCount = Math.max(1, Math.ceil(shelfItems.length / TUNNEL_SHELF_VISIBLE));
+                                const safePage = Math.max(0, Math.min(pageCount - 1, shelf.page));
+                                const startIdx = safePage * TUNNEL_SHELF_VISIBLE;
+                                const visibleItems = shelfItems.slice(
+                                  startIdx,
+                                  startIdx + TUNNEL_SHELF_VISIBLE
+                                );
+                                const emptySlots = Math.max(0, TUNNEL_SHELF_VISIBLE - visibleItems.length);
+                                const canPage = pageCount > 1;
+                                const isAtEnd = safePage >= pageCount - 1;
+                                const cyclePage = () => {
+                                  if (!canPage) return;
+                                  shelf.setPage((prev) => (prev >= pageCount - 1 ? 0 : prev + 1));
+                                };
+                                return (
+                                  <div
+                                    key={shelf.key}
+                                    data-tunnel-shelf={shelf.key}
+                                    className={shelfIdx > 0 ? "border-t border-border" : ""}
+                                  >
+                                    <div className="hg-hatch flex items-center justify-between border-b border-border px-3.5 py-1.5 text-[13px]">
+                                      <span className="font-mono font-medium text-muted-foreground">
+                                        {shelf.label}
+                                      </span>
+                                      {canPage && (
+                                        <span
+                                          data-shelf-page-indicator={shelf.key}
+                                          className="font-mono text-[13px] tabular-nums text-muted-foreground"
+                                        >
+                                          {safePage + 1}/{pageCount}
                                         </span>
-                                        {selected && (
-                                          <Check
-                                            size={ICON_SIZE.sm}
-                                            strokeWidth={ICON_STROKE_CHECK}
-                                            className={`${ICON_CLS.sm} text-[#e0ac42] dark:text-[#dfb053]`}
-                                          />
-                                        )}
-                                      </div>
-                                      <div
-                                        className={`flex flex-col gap-0.5 text-[13px] leading-snug ${
-                                          selected ? "opacity-85" : "text-muted-foreground"
-                                        }`}
-                                      >
-                                        <span>{p.short}</span>
-                                        <span className="opacity-80">{p.meta}</span>
-                                      </div>
-                                    </button>
-                                  );
-                                })}
-                              </div>
+                                      )}
+                                    </div>
+                                    <div
+                                      className={
+                                        canPage
+                                          ? "grid grid-cols-[repeat(3,minmax(0,1fr))_32px]"
+                                          : "grid grid-cols-3"
+                                      }
+                                      onWheel={(e) => {
+                                        if (!canPage) return;
+                                        const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+                                        if (Math.abs(delta) < 6) return;
+                                        e.preventDefault();
+                                        shelf.setPage((prev) =>
+                                          delta > 0 ? Math.min(pageCount - 1, prev + 1) : Math.max(0, prev - 1)
+                                        );
+                                      }}
+                                    >
+                                      {visibleItems.map((p, idx) => {
+                                        const selected = curProvider === p.id;
+                                        return (
+                                          <button
+                                            key={p.id}
+                                            type="button"
+                                            data-shelf-card={p.id}
+                                            onClick={() => {
+                                              setProviderOpen(false);
+                                              if (p.id === "tailscale_funnel") {
+                                                void updateSetting({
+                                                  tunnelProvider: "tailscale_funnel",
+                                                  ...(tsStatus.installed ? { tailscaleEnabled: true } : {}),
+                                                });
+                                                if (!tsStatus.installed) {
+                                                  void startTailscaleDownload({ autoStart: true });
+                                                }
+                                                return;
+                                              }
+                                              void updateSetting({ tunnelProvider: p.id });
+                                            }}
+                                            className={`relative flex cursor-pointer flex-col gap-1.5 px-3.5 py-3 text-left transition-colors outline-none ${
+                                              idx > 0 ? "border-l border-border" : ""
+                                            } ${
+                                              selected
+                                                ? "bg-foreground text-background dark:bg-[#dfb053]/16 dark:text-foreground"
+                                                : "bg-transparent hover:bg-muted/60"
+                                            }`}
+                                          >
+                                            {selected && (
+                                              <span className="absolute inset-x-0 top-0 h-[3px] bg-[#e0ac42] dark:bg-[#dfb053]" />
+                                            )}
+                                            <div className="flex items-center justify-between gap-1.5">
+                                              <span className="truncate text-[14px] font-semibold">
+                                                {p.name}
+                                              </span>
+                                              {selected && (
+                                                <Check
+                                                  size={ICON_SIZE.sm}
+                                                  strokeWidth={ICON_STROKE_CHECK}
+                                                  className={`${ICON_CLS.sm} shrink-0 text-[#e0ac42] dark:text-[#dfb053]`}
+                                                />
+                                              )}
+                                            </div>
+                                            <div
+                                              className={`flex flex-col gap-0.5 text-[13px] leading-snug ${
+                                                selected ? "opacity-85" : "text-muted-foreground"
+                                              }`}
+                                            >
+                                              <span className="truncate">{p.short}</span>
+                                              <span className="truncate opacity-80">{p.meta}</span>
+                                            </div>
+                                          </button>
+                                        );
+                                      })}
+                                      {Array.from({ length: emptySlots }).map((_, emptyIdx) => (
+                                        <div
+                                          key={`empty-${shelf.key}-${emptyIdx}`}
+                                          aria-hidden="true"
+                                          data-shelf-empty={shelf.key}
+                                          className="hg-hatch border-l border-border bg-muted/10 opacity-45 pointer-events-none select-none"
+                                        />
+                                      ))}
+                                      {canPage && (
+                                        <button
+                                          type="button"
+                                          data-shelf-pager={shelf.key}
+                                          aria-label={isAtEnd ? dCopy.connect.shelfPrevPage : dCopy.connect.shelfNextPage}
+                                          title={isAtEnd ? dCopy.connect.shelfPrevPage : dCopy.connect.shelfNextPage}
+                                          onClick={cyclePage}
+                                          className="flex cursor-pointer flex-col items-center justify-center gap-1.5 border-l border-border bg-muted/25 text-muted-foreground transition-colors outline-none hover:bg-muted/70 hover:text-foreground"
+                                        >
+                                          {isAtEnd ? (
+                                            <ChevronLeft
+                                              size={ICON_SIZE.sm}
+                                              strokeWidth={ICON_STROKE}
+                                              className={ICON_CLS.sm}
+                                            />
+                                          ) : (
+                                            <ChevronRight
+                                              size={ICON_SIZE.sm}
+                                              strokeWidth={ICON_STROKE}
+                                              className={ICON_CLS.sm}
+                                            />
+                                          )}
+                                          <span className="flex flex-col items-center gap-1" aria-hidden="true">
+                                            {Array.from({ length: pageCount }).map((_, dotIdx) => (
+                                              <span
+                                                key={dotIdx}
+                                                className={`size-1 rounded-full ${
+                                                  dotIdx === safePage
+                                                    ? "bg-[#e0ac42] dark:bg-[#dfb053]"
+                                                    : "bg-muted-foreground/35"
+                                                }`}
+                                              />
+                                            ))}
+                                          </span>
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                );
+                              })}
                             </PopoverContent>
                           </Popover>
                         )}
-                        <div className="flex items-center gap-2">
-                          <Button
-                            type="button"
-                            size="sm"
-                            disabled={state.phase !== "connected"}
-                            className={`flex-1 font-semibold ${
-                              state.phase === "connected"
-                                ? "hg-accent-btn border border-foreground/15"
-                                : "border border-border bg-muted/40 text-muted-foreground"
-                            }`}
-                            onClick={async () => {
-                              if (!local && !state.settings.copySecurityAcked && !sessionCopyAcked) {
-                                setCopySecurityOpen(true);
-                                return;
-                              }
-                              await api.invoke("copyConnectorUrl");
-                              setCopiedFlag(true);
-                              pushToast(local ? dCopy.connect.copiedLocalToast : dCopy.connect.copiedTunnelToast);
-                              setTimeout(() => setCopiedFlag(false), 1600);
-                            }}
-                          >
-                            {copiedFlag ? dCopy.connect.copiedUrl : dCopy.connect.copyUrl}
-                          </Button>
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            disabled={state.phase !== "connected"}
-                            className="shrink-0 gap-1.5 font-medium"
-                            onClick={() => {
-                              if (local && remoteChatUrl) {
-                                void api.invoke("openExternalUrl", { url: remoteChatUrl });
-                              } else {
-                                setRemoteQrOpen(true);
-                              }
-                            }}
-                          >
-                            {local ? (
-                              <ArrowUpRight size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className={ICON_CLS.sm} />
-                            ) : (
-                              <QrCode size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className={ICON_CLS.sm} />
-                            )}
-                            <span>{UI_COPY.remoteModal.button}</span>
-                          </Button>
-                        </div>
-                      </div>
-
-                      {!local &&
-                        state.phase !== "connected" &&
-                        curProvider === "cloudflare_auth" && (
-                          <div className="mt-2 flex flex-col gap-1.5 rounded-[2px] border border-border bg-muted/35 p-2">
-                            <div className="flex items-center gap-1.5">
-                              <Input
-                                type="text"
-                                className="h-8 w-[144px] px-2 font-mono text-[13.5px]"
-                                placeholder={state.settings.defaultCfAuthPrefix || "mcp-device"}
-                                title={dCopy.connect.cfPrefixTitle}
-                                value={cfPrefixDraft}
-                                onChange={(e) => setCfPrefixDraft(e.target.value)}
-                                onBlur={() => {
-                                  if (
-                                    cfPrefixDraft.trim() !==
-                                    deriveCfPrefix(state.settings)
-                                  ) {
-                                    void commitCfPrefix();
-                                  }
-                                }}
-                                onKeyDown={(e) => {
-                                  if (e.key === "Enter") e.currentTarget.blur();
-                                }}
-                              />
+                        {!local &&
+                        !["connecting", "connected", "disconnecting"].includes(state.phase) &&
+                        curProvider === "cloudflare_auth" ? (
+                          cfAuthorizing || Boolean(state.settings.cfAuthLoginUrl) ? (
+                            <div className="flex h-8 items-center gap-1.5">
                               <span
-                                className="min-w-0 flex-1 truncate font-mono text-[13px] text-muted-foreground"
+                                className="min-w-0 flex-1 truncate text-[13px] text-muted-foreground"
                                 title={
-                                  state.settings.cfAuthZoneName || dCopy.connect.cfDomainPending
+                                  state.settings.cfAuthLoginUrl
+                                    ? dCopy.connect.cfContinuePickHint
+                                    : dCopy.connect.cfBrowserPrompt
                                 }
                               >
-                                .{state.settings.cfAuthZoneName || dCopy.connect.cfDomainPending}
+                                {dCopy.connect.cfBrowserPrompt}
                               </span>
+                              {state.settings.cfAuthLoginUrl && (
+                                <Button
+                                  type="button"
+                                  variant="default"
+                                  size="xs"
+                                  className="h-8 shrink-0 px-2 justify-center"
+                                  title={dCopy.connect.cfContinuePickHint}
+                                  onClick={() =>
+                                    api.invoke("openExternalUrl", {
+                                      url: state.settings.cfAuthLoginUrl,
+                                    })
+                                  }
+                                >
+                                  <span>{dCopy.connect.openLinkBtn}</span>
+                                  <ArrowUpRight
+                                    size={ICON_SIZE.xs}
+                                    strokeWidth={ICON_STROKE}
+                                    className={ICON_CLS.xs}
+                                  />
+                                </Button>
+                              )}
                               <Button
                                 type="button"
                                 variant="outline"
                                 size="xs"
-                                className="h-8 shrink-0"
+                                className={getModShortBtnClass(dCopy.connect.cancelBtn)}
+                                onClick={() => void api.invoke("cancelCloudflareAuth")}
+                              >
+                                {dCopy.connect.cancelBtn}
+                              </Button>
+                            </div>
+                          ) : state.settings.cfAuthAuthorized ? (
+                            <div className="flex h-8 items-center gap-1.5" data-cf-prefix-row="true">
+                              <div
+                                data-cf-domain-box="true"
+                                className="flex h-8 min-w-0 flex-1 items-center rounded-[2px] border border-input bg-background px-2 transition-colors focus-within:border-[#e0ac42] dark:focus-within:border-[#dfb053]"
+                                title={
+                                  state.settings.cfAuthZoneName
+                                    ? `${cfPrefixDraft.trim() || state.settings.defaultCfAuthPrefix || "mcp-device"}.${state.settings.cfAuthZoneName}`
+                                    : state.settings.cfAuthHostname || dCopy.connect.cfPrefixTitle
+                                }
+                                onMouseDown={(e) => {
+                                  if (e.target instanceof Element && e.target.tagName !== "INPUT") {
+                                    e.preventDefault();
+                                    e.currentTarget.querySelector("input")?.focus();
+                                  }
+                                }}
+                              >
+                                <input
+                                  type="text"
+                                  aria-label={dCopy.connect.cfPrefixTitle}
+                                  className="min-w-0 flex-1 bg-transparent p-0 font-mono text-[13px] text-foreground outline-none placeholder:text-muted-foreground/60"
+                                  placeholder={state.settings.defaultCfAuthPrefix || "mcp-device"}
+                                  value={cfPrefixDraft}
+                                  onChange={(e) => setCfPrefixDraft(e.target.value)}
+                                  onBlur={() => {
+                                    if (
+                                      cfPrefixDraft.trim() !==
+                                      deriveCfPrefix(state.settings)
+                                    ) {
+                                      void commitCfPrefix();
+                                    }
+                                  }}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter") e.currentTarget.blur();
+                                  }}
+                                />
+                                <span className="shrink-0 max-w-[116px] truncate font-mono text-[13px] text-muted-foreground select-none">
+                                  .{state.settings.cfAuthZoneName || dCopy.connect.cfDomainPending}
+                                </span>
+                              </div>
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="xs"
+                                data-cf-random-btn="true"
+                                className="h-8 w-8 shrink-0 px-0 justify-center"
+                                title={dCopy.connect.randomBtn}
+                                aria-label={dCopy.connect.randomBtn}
                                 onClick={() => void randomizeCfPrefix()}
                               >
-                                {dCopy.connect.randomBtn}
+                                <RefreshCw
+                                  size={ICON_SIZE.sm}
+                                  strokeWidth={ICON_STROKE}
+                                  className={ICON_CLS.sm}
+                                />
                               </Button>
-                            </div>
-                            <div className="flex items-center justify-between gap-2 text-[13px]">
-                              <span className="truncate text-muted-foreground">
-                                {cfAuthorizing || Boolean(state.settings.cfAuthLoginUrl)
-                                  ? dCopy.connect.cfBrowserPrompt
-                                  : state.settings.cfAuthAuthorized
-                                  ? state.settings.cfAuthHostname
-                                    ? `${dCopy.connect.cfReadyPrefix}${state.settings.cfAuthHostname}`
-                                    : dCopy.connect.cfFillPrefix
-                                  : dCopy.connect.cfNeedAuth}
-                              </span>
-                              <div className="flex shrink-0 items-center gap-1">
-                                {(cfAuthorizing || Boolean(state.settings.cfAuthLoginUrl)) && state.settings.cfAuthLoginUrl && (
-                                  <Button
-                                    type="button"
-                                    variant="default"
-                                    size="xs"
-                                    onClick={() =>
-                                      api.invoke("openExternalUrl", {
-                                        url: state.settings.cfAuthLoginUrl,
-                                      })
-                                    }
-                                  >
-                                      <span>{dCopy.connect.cfContinuePickBtn}</span>
-                                      <ArrowUpRight
-                                        size={ICON_SIZE.xs}
-                                        strokeWidth={ICON_STROKE}
-                                        className={ICON_CLS.xs}
-                                      />
-                                  </Button>
-                                )}
-                                {cfAuthorizing || Boolean(state.settings.cfAuthLoginUrl) ? (
-                                  <Button
-                                    type="button"
-                                    variant="ghost"
-                                    size="xs"
-                                    onClick={() => void api.invoke("cancelCloudflareAuth")}
-                                  >
-                                    {dCopy.connect.cancelBtn}
-                                  </Button>
-                                ) : (
-                                  <Button
-                                    type="button"
-                                    variant={state.settings.cfAuthAuthorized ? "outline" : "default"}
-                                    size="xs"
-                                    onClick={() =>
-                                      void startCfAuth(Boolean(state.settings.cfAuthAuthorized))
-                                    }
-                                  >
-                                    {state.settings.cfAuthAuthorized ? dCopy.connect.switchDomainBtn : dCopy.connect.goAuthBtn}
-                                  </Button>
-                                )}
-                              </div>
-                            </div>
-                            {(cfAuthorizing || Boolean(state.settings.cfAuthLoginUrl)) && state.settings.cfAuthLoginUrl && (
-                              <div className="text-[13px] text-muted-foreground">
-                                {dCopy.connect.cfContinuePickHint}
-                              </div>
-                            )}
-                          </div>
-                        )}
-
-                      {!local &&
-                        state.phase !== "connected" &&
-                        curProvider === "frp_custom" &&
-                        !state.settings.frpConfigured && (
-                          <div className="mt-2.5 flex items-center justify-between gap-2 rounded-[3px] border border-border bg-muted/35 px-3 py-2 text-[13px]">
-                            <span className="truncate text-muted-foreground">
-                              {dCopy.connect.frpUnconfigured}
-                            </span>
-                            <div className="flex shrink-0 items-center gap-1.5">
                               <Button
                                 type="button"
                                 variant="outline"
                                 size="xs"
-                                onClick={() => void copyFrpAgentPrompt()}
+                                data-cf-switch-btn="true"
+                                className="h-8 w-8 shrink-0 px-0 justify-center"
+                                title={dCopy.connect.switchDomainBtn}
+                                aria-label={dCopy.connect.switchDomainBtn}
+                                onClick={() => void startCfAuth(true)}
                               >
-                                {dCopy.settings.frpCopyAgentPromptBtn}
+                                <ArrowLeftRight
+                                  size={ICON_SIZE.sm}
+                                  strokeWidth={ICON_STROKE}
+                                  className={ICON_CLS.sm}
+                                />
                               </Button>
+                            </div>
+                          ) : (
+                            <div className="flex h-8 items-center gap-2">
+                              <span
+                                className="min-w-0 flex-1 truncate text-[13px] text-muted-foreground"
+                                title={dCopy.connect.cfNeedAuth}
+                              >
+                                {dCopy.connect.cfNeedAuth}
+                              </span>
+                              <Button
+                                type="button"
+                                variant="default"
+                                size="xs"
+                                className={getModShortBtnClass(dCopy.connect.goAuthBtn)}
+                                onClick={() => void startCfAuth(false)}
+                              >
+                                {dCopy.connect.goAuthBtn}
+                              </Button>
+                            </div>
+                          )
+                        ) : !local &&
+                          !["connecting", "connected", "disconnecting"].includes(state.phase) &&
+                          curProvider === "frp_custom" &&
+                          !state.settings.frpConfigured ? (
+                          <div className="flex h-8 items-center gap-1.5">
+                            <span
+                              className="min-w-0 flex-1 truncate text-[13px] text-muted-foreground"
+                              title={dCopy.connect.frpUnconfigured}
+                            >
+                              {dCopy.connect.frpUnconfigured}
+                            </span>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="xs"
+                              className="h-8 shrink-0 px-2 justify-center"
+                              onClick={() => void copyFrpAgentPrompt()}
+                            >
+                              {dCopy.settings.frpCopyAgentPromptBtn}
+                            </Button>
+                            <Button
+                              type="button"
+                              size="xs"
+                              className={getModShortBtnClass(dCopy.connect.goConfigBtn)}
+                              onClick={() => setView("settings")}
+                            >
+                              {dCopy.connect.goConfigBtn}
+                            </Button>
+                          </div>
+                        ) : !local &&
+                          !["connecting", "connected", "disconnecting"].includes(state.phase) &&
+                          curProvider === "tailscale_funnel" ? (
+                          <div className="flex h-8 items-center gap-1.5">
+                            <span
+                              className="min-w-0 flex-1 truncate text-[13px] text-muted-foreground"
+                              title={
+                                !tsStatus.installed
+                                  ? dCopy.connect.tsUninstalledHint
+                                  : tsStatus.fqdn
+                                  ? `${dCopy.connect.tsReadyPrefix}${tsStatus.fqdn}`
+                                  : dCopy.connect.tsPendingAuthHint
+                              }
+                            >
+                              {!tsStatus.installed
+                                ? dCopy.connect.tsUninstalledHint
+                                : tsStatus.fqdn
+                                ? `${dCopy.connect.tsReadyPrefix}${tsStatus.fqdn}`
+                                : dCopy.connect.tsPendingAuthHint}
+                            </span>
+                            {!tsStatus.installed ? (
                               <Button
                                 type="button"
                                 size="xs"
-                                onClick={() => setView("settings")}
+                                className="h-8 shrink-0 px-2 justify-center"
+                                onClick={() => void startTailscaleDownload({ autoStart: true })}
                               >
-                                {dCopy.connect.goConfigBtn}
+                                {dCopy.connect.tsDownloadEnableBtn}
                               </Button>
-                            </div>
+                            ) : (
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="xs"
+                                className={getModShortBtnClass(dCopy.connect.tsConfigBtn)}
+                                onClick={() => {
+                                  setView("settings");
+                                  setTimeout(() => {
+                                    document
+                                      .querySelector('[data-settings-sec="extensions"]')
+                                      ?.scrollIntoView({ behavior: "smooth", block: "start" });
+                                  }, 90);
+                                }}
+                              >
+                                {dCopy.connect.tsConfigBtn}
+                              </Button>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="flex h-8 items-center gap-2">
+                            <Button
+                              type="button"
+                              size="sm"
+                              disabled={state.phase !== "connected"}
+                              className={`flex-1 font-semibold ${
+                                state.phase === "connected"
+                                  ? "hg-accent-btn border border-foreground/15"
+                                  : "border border-border bg-muted/40 text-muted-foreground"
+                              }`}
+                              onClick={async () => {
+                                if (!local && !state.settings.copySecurityAcked && !sessionCopyAcked) {
+                                  setCopySecurityOpen(true);
+                                  return;
+                                }
+                                await api.invoke("copyConnectorUrl");
+                                setCopiedFlag(true);
+                                pushToast(local ? dCopy.connect.copiedLocalToast : dCopy.connect.copiedTunnelToast);
+                                setTimeout(() => setCopiedFlag(false), 1600);
+                              }}
+                            >
+                              {copiedFlag ? dCopy.connect.copiedUrl : dCopy.connect.copyUrl}
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              disabled={state.phase !== "connected"}
+                              className="shrink-0 gap-1.5 font-medium"
+                              onClick={() => {
+                                if (local && remoteChatUrl) {
+                                  void api.invoke("openExternalUrl", { url: remoteChatUrl });
+                                } else {
+                                  setRemoteQrOpen(true);
+                                }
+                              }}
+                            >
+                              {local ? (
+                                <ArrowUpRight size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className={ICON_CLS.sm} />
+                              ) : (
+                                <QrCode size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className={ICON_CLS.sm} />
+                              )}
+                              <span>{UI_COPY.remoteModal.button}</span>
+                            </Button>
                           </div>
                         )}
+                      </div>
 
                       <Separator className="mt-2" />
 
@@ -3752,7 +4207,7 @@ export default function App() {
                             type="button"
                             variant="outline"
                             size="xs"
-                            className="h-8 shrink-0"
+                            className={getModShortBtnClass(dCopy.connect.randomBtn)}
                             onClick={async () => {
                               const ok = await updateSetting({ randomizeSecretKey: true });
                               if (ok) pushToast(dCopy.connect.keyRandomizedToast);
@@ -4885,7 +5340,7 @@ export default function App() {
                             type="button"
                             variant="outline"
                             size="xs"
-                            className="h-8 w-[64px] shrink-0 px-0"
+                            className={getModShortBtnClass(dCopy.connect.randomBtn)}
                             onClick={async () => {
                               const ok = await updateSetting({ randomizeSecretKey: true });
                               if (ok) pushToast(dCopy.connect.keyRandomizedToast);
@@ -5015,7 +5470,7 @@ export default function App() {
                             type="button"
                             variant="outline"
                             size="xs"
-                            className="h-8 w-[64px] shrink-0 px-0"
+                            className={getModShortBtnClass(dCopy.connect.randomBtn)}
                             onClick={() => void randomizeCfPrefix()}
                           >
                             {dCopy.connect.randomBtn}
@@ -5276,6 +5731,233 @@ export default function App() {
                     </div>
                   </div>
 
+                  {/* Block 06: Tailscale Funnel */}
+                  <div
+                    data-settings-sec="extensions"
+                    className="hg-panel flex shrink-0 flex-col overflow-hidden rounded-[3px]"
+                  >
+                    <div className="hg-hatch flex items-center justify-between gap-3 border-b border-border px-4 py-2">
+                      <div className="flex min-w-0 items-baseline gap-2.5">
+                        <span className="shrink-0 whitespace-nowrap font-mono text-[13px] text-muted-foreground">
+                          [ 06 // TAILSCALE ]
+                        </span>
+                        <span className="truncate whitespace-nowrap text-[14px] font-semibold text-foreground">
+                          {dCopy.settings.secExtensions}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="flex flex-col divide-y divide-border px-4">
+                      <div className="flex min-h-12 items-center justify-between gap-3 py-2">
+                        <div className="flex min-w-0 items-baseline gap-2.5">
+                          <span className="text-[14px] font-medium text-foreground">
+                            {dCopy.settings.tsExtTitle}
+                          </span>
+                          <span className="truncate font-mono text-[13px] text-muted-foreground">
+                            {tsStatus.downloading
+                              ? dCopy.settings.tsStatusDownloading.replace(
+                                  "{p}",
+                                  String(Math.round(tsStatus.downloadProgress || 0))
+                                )
+                              : !tsStatus.installed
+                              ? dCopy.settings.tsStatusNotInstalled
+                              : tsStatus.fqdn
+                              ? dCopy.settings.tsStatusActiveAuth.replace("{fqdn}", tsStatus.fqdn)
+                              : tsStatus.binarySource === "bundled"
+                              ? dCopy.settings.tsStatusBundled
+                              : dCopy.settings.tsStatusInstalled}
+                          </span>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-2">
+                          {!tsStatus.installed ? (
+                            <Button
+                              type="button"
+                              size="xs"
+                              className="w-[128px] justify-center"
+                              disabled={Boolean(tsStatus.downloading)}
+                              onClick={() => void startTailscaleDownload({ autoStart: false })}
+                            >
+                              {tsStatus.downloading
+                                ? dCopy.settings.tsDownloadingBtn
+                                : dCopy.settings.tsDownloadBtn}
+                            </Button>
+                          ) : tsStatus.binarySource === "bundled" ? (
+                            <span className="font-mono text-[13px] text-muted-foreground">
+                              {dCopy.settings.tsStatusBundled}
+                            </span>
+                          ) : tsStatus.binarySource === "env" ? (
+                            <span className="font-mono text-[13px] text-muted-foreground">
+                              {dCopy.settings.tsEnvManagedTip}
+                            </span>
+                          ) : (
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="xs"
+                              className="w-[128px] justify-center"
+                              onClick={async () => {
+                                try {
+                                  const res = await api.invoke("removeTailscaleFunnel");
+                                  if (res?.snapshot) setState(res.snapshot);
+                                  pushToast(dCopy.settings.tsRemovedToast);
+                                } catch (err) {
+                                  pushToast(err.message || String(err), true);
+                                }
+                              }}
+                            >
+                              {dCopy.settings.tsRemoveBtn}
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+
+                      {tsStatus.downloading && (
+                        <div className="py-2.5">
+                          <div className="h-1.5 w-full overflow-hidden rounded-[2px] bg-muted">
+                            <div
+                              className="h-full bg-[#e0ac42] transition-all duration-150 dark:bg-[#dfb053]"
+                              style={{
+                                width: `${Math.max(4, Math.min(100, tsStatus.downloadProgress || 0))}%`,
+                              }}
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="flex flex-col">
+                        <button
+                          type="button"
+                          className="flex h-10 w-full cursor-pointer items-center justify-between text-left text-[13px] text-muted-foreground transition-colors hover:text-foreground"
+                          onClick={() => setTsAdvancedOpen((v) => !v)}
+                        >
+                          <span>{dCopy.settings.tsAdvancedBtn}</span>
+                          <ChevronDown
+                            size={ICON_SIZE.sm}
+                            strokeWidth={ICON_STROKE}
+                            className={`${ICON_CLS.sm} transition-transform ${
+                              tsAdvancedOpen ? "rotate-180" : ""
+                            }`}
+                          />
+                        </button>
+                        {tsAdvancedOpen && (
+                          <div className="flex flex-col divide-y divide-border border-t border-border/70 pb-1">
+                            <div className="flex h-12 items-center justify-between gap-3">
+                              <span className="text-[14px] text-foreground">
+                                {dCopy.settings.tsDomainLabel}
+                              </span>
+                              <span
+                                className="max-w-[262px] truncate font-mono text-[13px] text-muted-foreground select-text"
+                                title={tsStatus.fqdn || dCopy.settings.tsDomainPending}
+                              >
+                                {tsStatus.fqdn || dCopy.settings.tsDomainPending}
+                              </span>
+                            </div>
+                            <div className="flex h-12 items-center justify-between gap-3">
+                              <span className="text-[14px] text-foreground">
+                                {dCopy.settings.tsHostnameLabel}
+                              </span>
+                              <Input
+                                type="text"
+                                className="h-8 w-[262px] font-mono text-[13.5px]"
+                                placeholder={dCopy.settings.tsHostnamePlaceholder.replace(
+                                  "{name}",
+                                  state.settings.tailscaleDefaultHostname || "localmcp"
+                                )}
+                                value={tsHostnameDraft}
+                                onChange={(e) => setTsHostnameDraft(e.target.value)}
+                                onBlur={() => {
+                                  const v = tsHostnameDraft.trim();
+                                  if (v !== (state.settings.tailscaleHostname || "")) {
+                                    void updateSetting({ tailscaleHostname: v });
+                                    pushToast(dCopy.settings.tsHostnameSavedToast);
+                                  }
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter") e.currentTarget.blur();
+                                }}
+                              />
+                            </div>
+                            <div className="flex h-12 items-center justify-between gap-3">
+                              <span className="text-[14px] text-foreground">
+                                {dCopy.settings.tsAuthKeyLabel}
+                              </span>
+                              <div
+                                data-secret-scope="ts"
+                                tabIndex={-1}
+                                onBlur={(e) => {
+                                  if (showTsAuthKey && !e.currentTarget.contains(e.relatedTarget)) {
+                                    setShowTsAuthKey(false);
+                                  }
+                                }}
+                                className="relative flex w-[262px] items-center outline-none"
+                              >
+                                <Input
+                                  type={showTsAuthKey ? "text" : "password"}
+                                  className={`h-8 w-full pr-8 text-[13.5px] ${
+                                    showTsAuthKey ? "font-mono" : "font-sans tracking-wider"
+                                  }`}
+                                  placeholder={dCopy.settings.tsAuthKeyPlaceholder}
+                                  value={tsAuthKeyDraft}
+                                  onChange={(e) => setTsAuthKeyDraft(e.target.value)}
+                                  onBlur={() => {
+                                    const v = tsAuthKeyDraft.trim();
+                                    if (v !== (state.settings.tailscaleAuthKey || "")) {
+                                      void updateSetting({ tailscaleAuthKey: v });
+                                      pushToast(dCopy.settings.tsAuthKeySavedToast);
+                                    }
+                                  }}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter") e.currentTarget.blur();
+                                  }}
+                                />
+                                <button
+                                  type="button"
+                                  className="absolute top-1/2 right-1.5 inline-flex size-5 -translate-y-1/2 cursor-pointer items-center justify-center text-muted-foreground transition-colors hover:text-foreground"
+                                  aria-label={
+                                    showTsAuthKey
+                                      ? dCopy.settings.tsHideAuthKey
+                                      : dCopy.settings.tsShowAuthKey
+                                  }
+                                  onClick={() => setShowTsAuthKey((v) => !v)}
+                                >
+                                  {showTsAuthKey ? (
+                                    <Eye size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className={ICON_CLS.sm} />
+                                  ) : (
+                                    <EyeOff size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className={ICON_CLS.sm} />
+                                  )}
+                                </button>
+                              </div>
+                            </div>
+                            <div className="flex h-12 items-center justify-between gap-3">
+                              <span className="text-[14px] text-foreground">
+                                {dCopy.settings.tsDisableExpiryLabel}
+                              </span>
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="xs"
+                                className="w-[128px] justify-center gap-1"
+                                onClick={() =>
+                                  api.invoke("openExternalUrl", {
+                                    url:
+                                      tsStatus.machinesAdminUrl ||
+                                      "https://login.tailscale.com/admin/machines",
+                                  })
+                                }
+                              >
+                                <span>{dCopy.settings.tsOpenMachinesBtn}</span>
+                                <ArrowUpRight
+                                  size={ICON_SIZE.xs}
+                                  strokeWidth={ICON_STROKE}
+                                  className={ICON_CLS.xs}
+                                />
+                              </Button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
                 </section>
               )}
 
@@ -5466,9 +6148,15 @@ export default function App() {
                                     );
                                   } else if (res?.inPlace) {
                                     pushToast(dCopy.about.inPlaceUpdatedToast.replace("{ver}", res.version));
-                                  } else if (res?.hotApplied) {
+                                  } else if (res?.hotApplied || res?.fastSwap) {
+                                    setApplyingCutoverVer(
+                                      String(state.updateInfo?.latestVersion || state.appVersion || "")
+                                    );
                                     pushToast(dCopy.about.restartingToast);
                                   } else if (res?.launchedInstaller) {
+                                    setApplyingCutoverVer(
+                                      String(state.updateInfo?.latestVersion || state.appVersion || "")
+                                    );
                                     pushToast(
                                       res?.silent
                                         ? dCopy.about.silentInstallingToast
@@ -5601,7 +6289,7 @@ export default function App() {
                           <div className="flex items-center justify-between gap-3 text-[13px]">
                             <span className="font-mono text-foreground">
                               {state.updateInfo.verifying
-                                ? dCopy.about.verifyingStatus
+                                ? dCopy.about.precheckStatus || dCopy.about.verifyingStatus
                                 : state.updateInfo.retrying
                                 ? dCopy.about.retryingStatus
                                 : dCopy.about.downloadingStatus}
@@ -5616,17 +6304,20 @@ export default function App() {
                                 : `${state.updateInfo.downloadProgress || 0}%`}
                             </span>
                           </div>
-                          <div className="h-1.5 w-full overflow-hidden rounded-[1px] bg-muted">
-                            <div
-                              className="h-full bg-[var(--hg-accent)] transition-[width] duration-150"
-                              style={{
-                                width: `${
-                                  state.updateInfo.verifying
-                                    ? 100
-                                    : Math.max(0, Math.min(100, Number(state.updateInfo.downloadProgress) || 0))
-                                }%`,
-                              }}
-                            />
+                          <div className="h-1.5 w-full overflow-hidden rounded-[2px] bg-muted">
+                            {state.updateInfo.verifying ? (
+                              <div className="hg-progress-indeterminate h-full w-full" />
+                            ) : (
+                              <div
+                                className="hg-progress-flow h-full bg-[var(--hg-accent)] transition-[width] duration-150"
+                                style={{
+                                  width: `${Math.max(
+                                    0,
+                                    Math.min(100, Number(state.updateInfo.downloadProgress) || 0)
+                                  )}%`,
+                                }}
+                              />
+                            )}
                           </div>
                         </div>
                       )}
@@ -5994,6 +6685,8 @@ export default function App() {
                                       const resetFrp = frpFromSettings(next.settings);
                                       lastSyncedFrpRef.current = resetFrp;
                                       setFrpDraft(resetFrp);
+                                      lastSyncedTsRef.current = { tailscaleHostname: "", tailscaleAuthKey: "" };
+                                      syncTsDraftsFromSettings(next.settings);
                                     }
                                     if (resetClearGuide) {
                                       setGuideText("");
@@ -6130,10 +6823,26 @@ export default function App() {
               )}
           </div>
 
-          <footer className="grid h-6 shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-3 border-t border-border bg-card px-3.5 font-mono text-[13px] text-muted-foreground">
+          <footer className="grid h-7 shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-3 border-t border-border bg-card px-3.5 font-mono text-[13px] text-muted-foreground">
             <StageCoord coordRef={coordRef} liteEffective={liteEffective} />
             <PerfHud resetHint={resolvedLang === "zh" ? "点击重置 1% Low 统计" : resolvedLang === "ja" ? "クリックで 1% Low をリセット" : "Click to reset 1% Low"} />
-            <span className="inline-flex items-center gap-1.5 justify-self-end whitespace-nowrap">
+            <span className="inline-flex min-w-0 items-center gap-1.5 justify-self-end whitespace-nowrap">
+              {(() => {
+                const badge = view !== "about" ? resolveFooterUpdateBadge(state.updateInfo, state.settings, dCopy.nav) : null;
+                if (!badge) return null;
+                return (
+                  <button
+                    type="button"
+                    data-footer-update-badge={badge.kind}
+                    onClick={() => setView("about")}
+                    title={dCopy.nav.about}
+                    className="inline-flex h-5 cursor-pointer items-center gap-1.5 rounded-[2px] border border-[#e0ac42]/45 bg-[#e0ac42]/12 px-2 font-sans text-[13px] leading-none font-medium text-[#b8821e] transition-colors hover:bg-[#e0ac42]/20 dark:border-[#dfb053]/40 dark:bg-[#dfb053]/12 dark:text-[#dfb053] dark:hover:bg-[#dfb053]/20"
+                  >
+                    <span className="size-1.5 shrink-0 rounded-full bg-[#e0ac42] dark:bg-[#dfb053]" />
+                    <span className="truncate">{badge.label}</span>
+                  </button>
+                );
+              })()}
               <button
                 type="button"
                 className="inline-flex cursor-pointer items-center gap-1.5 transition-colors hover:text-foreground"
@@ -6149,7 +6858,7 @@ export default function App() {
                 {(state.updateInfo?.hasUpdate || state.updateInfo?.needsFullInstaller) && (
                   <span className="size-1.5 shrink-0 rounded-full bg-[var(--hg-accent)]" />
                 )}
-                <span>v{state.updateInfo?.currentVersion || "0.2.5"}</span>
+                <span>v{state.updateInfo?.currentVersion || "0.2.8"}</span>
               </button>
               <span aria-hidden="true">·</span>
               <span>{state.allowedRoots.length} ROOTS</span>
@@ -6330,8 +7039,10 @@ export default function App() {
         isFixedEndpoint={
           state.activeProvider === "cloudflare_auth" ||
           state.activeProvider === "frp_custom" ||
+          state.activeProvider === "tailscale_funnel" ||
           curProvider === "cloudflare_auth" ||
-          curProvider === "frp_custom"
+          curProvider === "frp_custom" ||
+          curProvider === "tailscale_funnel"
         }
         onCloseOnly={() => setCopySecurityOpen(false)}
         onAckAndCopy={async () => {
@@ -6344,6 +7055,211 @@ export default function App() {
           setTimeout(() => setCopiedFlag(false), 1600);
         }}
       />
+
+      {tsModalDownloading && (
+        <div
+          className="hg-modal-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4"
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={dCopy.tsFunnelModal.downloadTitle}
+            className="hg-modal-card w-full max-w-[420px] overflow-hidden rounded-[3px] border border-border bg-popover text-popover-foreground shadow-[0_18px_40px_-14px_rgba(0,0,0,0.62)]"
+          >
+            <span className="block h-[2px] w-full bg-[#e0ac42] dark:bg-[#dfb053]" />
+            <div className="hg-hatch flex items-center justify-between gap-3 border-b border-border px-5 py-3">
+              <span className="truncate text-[15px] font-semibold text-foreground">
+                {tsDownloadError
+                  ? dCopy.tsFunnelModal.downloadFailed
+                  : dCopy.tsFunnelModal.downloadTitle}
+              </span>
+              <button
+                type="button"
+                aria-label={dCopy.tsFunnelModal.closeBtn}
+                className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[2px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                onClick={() => {
+                  tsAutoConnectRef.current = false;
+                  setTsDownloadError("");
+                  setTsDownloadModalOpen(false);
+                }}
+              >
+                <X size={ICON_SIZE.md} strokeWidth={ICON_STROKE} className={ICON_CLS.md} />
+              </button>
+            </div>
+            <div className="flex flex-col gap-4 p-5">
+              {tsDownloadError ? (
+                <p className="font-mono text-[13px] break-all text-destructive">
+                  {tsDownloadError}
+                </p>
+              ) : (
+                <div className="flex flex-col gap-2">
+                  <div className="flex items-center justify-between font-mono text-[13px] text-muted-foreground">
+                    <span>
+                      {tsStatus.downloadStage === "verifying"
+                        ? dCopy.tsFunnelModal.downloadVerifying
+                        : dCopy.tsFunnelModal.downloadTitle}
+                    </span>
+                    <span className="tabular-nums">
+                      {Math.round(tsStatus.downloadProgress || 0)}%
+                    </span>
+                  </div>
+                  <div className="h-2 w-full overflow-hidden rounded-[2px] bg-muted">
+                    <div
+                      className="h-full bg-[#e0ac42] transition-all duration-150 dark:bg-[#dfb053]"
+                      style={{
+                        width: `${Math.max(4, Math.min(100, tsStatus.downloadProgress || 0))}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+              <div className="flex items-center justify-end gap-2">
+                {tsDownloadError && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="hg-accent-btn border border-foreground/15 font-semibold"
+                    onClick={() => void startTailscaleDownload({ autoStart: curProvider === "tailscale_funnel" })}
+                  >
+                    {dCopy.tsFunnelModal.retryDownloadBtn}
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    tsAutoConnectRef.current = false;
+                    setTsDownloadError("");
+                    setTsDownloadModalOpen(false);
+                    if (state.phase === "connecting") {
+                      void api.invoke("cancelTailscaleFunnelSetup");
+                    }
+                  }}
+                >
+                  {dCopy.tsFunnelModal.cancelBtn}
+                </Button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {tsGuideActive && (
+        <div className="hg-modal-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={dCopy.tsFunnelModal.guideTitle}
+            className="hg-modal-card w-full max-w-[440px] overflow-hidden rounded-[3px] border border-border bg-popover text-popover-foreground shadow-[0_18px_40px_-14px_rgba(0,0,0,0.62)]"
+          >
+            <span className="block h-[2px] w-full bg-[#e0ac42] dark:bg-[#dfb053]" />
+            <div className="hg-hatch flex items-center justify-between gap-3 border-b border-border px-5 py-3">
+              <span className="truncate text-[15px] font-semibold text-foreground">
+                {dCopy.tsFunnelModal.guideTitle}
+              </span>
+              <button
+                type="button"
+                aria-label={dCopy.tsFunnelModal.closeBtn}
+                className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[2px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                onClick={() => void api.invoke("cancelTailscaleFunnelSetup")}
+              >
+                <X size={ICON_SIZE.md} strokeWidth={ICON_STROKE} className={ICON_CLS.md} />
+              </button>
+            </div>
+            <div className="flex flex-col gap-5 p-6">
+              <div className="text-[16px] font-semibold text-foreground">
+                {tsStatus.step === "auth_login"
+                  ? dCopy.tsFunnelModal.step1Title
+                  : tsStatus.step === "enable_https"
+                  ? dCopy.tsFunnelModal.step2Title
+                  : tsStatus.step === "enable_funnel"
+                  ? dCopy.tsFunnelModal.step3Title
+                  : tsStatus.step === "dns_provisioning"
+                  ? dCopy.tsFunnelModal.dnsProvisioningTitle
+                  : tsStatus.step === "cert_provisioning"
+                  ? dCopy.tsFunnelModal.certProvisioningTitle
+                  : dCopy.tsFunnelModal.certPendingTitle}
+              </div>
+
+              {tsStatus.step === "auth_login" && tsStatus.authUrl && (
+                <Button
+                  type="button"
+                  size="sm"
+                  className="hg-accent-btn h-10 w-full gap-2 border border-foreground/15 font-semibold"
+                  onClick={() => api.invoke("openExternalUrl", { url: tsStatus.authUrl })}
+                >
+                  <span>{dCopy.tsFunnelModal.step1Btn}</span>
+                  <ArrowUpRight size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className={ICON_CLS.sm} />
+                </Button>
+              )}
+
+              {tsStatus.step === "enable_https" && (
+                <Button
+                  type="button"
+                  size="sm"
+                  className="hg-accent-btn h-10 w-full gap-2 border border-foreground/15 font-semibold"
+                  onClick={() =>
+                    api.invoke("openExternalUrl", {
+                      url: tsStatus.httpsAdminUrl || "https://login.tailscale.com/admin/dns",
+                    })
+                  }
+                >
+                  <span>{dCopy.tsFunnelModal.step2Btn}</span>
+                  <ArrowUpRight size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className={ICON_CLS.sm} />
+                </Button>
+              )}
+
+              {tsStatus.step === "enable_funnel" && (
+                <Button
+                  type="button"
+                  size="sm"
+                  className="hg-accent-btn h-10 w-full gap-2 border border-foreground/15 font-semibold"
+                  onClick={() =>
+                    api.invoke("openExternalUrl", {
+                      url: tsStatus.funnelAdminUrl || "https://login.tailscale.com/f/funnel",
+                    })
+                  }
+                >
+                  <span>{dCopy.tsFunnelModal.step3Btn}</span>
+                  <ArrowUpRight size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className={ICON_CLS.sm} />
+                </Button>
+              )}
+
+              {(tsStatus.step === "dns_provisioning" || tsStatus.step === "cert_provisioning") && (
+                <div className="h-2 w-full overflow-hidden rounded-[2px] bg-muted">
+                  <div className="h-full w-2/3 animate-pulse bg-[#e0ac42] dark:bg-[#dfb053]" />
+                </div>
+              )}
+
+              {tsStatus.step === "cert_pending" && (
+                <Button
+                  type="button"
+                  size="sm"
+                  className="hg-accent-btn h-10 w-full border border-foreground/15 font-semibold"
+                  onClick={() => void api.invoke("recheckTailscaleFunnel")}
+                >
+                  {dCopy.tsFunnelModal.recheckBtn}
+                </Button>
+              )}
+
+              <div className="flex items-center justify-between gap-2 pt-1">
+                <span className="font-mono text-[13px] text-muted-foreground">
+                  {tsStatus.step === "cert_pending" ? "" : dCopy.tsFunnelModal.pollingHint}
+                </span>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  onClick={() => void api.invoke("cancelTailscaleFunnelSetup")}
+                >
+                  {dCopy.tsFunnelModal.cancelBtn}
+                </Button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
       {remoteQrOpen && remoteChatUrl && (
         <div
           className="hg-modal-backdrop fixed inset-0 z-40 flex items-center justify-center bg-black/65 p-4"
@@ -6759,21 +7675,73 @@ export default function App() {
         </div>
       )}
 
+      {(state?.updateInfo?.applying || Boolean(applyingCutoverVer)) && (() => {
+        const cutoverVer = String(
+          state?.updateInfo?.applyingVersion ||
+            applyingCutoverVer ||
+            state?.updateInfo?.latestVersion ||
+            state?.appVersion ||
+            ""
+        ).trim();
+        const isHotOverlay = state?.updateInfo?.updateMode === "hot";
+        const tpl = isHotOverlay
+          ? dCopy.about.applyingOverlayHotTitle || dCopy.about.applyingOverlayTitle
+          : dCopy.about.applyingOverlayTitle;
+        return (
+          <div
+            data-cutover-overlay="true"
+            className="hg-modal-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/55"
+            role="status"
+            aria-live="polite"
+          >
+            <div className="hg-modal-card flex w-[320px] flex-col gap-3 rounded-[3px] border border-border border-t-2 border-t-[var(--hg-accent)] bg-card px-5 py-4 shadow-md">
+              <div className="flex items-center gap-2.5 text-[14px] font-medium text-foreground">
+                <RefreshCw size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className={`${ICON_CLS.sm} shrink-0 animate-spin text-[var(--hg-accent)]`} />
+                <span className="truncate">{String(tpl || "").replace("{ver}", cutoverVer)}</span>
+              </div>
+              <div className="h-1.5 w-full overflow-hidden rounded-[2px] bg-muted">
+                <div className="hg-progress-indeterminate h-full w-full" />
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
       <div
-        className="pointer-events-none fixed right-4 bottom-5 z-50 flex flex-col items-end gap-2"
+        data-toast-stack="true"
+        className="hg-toast-stack pointer-events-none fixed top-[44px] left-1/2 z-[95] flex w-[min(440px,calc(100vw-24px))] -translate-x-1/2 flex-col items-center gap-1.5"
         aria-live="polite"
       >
-        {toasts.map((t) => (
-          <div
+        {toasts.slice(-MAX_TOAST_COUNT).map((t) => (
+          <button
             key={t.id}
-            className={`hg-toast-item rounded-[3px] border px-3.5 py-2 text-[13.5px] font-medium shadow-md ${
+            type="button"
+            data-toast-item="true"
+            role={t.isError ? "alert" : "status"}
+            aria-live={t.isError ? "assertive" : "polite"}
+            onClick={() => dismissToast(t.id)}
+            className={`hg-toast-item group pointer-events-auto inline-flex min-h-8 w-fit max-w-full cursor-pointer items-center gap-2 rounded-[3px] border border-l-[2.5px] px-2.5 py-1.5 text-left text-[13px] leading-[1.38] font-medium shadow-md transition-all duration-150 outline-none ${
+              t.leaving ? "is-leaving opacity-0 -translate-y-1.5 pointer-events-none" : ""
+            } ${
               t.isError
-                ? "border-destructive bg-destructive text-white"
-                : "border-[#e0ac42] bg-card text-foreground dark:border-[#dfb053] dark:bg-[#1d1b18] dark:text-[#f2efe9]"
+                ? "is-error border-[#d13838]/40 border-l-[#e55353] bg-[#ffffff] text-[#161513] dark:border-[#e55353]/45 dark:border-l-[#e55353] dark:bg-[#1d1b18] dark:text-[#f2efe9]"
+                : "border-border/90 border-l-[#e0ac42] bg-[#ffffff] text-[#161513] hover:border-[#e0ac42] dark:border-[rgba(242,239,233,0.16)] dark:border-l-[#dfb053] dark:bg-[#1d1b18] dark:text-[#f2efe9] dark:hover:border-[#dfb053]"
             }`}
           >
-            {t.message}
-          </div>
+            <span
+              className={`size-1.5 shrink-0 rounded-full ${
+                t.isError ? "bg-[#e55353]" : "bg-[#e0ac42] dark:bg-[#dfb053]"
+              }`}
+              aria-hidden="true"
+            />
+            <span className="min-w-0 break-words">{t.message}</span>
+            <X
+              size={ICON_SIZE.xs}
+              strokeWidth={ICON_STROKE}
+              className={`${ICON_CLS.xs} shrink-0 text-muted-foreground opacity-70 transition-opacity group-hover:opacity-100`}
+              aria-hidden="true"
+            />
+          </button>
         ))}
       </div>
     </div>

@@ -3,7 +3,13 @@
 const { execFileSync, execSync, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
-const { ensureCloudflaredBinary, ensureCuaDriverBinaries } = require("./release-bins.cjs");
+const {
+  buildBundledPackageManifest,
+  copyPackagedMetaFiles,
+  ensureCloudflaredBinary,
+  ensureCuaDriverBinaries,
+  ensureReleaseTsfunnelBinary,
+} = require("./release-bins.cjs");
 const { createMacDmgBackgroundPng, createMacDmgInstallHelperHtml } = require("./dmg-guide-gen.cjs");
 
 const ROOT_DIR = path.resolve(__dirname, "..", "..");
@@ -57,8 +63,9 @@ async function main() {
     throw new Error("macOS release build must run on macOS.");
   }
 
-  console.log("[mac-release] Building renderer UI...");
-  execSync("npm run desktop:ui", { cwd: ROOT_DIR, stdio: "inherit" });
+  console.log("[mac-release] Building renderer UI and Web UI bundle...");
+  execSync("npm run desktop:ui", { cwd: ROOT_DIR, stdio: "inherit", windowsHide: true });
+  execSync("npm run ui:web", { cwd: ROOT_DIR, stdio: "inherit", windowsHide: true });
 
   fs.mkdirSync(RELEASE_DIR, { recursive: true });
   const stageDir = path.join(RELEASE_DIR, "_mac-stage");
@@ -74,28 +81,14 @@ async function main() {
   fs.mkdirSync(binDir, { recursive: true });
 
   try {
-    const rootPkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, "package.json"), "utf8"));
-    const prodPkg = {
-      name: "local-mcp",
-      productName: ASCII_NAME,
-      version: PKG_VERSION,
-      license: rootPkg.license || "Apache-2.0",
-      type: "module",
-      main: "desktop/main.cjs",
-      dependencies: { ...rootPkg.dependencies },
-    };
-    delete prodPkg.dependencies.cloudflared;
+    const { prodPkg } = buildBundledPackageManifest({ rootDir: ROOT_DIR, productName: ASCII_NAME });
     fs.writeFileSync(path.join(stageDir, "package.json"), JSON.stringify(prodPkg, null, 2), "utf8");
-    for (const legalFile of ["LICENSE", "NOTICE"]) {
-      const legalSrc = path.join(ROOT_DIR, legalFile);
-      if (fs.existsSync(legalSrc)) {
-        fs.copyFileSync(legalSrc, path.join(stageDir, legalFile));
-      }
-    }
+    copyPackagedMetaFiles(ROOT_DIR, stageDir);
 
     for (const rel of [
       "desktop/main.cjs",
       "desktop/device-icon.cjs",
+      "desktop/mac-menu.cjs",
       "desktop/hot-updater.cjs",
       "desktop/migration.cjs",
       "desktop/perf-profile.cjs",
@@ -103,6 +96,7 @@ async function main() {
       "desktop/runtime-manager.cjs",
       "desktop/tunnel-subdomain.cjs",
       "desktop/frp-helper.cjs",
+      "desktop/tsfunnel-helper.cjs",
       "desktop/icon-gen.cjs",
     ]) {
       copyFileChecked(path.join(ROOT_DIR, rel), path.join(stageDir, rel));
@@ -123,6 +117,7 @@ async function main() {
     execSync("npm install --omit=dev --ignore-scripts --no-audit --no-fund", {
       cwd: stageDir,
       stdio: "inherit",
+      windowsHide: true,
     });
     const pruned = pruneNodeModules(path.join(stageDir, "node_modules"));
     console.log(`[mac-release] Pruned ${pruned.removedFiles} non-runtime files and ${pruned.removedDirs} dirs from node_modules.`);
@@ -130,6 +125,10 @@ async function main() {
     const cfSrc = await ensureCloudflaredBinary({ rootDir: ROOT_DIR, platform: "darwin", arch: "arm64" });
     copyFileChecked(cfSrc, path.join(binDir, "cloudflared"));
     fs.chmodSync(path.join(binDir, "cloudflared"), 0o755);
+
+    const tsfSrc = await ensureReleaseTsfunnelBinary({ rootDir: ROOT_DIR, platform: "darwin", arch: "arm64" });
+    copyFileChecked(tsfSrc, path.join(binDir, "localmcp-tsfunnel"));
+    fs.chmodSync(path.join(binDir, "localmcp-tsfunnel"), 0o755);
 
     const cuaBins = await ensureCuaDriverBinaries({ rootDir: ROOT_DIR, platform: "darwin", arch: "arm64" });
     for (const item of cuaBins) {
@@ -142,7 +141,7 @@ async function main() {
     const swiftBgScript = path.join(__dirname, "render-dmg-bg-mac.swift");
     let renderedSwiftBg = false;
     if (fs.existsSync(swiftBgScript)) {
-      const swiftRes = spawnSync("swift", [swiftBgScript, dmgBgPng], { stdio: "pipe" });
+      const swiftRes = spawnSync("swift", [swiftBgScript, dmgBgPng], { stdio: "pipe", windowsHide: true });
       if (swiftRes.status === 0 && fs.existsSync(dmgBgPng)) {
         renderedSwiftBg = true;
       }
@@ -162,7 +161,7 @@ async function main() {
         output: RELEASE_DIR,
       },
       electronLanguages: ["en", "zh_CN", "zh_TW", "ja"],
-      extraResources: [{ from: binDir, to: "bin", filter: ["cloudflared", "cua-driver"] }],
+      extraResources: [{ from: binDir, to: "bin", filter: ["cloudflared", "cua-driver", "localmcp-tsfunnel"] }],
       dmg: {
         title: `${ASCII_NAME} v${PKG_VERSION}`,
         background: dmgBgPng,
@@ -219,6 +218,7 @@ async function main() {
     execFileSync(ebBin, ["--mac", "--arm64", "--publish", "never", "--config", ebConfigPath], {
       cwd: ROOT_DIR,
       stdio: "inherit",
+      windowsHide: true,
       env: {
         ...process.env,
         CSC_IDENTITY_AUTO_DISCOVERY: "false",
@@ -239,6 +239,7 @@ async function main() {
     execFileSync("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", appBundlePath, macZipPath], {
       cwd: ROOT_DIR,
       stdio: "inherit",
+      windowsHide: true,
     });
   } finally {
     fs.rmSync(stageDir, { recursive: true, force: true });

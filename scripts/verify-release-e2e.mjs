@@ -214,6 +214,207 @@ export async function verifyPackagedDesktopSmoke({ exePath, label = "packaged-de
   }
 }
 
+async function terminateProcessTree(child) {
+  if (!child || child.exitCode !== null) return;
+  const closed = new Promise((resolve) => {
+    child.once("close", () => resolve());
+    setTimeout(resolve, 4000);
+  });
+  try {
+    if (process.platform === "win32" && child.pid) {
+      try {
+        execFileSync("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], {
+          stdio: "ignore",
+          windowsHide: true,
+          timeout: 5000,
+        });
+      } catch {}
+    } else if (child.pid) {
+      try {
+        process.kill(-child.pid, "SIGKILL");
+      } catch {
+        try {
+          child.kill("SIGKILL");
+        } catch {}
+      }
+    }
+  } catch {}
+  await closed;
+}
+
+async function waitForJsonCondition(filePath, predicate, { timeoutMs = 20000, child = null, label = "state" } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  let lastRaw = "";
+  while (Date.now() < deadline) {
+    if (child && child.exitCode !== null) {
+      throw new Error(`[${label}] Process exited early with code ${child.exitCode} while waiting for ${filePath}`);
+    }
+    if (fs.existsSync(filePath)) {
+      try {
+        lastRaw = fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
+        const parsed = JSON.parse(lastRaw);
+        if (predicate(parsed)) {
+          return parsed;
+        }
+      } catch {}
+    }
+    await new Promise((r) => setTimeout(r, 80));
+  }
+  throw new Error(`[${label}] Timed out waiting for ${filePath}; last=${lastRaw || "<missing>"}`);
+}
+
+export async function verifyPackagedHotRelaunchBootLifecycle({
+  exePath,
+  prefixArgs = [],
+  expectedVersion,
+  label = "packaged-desktop",
+}) {
+  assert.ok(fs.existsSync(exePath), `[${label}] Missing desktop executable: ${exePath}`);
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "localmcp-e2e-hotboot-"));
+  const dataDirHealthy = path.join(tmpRoot, "data-healthy");
+  const dataDirCrash = path.join(tmpRoot, "data-crash");
+  const coordDir = path.join(tmpRoot, "coord");
+  fs.mkdirSync(dataDirHealthy, { recursive: true });
+  fs.mkdirSync(dataDirCrash, { recursive: true });
+  fs.mkdirSync(coordDir, { recursive: true });
+
+  const spawnIsolated = (args, extraEnv = {}) => {
+    const childEnv = { ...process.env, ...extraEnv };
+    delete childEnv.ELECTRON_RUN_AS_NODE;
+    delete childEnv.LOCAL_MCP_HOT_OVERRIDE_ACTIVE;
+    delete childEnv.LOCAL_MCP_BUNDLED_APP_DIR;
+    delete childEnv.LOCAL_MCP_SMOKE_DATA_DIR;
+    return spawn(exePath, [...prefixArgs, ...args], {
+      cwd: path.dirname(exePath),
+      env: childEnv,
+      detached: process.platform !== "win32",
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+  };
+
+  try {
+    // 1. Normal --hot-relaunch --silent via LOCAL_MCP_DATA_DIR transitions to healthy and never trips circuit
+    const healthyPathA = hotUpdater.getBootHealthPath(dataDirHealthy);
+    const procA = spawnIsolated(["--hot-relaunch", "--silent"], {
+      LOCAL_MCP_DATA_DIR: dataDirHealthy,
+      LOCAL_MCP_COORD_DIR: coordDir,
+      LOCAL_MCP_BOOT_HEALTHY_MS: "700",
+    });
+    let stateA = null;
+    try {
+      stateA = await waitForJsonCondition(
+        healthyPathA,
+        (d) => d && d.healthy === true && d.consecutiveCrashes === 0 && d.circuitTripped === false,
+        { timeoutMs: 25000, child: procA, label: `${label}:healthy-env` }
+      );
+    } finally {
+      await terminateProcessTree(procA);
+    }
+    assert.equal(stateA.healthy, true);
+    assert.equal(stateA.consecutiveCrashes, 0);
+    assert.equal(hotUpdater.isUpdateBlockedByCircuit(dataDirHealthy, expectedVersion).blocked, false);
+
+    // 2. Second normal --hot-relaunch --silent via --user-data-dir reuses isolated dir without false crash trip
+    const envWithoutDataDir = { ...process.env };
+    delete envWithoutDataDir.LOCAL_MCP_DATA_DIR;
+    const procB = spawn(
+      exePath,
+      [...prefixArgs, "--hot-relaunch", "--silent", `--user-data-dir=${dataDirHealthy}`],
+      {
+        cwd: path.dirname(exePath),
+        env: (() => {
+          const e = {
+            ...envWithoutDataDir,
+            LOCAL_MCP_COORD_DIR: coordDir,
+            LOCAL_MCP_BOOT_HEALTHY_MS: "700",
+          };
+          delete e.ELECTRON_RUN_AS_NODE;
+          delete e.LOCAL_MCP_HOT_OVERRIDE_ACTIVE;
+          delete e.LOCAL_MCP_BUNDLED_APP_DIR;
+          delete e.LOCAL_MCP_SMOKE_DATA_DIR;
+          return e;
+        })(),
+        detached: process.platform !== "win32",
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      }
+    );
+    let stateB = null;
+    try {
+      stateB = await waitForJsonCondition(
+        healthyPathA,
+        (d) => d && d.healthy === true && Number(d.healthyAt) > Number(stateA.healthyAt) && d.consecutiveCrashes === 0,
+        { timeoutMs: 25000, child: procB, label: `${label}:healthy-cli-arg` }
+      );
+    } finally {
+      await terminateProcessTree(procB);
+    }
+    assert.equal(stateB.consecutiveCrashes, 0);
+    assert.equal(stateB.circuitTripped, false);
+    assert.equal(hotUpdater.isUpdateBlockedByCircuit(dataDirHealthy, expectedVersion).blocked, false);
+
+    // 3. Consecutive abnormal terminations before healthy boot count 0 -> 1 -> 2 -> 3 and trip circuit
+    const crashHealthPath = hotUpdater.getBootHealthPath(dataDirCrash);
+    const circuitPath = hotUpdater.getUpdateCircuitPath(dataDirCrash);
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const pCrash = spawnIsolated(["--hot-relaunch", "--silent"], {
+        LOCAL_MCP_DATA_DIR: dataDirCrash,
+        LOCAL_MCP_COORD_DIR: coordDir,
+        LOCAL_MCP_BOOT_HEALTHY_MS: "60000",
+      });
+      try {
+        const bootRec = await waitForJsonCondition(
+          crashHealthPath,
+          (d) =>
+            d &&
+            d.healthy === false &&
+            d.isHotRelaunch === true &&
+            d.consecutiveCrashes === attempt &&
+            d.circuitTripped === false,
+          { timeoutMs: 25000, child: pCrash, label: `${label}:crash-${attempt + 1}` }
+        );
+        assert.equal(bootRec.consecutiveCrashes, attempt);
+      } finally {
+        await terminateProcessTree(pCrash);
+      }
+    }
+    assert.equal(hotUpdater.isUpdateBlockedByCircuit(dataDirCrash, expectedVersion).blocked, false);
+
+    const pTrip = spawnIsolated(["--hot-relaunch", "--silent"], {
+      LOCAL_MCP_DATA_DIR: dataDirCrash,
+      LOCAL_MCP_COORD_DIR: coordDir,
+      LOCAL_MCP_BOOT_HEALTHY_MS: "60000",
+    });
+    try {
+      const trippedBoot = await waitForJsonCondition(
+        crashHealthPath,
+        (d) => d && d.healthy === false && d.consecutiveCrashes === 3 && d.circuitTripped === true,
+        { timeoutMs: 25000, child: pTrip, label: `${label}:crash-trip` }
+      );
+      assert.equal(trippedBoot.consecutiveCrashes, 3);
+      assert.equal(trippedBoot.circuitTripped, true);
+      const trippedCircuit = await waitForJsonCondition(
+        circuitPath,
+        (c) => Boolean(c?.versions?.[expectedVersion]?.circuitOpen),
+        { timeoutMs: 10000, child: pTrip, label: `${label}:circuit-file` }
+      );
+      assert.equal(trippedCircuit.versions[expectedVersion].circuitOpen, true);
+      assert.equal(hotUpdater.isUpdateBlockedByCircuit(dataDirCrash, expectedVersion).circuitOpen, true);
+    } finally {
+      await terminateProcessTree(pTrip);
+    }
+
+    console.log(
+      `[verify-e2e] OK ${label} real --hot-relaunch --silent boot-state healthy & 3-crash circuit (${path.basename(exePath)})`
+    );
+  } finally {
+    try {
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    } catch {}
+  }
+}
+
 export function verifyLegacyHotUpdateCleanupSafety(bundledAppDir) {
   const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "localmcp-e2e-clean-"));
   const targetDir = fs.mkdtempSync(path.join(os.tmpdir(), "localmcp-e2e-target-"));
@@ -232,6 +433,101 @@ export function verifyLegacyHotUpdateCleanupSafety(bundledAppDir) {
   } finally {
     try { fs.rmSync(tmpDataDir, { recursive: true, force: true }); } catch {}
     try { fs.rmSync(targetDir, { recursive: true, force: true }); } catch {}
+  }
+}
+
+export async function verifyMacSilentSwapAndRollback() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "localmcp-e2e-mac-swap-"));
+  const appsDir = path.join(tmpDir, "Apps");
+  const dataDir = path.join(tmpDir, "data");
+  const stageParent = path.join(tmpDir, "staged");
+  const oldApp = path.join(appsDir, "LocalMCP.app");
+  const stagedGood = path.join(stageParent, "LocalMCP.app");
+  const makeDummyApp = (dir, tag, smokeExit = 0) => {
+    fs.mkdirSync(path.join(dir, "Contents", "MacOS"), { recursive: true });
+    fs.mkdirSync(path.join(dir, "Contents", "Resources", "app", "desktop"), { recursive: true });
+    const binPath = path.join(dir, "Contents", "MacOS", "LocalMCP");
+    fs.writeFileSync(
+      binPath,
+      [
+        "#!/bin/sh",
+        smokeExit === 0
+          ? `echo 'MCP_DESKTOP_SMOKE_OK:{"version":"${tag}","hasTray":true}'`
+          : 'echo "CRASH" >&2',
+        `exit ${smokeExit}`,
+      ].join("\n") + "\n",
+      { encoding: "utf8", mode: 0o755 }
+    );
+    fs.chmodSync(binPath, 0o755);
+    fs.writeFileSync(path.join(dir, "Contents", "Resources", "app", "desktop", "main.cjs"), `// ${tag}\n`, "utf8");
+  };
+
+  try {
+    for (const fn of [
+      hotUpdater.buildMacSilentUpdateScript,
+      hotUpdater.buildMacMoveFromDmgScript,
+      hotUpdater.buildMacAppRelaunchScript,
+      hotUpdater.buildMacUninstallScript,
+    ]) {
+      const s = fn();
+      assert.doesNotMatch(s, /(?:^|[^=])(?:<\(|>\()/);
+      execFileSync("/bin/sh", ["-n", "-s"], { input: s, encoding: "utf8" });
+    }
+
+    fs.mkdirSync(dataDir, { recursive: true });
+    makeDummyApp(oldApp, "v-old", 0);
+    makeDummyApp(stagedGood, "v-new", 0);
+
+    const scriptPath = path.join(tmpDir, "swap-good.sh");
+    fs.writeFileSync(scriptPath, hotUpdater.buildMacSilentUpdateScript() + "\n", { encoding: "utf8", mode: 0o700 });
+    execFileSync("/bin/sh", [scriptPath], {
+      env: {
+        ...process.env,
+        __MCP_UPD_PID: "9999999",
+        __MCP_UPD_ZIP: path.join(tmpDir, "missing.zip"),
+        __MCP_UPD_STAGED_APP: stagedGood,
+        __MCP_UPD_APP: oldApp,
+        __MCP_UPD_STAGE: path.join(tmpDir, "tmp-stage-1"),
+        __MCP_UPD_VERSION: "9.9.9",
+        __MCP_UPD_DATA_DIR: dataDir,
+        __MCP_UPD_SKIP_RELAUNCH: "1",
+      },
+      stdio: "pipe",
+    });
+
+    const swappedMarker = fs.readFileSync(path.join(oldApp, "Contents", "Resources", "app", "desktop", "main.cjs"), "utf8");
+    assert.match(swappedMarker, /v-new/);
+    const macLog = fs.readFileSync(path.join(dataDir, ".mcp-logs", "mac-updater.log"), "utf8");
+    assert.match(macLog, /using_prestaged_app/);
+    assert.match(macLog, /swap_ok/);
+
+    // Verify LKG rollback when staged app fails smoke test under post-swap verification
+    const badStaged = path.join(tmpDir, "staged-bad", "LocalMCP.app");
+    makeDummyApp(badStaged, "v-broken", 1);
+    const failScriptPath = path.join(tmpDir, "swap-bad.sh");
+    fs.writeFileSync(failScriptPath, hotUpdater.buildMacSilentUpdateScript() + "\n", { encoding: "utf8", mode: 0o700 });
+    execFileSync("/bin/sh", [failScriptPath], {
+      env: {
+        ...process.env,
+        __MCP_UPD_PID: "9999999",
+        __MCP_UPD_ZIP: path.join(tmpDir, "missing.zip"),
+        __MCP_UPD_STAGED_APP: badStaged,
+        __MCP_UPD_APP: oldApp,
+        __MCP_UPD_STAGE: path.join(tmpDir, "tmp-stage-2"),
+        __MCP_UPD_VERSION: "9.9.9",
+        __MCP_UPD_DATA_DIR: dataDir,
+        __MCP_UPD_SKIP_RELAUNCH: "1",
+        __MCP_UPD_POST_SWAP_SMOKE: "1",
+      },
+      stdio: "pipe",
+    });
+    const rolledBackMarker = fs.readFileSync(path.join(oldApp, "Contents", "Resources", "app", "desktop", "main.cjs"), "utf8");
+    assert.match(rolledBackMarker, /v-new/, "LKG previous working bundle must be restored on failed swap");
+    const circuit = JSON.parse(fs.readFileSync(path.join(dataDir, ".mcp-artifacts", "update-circuit.json"), "utf8"));
+    assert.equal(circuit.versions["9.9.9"].failedAttempts, 1);
+    console.log("[verify-e2e] OK macOS POSIX pre-staged swap, mac-updater.log, and LKG rollback");
+  } finally {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
   }
 }
 
@@ -280,6 +576,184 @@ export async function verifyWindowsDetachedSurvival() {
     try {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     } catch {}
+  }
+}
+
+export async function verifyWindowsUpdaterRelaunchStub() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "localmcp-e2e-ps51-relaunch-"));
+  const ps51 = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+
+  try {
+    const stubExe = path.join(tmpDir, "LocalMCP.exe");
+    const setupStubExe = path.join(tmpDir, "setup-stub.exe");
+    const outFile = path.join(tmpDir, "relaunch-out.txt");
+    const csStub = [
+      "using System;",
+      "using System.IO;",
+      "using System.Text;",
+      "public static class Program {",
+      "  [STAThread]",
+      "  public static int Main(string[] args) {",
+      "    foreach (var a in args) {",
+      "      if (a == \"--smoke-test\") { Console.WriteLine(\"MCP_DESKTOP_SMOKE_OK:{\\\"stub\\\":true}\"); return 0; }",
+      "    }",
+      "    var f = Environment.GetEnvironmentVariable(\"__MCP_TEST_STUB_OUT\");",
+      "    if (!string.IsNullOrEmpty(f)) {",
+      "      var lines = new string[args.Length + 1];",
+      "      lines[0] = System.Diagnostics.Process.GetCurrentProcess().Id.ToString();",
+      "      for (int i = 0; i < args.Length; i++) lines[i + 1] = args[i];",
+      "      File.WriteAllLines(f, lines, new UTF8Encoding(false));",
+      "    }",
+      "    return 0;",
+      "  }",
+      "}",
+    ].join("\r\n");
+    const compileStub = (code, outPath) => {
+      const b64 = Buffer.from(code, "utf8").toString("base64");
+      execFileSync(
+        ps51,
+        [
+          "-NoLogo",
+          "-NoProfile",
+          "-NonInteractive",
+          "-ExecutionPolicy",
+          "Bypass",
+          "-Command",
+          `$c=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64}'));Add-Type -TypeDefinition $c -OutputAssembly '${outPath.replace(/'/g, "''")}' -OutputType WindowsApplication`,
+        ],
+        { windowsHide: true, timeout: 30000 }
+      );
+    };
+    compileStub(csStub, stubExe);
+    compileStub("using System; public static class S { public static int Main() { return 0; } }", setupStubExe);
+    const stubBytes = fs.readFileSync(stubExe);
+
+    const cleanEnv = (extra) => {
+      const e = { ...process.env, ...extra };
+      delete e.__MCP_UPD_SKIP_RELAUNCH;
+      delete e.__MCP_UPD_VBS;
+      delete e.ELECTRON_RUN_AS_NODE;
+      return e;
+    };
+    const readOut = async (f) => {
+      const deadline = Date.now() + 8000;
+      while (Date.now() < deadline) {
+        if (fs.existsSync(f)) {
+          const raw = fs.readFileSync(f, "utf8").trim();
+          if (raw) {
+            const ls = raw.split(/\r?\n/);
+            return { pid: Number(ls[0]), args: ls.slice(1) };
+          }
+        }
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      throw new Error(`Timed out waiting for relaunch output ${f}`);
+    };
+
+    const targetArgs = ["--hot-relaunch", "--show-window", "--reconnect-once"];
+
+    // 1. buildWindowsSilentUpdateScript (no skip)
+    const sApp = path.join(tmpDir, "SApp", "Programs", "LocalMCP");
+    const sData = path.join(tmpDir, "SData");
+    fs.mkdirSync(sApp, { recursive: true });
+    fs.mkdirSync(sData, { recursive: true });
+    fs.writeFileSync(path.join(sApp, "LocalMCP.exe"), stubBytes);
+    const sScript = path.join(tmpDir, "s.ps1");
+    fs.writeFileSync(sScript, "\uFEFF" + hotUpdater.buildWindowsSilentUpdateScript() + "\r\n", "utf8");
+    execFileSync(ps51, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", sScript], {
+      windowsHide: true,
+      timeout: 30000,
+      env: cleanEnv({
+        LOCALAPPDATA: path.join(tmpDir, "SApp"),
+        __MCP_UPD_PID: "0",
+        __MCP_UPD_INSTALLER: setupStubExe,
+        __MCP_UPD_TARGET_EXE: path.join(sApp, "LocalMCP.exe"),
+        __MCP_UPD_DATA_DIR: sData,
+        __MCP_UPD_VERSION: "9.9.9",
+        __MCP_UPD_ARGS_JSON: JSON.stringify(targetArgs),
+        __MCP_TEST_STUB_OUT: outFile,
+      }),
+    });
+    const rSilent = await readOut(outFile);
+    assert.deepEqual(rSilent.args, targetArgs);
+    assert.match(fs.readFileSync(path.join(sData, ".mcp-logs", "win-updater.log"), "utf8"), new RegExp(`\\[relaunch\\] launched pid=${rSilent.pid}\\b`));
+    fs.rmSync(outFile, { force: true });
+
+    // 2. buildWindowsFastSwapScript (no skip)
+    const fParent = path.join(tmpDir, "FApp", "Programs");
+    const fLive = path.join(fParent, "LocalMCP");
+    const fStage = path.join(fParent, ".LocalMCP-stage-1");
+    const fData = path.join(tmpDir, "FData");
+    fs.mkdirSync(path.join(fLive, "resources", "app", "desktop"), { recursive: true });
+    fs.writeFileSync(path.join(fLive, "LocalMCP.exe"), stubBytes);
+    fs.writeFileSync(path.join(fLive, "resources", "app", "package.json"), JSON.stringify({ version: "0.2.8" }));
+    fs.writeFileSync(path.join(fLive, "resources", "app", "desktop", "main.cjs"), "// old");
+    fs.mkdirSync(path.join(fStage, "resources", "app", "desktop"), { recursive: true });
+    fs.writeFileSync(path.join(fStage, "LocalMCP.exe"), stubBytes);
+    fs.writeFileSync(path.join(fStage, "resources", "app", "package.json"), JSON.stringify({ version: "9.9.9" }));
+    fs.writeFileSync(path.join(fStage, "resources", "app", "desktop", "main.cjs"), "// new");
+    const fScript = path.join(tmpDir, "f.ps1");
+    fs.writeFileSync(fScript, "\uFEFF" + hotUpdater.buildWindowsFastSwapScript() + "\r\n", "utf8");
+    execFileSync(ps51, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", fScript], {
+      windowsHide: true,
+      timeout: 30000,
+      env: cleanEnv({
+        LOCALAPPDATA: path.join(tmpDir, "FApp"),
+        __MCP_UPD_PID: "0",
+        __MCP_UPD_SWAP_MODE: "installed_zip",
+        __MCP_UPD_STAGED_DIR: fStage,
+        __MCP_UPD_INSTALL_DIR: fLive,
+        __MCP_UPD_DATA_DIR: fData,
+        __MCP_UPD_VERSION: "9.9.9",
+        __MCP_UPD_SILENT: "1",
+        __MCP_UPD_SKIP_SHELL_INTEGRATION: "1",
+        __MCP_UPD_ARGS_JSON: JSON.stringify(targetArgs),
+        __MCP_TEST_STUB_OUT: outFile,
+      }),
+    });
+    const rFast = await readOut(outFile);
+    assert.deepEqual(rFast.args, targetArgs);
+    assert.match(fs.readFileSync(path.join(fData, ".mcp-logs", "win-updater.log"), "utf8"), new RegExp(`\\[fast-swap\\]\\[relaunch\\] launched pid=${rFast.pid}\\b`));
+    fs.rmSync(outFile, { force: true });
+
+    // 3. buildWindowsPortableUpdateScript (no skip)
+    const pDir = path.join(tmpDir, "PApp");
+    fs.mkdirSync(path.join(pDir, "resources", "app", "desktop"), { recursive: true });
+    fs.mkdirSync(path.join(pDir, "data"), { recursive: true });
+    fs.writeFileSync(path.join(pDir, "portable.flag"), "portable=1\n");
+    fs.writeFileSync(path.join(pDir, "LocalMCP.exe"), stubBytes);
+    fs.writeFileSync(path.join(pDir, "resources", "app", "package.json"), JSON.stringify({ version: "0.2.8" }));
+    const pStage = path.join(tmpDir, "p-stage");
+    fs.mkdirSync(path.join(pStage, "resources", "app", "desktop"), { recursive: true });
+    fs.writeFileSync(path.join(pStage, "LocalMCP.exe"), stubBytes);
+    fs.writeFileSync(path.join(pStage, "resources", "app", "package.json"), JSON.stringify({ version: "9.9.9" }));
+    fs.writeFileSync(path.join(pStage, "resources", "app", "desktop", "main.cjs"), "// port");
+    const pZip = path.join(tmpDir, "p.zip");
+    execFileSync(
+      ps51,
+      ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", `Compress-Archive -Path '${pStage.replace(/'/g, "''")}\\*' -DestinationPath '${pZip.replace(/'/g, "''")}' -Force`],
+      { windowsHide: true, timeout: 30000 }
+    );
+    const pScript = path.join(tmpDir, "p.ps1");
+    fs.writeFileSync(pScript, "\uFEFF" + hotUpdater.buildWindowsPortableUpdateScript() + "\r\n", "utf8");
+    execFileSync(ps51, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", pScript], {
+      windowsHide: true,
+      timeout: 30000,
+      env: cleanEnv({
+        __MCP_UPD_PID: "0",
+        __MCP_UPD_ZIP: pZip,
+        __MCP_UPD_INSTALL_DIR: pDir,
+        __MCP_UPD_VERSION: "9.9.9",
+        __MCP_UPD_ARGS_JSON: JSON.stringify(targetArgs),
+        __MCP_TEST_STUB_OUT: outFile,
+      }),
+    });
+    const rPort = await readOut(outFile);
+    assert.deepEqual(rPort.args, targetArgs);
+    assert.match(fs.readFileSync(path.join(pDir, "data", ".mcp-logs", "win-updater.log"), "utf8"), new RegExp(`\\[portable\\]\\[relaunch\\] launched pid=${rPort.pid}\\b`));
+    console.log("[verify-e2e] OK all 3 Windows updater scripts passed PS 5.1 multi-arg relaunch without skip");
+  } finally {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 3 }); } catch {}
   }
 }
 
@@ -505,9 +979,19 @@ async function main() {
       exePath: opts.exe,
       label: `${opts.platform}-desktop`,
     });
+    await verifyPackagedHotRelaunchBootLifecycle({
+      exePath: opts.exe,
+      expectedVersion,
+      label: `${opts.platform}-desktop`,
+    });
+  }
+  if (opts.platform === "darwin") {
+    verifyLegacyHotUpdateCleanupSafety(opts.appDir);
+    await verifyMacSilentSwapAndRollback();
   }
   if (opts.platform === "win32") {
     await verifyWindowsDetachedSurvival();
+    await verifyWindowsUpdaterRelaunchStub();
     verifyLegacyHotUpdateCleanupSafety(opts.appDir);
     if (opts.portableZip) {
       verifyWindowsPortableUpdate(opts.portableZip, expectedVersion);

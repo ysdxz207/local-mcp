@@ -1,11 +1,33 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { getAcpInstallHint } from "./acp-registry.js";
+import { resolveEcosystemPlatformRoots } from "./ecosystem-discovery.js";
+import {
+  discoverOpenCodeLocations,
+  findHostBundledExecutables,
+  inferEngineFromBinNames,
+} from "./embedded-runtimes.js";
 
 const PLATFORM = os.platform();
+const require = createRequire(import.meta.url);
 const authStatusCache = new Map();
 const everythingCache = new Map();
+const globalBinDirsCache = new Map();
+const GLOBAL_BIN_DIRS_TTL_MS = 5000;
+
+let cachedSqliteModule;
+function getSqliteSync() {
+  if (cachedSqliteModule !== undefined) return cachedSqliteModule;
+  try {
+    cachedSqliteModule = require("node:sqlite");
+  } catch {
+    cachedSqliteModule = null;
+  }
+  return cachedSqliteModule;
+}
 
 export const ISSUE_CODES = Object.freeze({
   NOT_INSTALLED: "not_installed",
@@ -44,6 +66,21 @@ const OFFICIAL_INSTALL_HINTS = Object.freeze({
   kiro: "请先安装 Kiro 桌面端并打开窗口。",
   kimi: "请先安装 Kimi CLI（如 `npm i -g @moonshot-ai/kimi-code` 或 `curl -LsSf https://code.kimi.com/install.sh | bash`）以启用标准 ACP 调度。",
   "qwen-code": "请先安装 Qwen Code CLI（如 `npm i -g @qwen-code/qwen-code`）以启用标准 ACP 调度。",
+  hermes: "请先安装 Hermes Agent（如 `uv tool install hermes-agent` 或配置 `~/.hermes`）以启用标准 `hermes acp` 调度。",
+  openclaw: "请先安装 OpenClaw / Moltbot（`npm i -g openclaw`）或启动桌面端/本地 Gateway 以启用兼容调度。",
+  moonclaw: "请先安装 MoonClaw / MoonSuite 客户端或启用 `~/.moonsuite/products/moonclaw`。",
+  accio: "请先安装并打开阿里 Accio 桌面端（~/.accio）以启用会话与窗口协同。",
+  copaw: "请先安装 CoPaw 客户端或 `copaw` CLI（~/.copaw）。",
+  "factory-droid": "请先安装 Factory Desktop 或 Factory Droid CLI（droid）。",
+  autoclaw: "请先安装 AutoClaw 桌面端。",
+  qclaw: "请先安装 QClaw 桌面端。",
+  lobsterai: "请先安装 LobsterAI 桌面端。",
+  easyclaw: "请先安装 EasyClaw 桌面端。",
+  maxclaw: "请先安装 MaxClaw 桌面端。",
+  kimiclaw: "请先安装 KimiClaw 桌面端。",
+  arkclaw: "请先安装 ArkClaw 桌面端。",
+  cherrystudio: "请先安装 Cherry Studio 桌面端。",
+  grokbot: "请先安装 Grok Bot 桌面端。",
 });
 
 function readJsonSafe(filePath) {
@@ -117,6 +154,24 @@ export function findExecutableOnPath(baseNames, { env = process.env, platform = 
 }
 
 export function findNvmAndNpmGlobalDirs({ env = process.env, home = os.homedir(), platform = PLATFORM } = {}) {
+  const cacheKey = [
+    platform,
+    path.resolve(String(home || "")),
+    String(env?.LOCALAPPDATA || ""),
+    String(env?.APPDATA || ""),
+    String(env?.NVM_SYMLINK || ""),
+    String(env?.NVM_HOME || ""),
+    String(env?.NPM_CONFIG_PREFIX || ""),
+    String(env?.PNPM_HOME || ""),
+    String(env?.VOLTA_HOME || ""),
+    String(env?.UV_TOOL_DIR || ""),
+    String(env?.LOCALMCP_DISABLE_SYSTEM_NPM_PROBE || ""),
+  ].join("|");
+  const cachedDirs = globalBinDirsCache.get(cacheKey);
+  if (cachedDirs && Date.now() - cachedDirs.at < GLOBAL_BIN_DIRS_TTL_MS) {
+    return cachedDirs.dirs;
+  }
+
   const dirs = [];
   const pushIf = (p) => {
     if (p && !dirs.includes(p)) dirs.push(p);
@@ -158,8 +213,10 @@ export function findNvmAndNpmGlobalDirs({ env = process.env, home = os.homedir()
     pushIf(path.join(localAppData, "pnpm"));
   } else {
     pushIf(path.join(home, ".npm-global", "bin"));
-    pushIf("/opt/homebrew/bin");
-    pushIf("/usr/local/bin");
+    if (String(env?.LOCALMCP_DISABLE_SYSTEM_NPM_PROBE || "") !== "1") {
+      pushIf("/opt/homebrew/bin");
+      pushIf("/usr/local/bin");
+    }
     const nvmDir = env?.NVM_DIR || path.join(home, ".nvm");
     const nvmVersions = path.join(nvmDir, "versions", "node");
     if (existsSync(nvmVersions)) {
@@ -173,7 +230,25 @@ export function findNvmAndNpmGlobalDirs({ env = process.env, home = os.homedir()
     }
   }
   pushIf(path.join(home, ".local", "bin"));
-  return dirs.filter((d) => existsSync(d));
+  pushIf(path.join(home, ".cargo", "bin"));
+  const ecoRoots = resolveEcosystemPlatformRoots({ env, home, platform });
+  for (const p of ecoRoots.pipBinDirs || []) pushIf(p);
+  for (const toolsRoot of ecoRoots.uvToolDirs || []) {
+    if (!existsSync(toolsRoot)) continue;
+    try {
+      for (const pkg of readdirSync(toolsRoot, { withFileTypes: true })) {
+        if (!pkg.isDirectory()) continue;
+        pushIf(path.join(toolsRoot, pkg.name, platform === "win32" ? "Scripts" : "bin"));
+      }
+    } catch {}
+  }
+  const filtered = dirs.filter((d) => existsSync(d));
+  globalBinDirsCache.set(cacheKey, { at: Date.now(), dirs: filtered });
+  if (globalBinDirsCache.size > 24) {
+    const oldest = globalBinDirsCache.keys().next().value;
+    if (oldest !== undefined) globalBinDirsCache.delete(oldest);
+  }
+  return filtered;
 }
 
 export function findExecutableViaEverything(
@@ -216,7 +291,7 @@ export function findExecutableViaEverything(
 export function resolveExecutableWithOrigin(
   baseNames,
   extraCandidates = [],
-  { env = process.env, home = os.homedir(), platform = PLATFORM, allowEverything = false, execSyncFn } = {}
+  { env = process.env, home = os.homedir(), platform = PLATFORM, allowEverything = false, execSyncFn, engine = "" } = {}
 ) {
   const onPath = findExecutableOnPath(baseNames, { env, platform });
   if (onPath) return { path: onPath, onPath: true, source: "path" };
@@ -234,6 +309,25 @@ export function resolveExecutableWithOrigin(
         if (existsSync(full)) return { path: full, onPath: false, source: "nvm_npm" };
       }
     }
+  }
+
+  const targetEngine = engine || inferEngineFromBinNames(baseNames);
+  const bundledHits = findHostBundledExecutables(baseNames, {
+    engine: targetEngine,
+    platform,
+    home,
+    env,
+  });
+  if (bundledHits.length > 0) {
+    const hit = bundledHits[0];
+    return {
+      path: hit.path,
+      onPath: false,
+      source: hit.source || "host_bundled",
+      ...(hit.hostId ? { hostId: hit.hostId } : {}),
+      ...(hit.hostLabel ? { hostLabel: hit.hostLabel } : {}),
+      ...(hit.appDir ? { appDir: hit.appDir } : {}),
+    };
   }
 
   if (allowEverything && baseNames.length > 0) {
@@ -371,17 +465,17 @@ function inspectZCodeV2Dir({
   const v2Config = existsSync(configJsonPath) ? readJsonSafe(configJsonPath) : null;
   if (v2Config && typeof v2Config === "object") {
     foundAnyFile = true;
-    const providerMap =
-      v2Config.provider && typeof v2Config.provider === "object" ? Object.values(v2Config.provider) : [];
-    for (const p of providerMap) {
+    const providerEntries =
+      v2Config.provider && typeof v2Config.provider === "object" ? Object.entries(v2Config.provider) : [];
+    for (const [providerKey, p] of providerEntries) {
       if (!p || typeof p !== "object" || p.enabled === false) continue;
-      if (
-        hasNonEmptyString(p.options?.apiKey) ||
-        hasNonEmptyString(p.options?.api_key) ||
-        hasNonEmptyString(p.apiKey)
-      ) {
+      const rawKey = p.options?.apiKey || p.options?.api_key || p.apiKey || "";
+      if (hasNonEmptyString(rawKey)) {
         hasCred = true;
-        if (p.models && typeof p.models === "object" && Object.keys(p.models).length > 0) {
+        if (
+          (p.models && typeof p.models === "object" && Object.keys(p.models).length > 0) ||
+          (/^builtin:(?:bigmodel|zai)-coding-plan$/i.test(providerKey) && !String(rawKey).trim().startsWith("enc:"))
+        ) {
           hasModel = true;
         }
       }
@@ -956,6 +1050,46 @@ export function inspectDshAuth({ home = os.homedir(), env = process.env, dshHome
   return { loggedIn: false, reason: "no_credentials" };
 }
 
+export function inspectPiAuth({ home = os.homedir(), env = process.env } = {}) {
+  const envKeys = [
+    "PI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "GROQ_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "MISTRAL_API_KEY",
+    "XAI_API_KEY",
+  ];
+  for (const k of envKeys) {
+    if (hasNonEmptyString(env?.[k])) {
+      return { loggedIn: true, reason: `env:${k}` };
+    }
+  }
+  const piDir = path.join(home, ".pi");
+  for (const rel of [
+    ["agent", "auth.json"],
+    ["auth.json"],
+    ["agent", "models.json"],
+    ["agent", "settings.json"],
+  ]) {
+    const parsed = readJsonSafe(path.join(piDir, ...rel));
+    if (parsed && typeof parsed === "object" && Object.keys(parsed).length > 0) {
+      if (rel[rel.length - 1] === "auth.json") {
+        if (Object.values(parsed).some((v) => hasCredentialValue(v))) {
+          return { loggedIn: true, reason: rel.join("/") };
+        }
+      } else if (parsed.providers && typeof parsed.providers === "object" && Object.keys(parsed.providers).length > 0) {
+        return { loggedIn: true, reason: rel.join("/") };
+      } else if (hasNonEmptyString(parsed.defaultProvider) || hasNonEmptyString(parsed.defaultModel)) {
+        return { loggedIn: true, reason: rel.join("/") };
+      }
+    }
+  }
+  return { loggedIn: false, reason: "no_credentials" };
+}
+
 export function inspectWorkBuddyAuth({ home = os.homedir(), env = process.env, platform = PLATFORM } = {}) {
   if (hasNonEmptyString(env?.CODEBUDDY_AUTH_TOKEN)) {
     return { loggedIn: true, reason: "env_auth_token" };
@@ -1055,42 +1189,86 @@ const OPENCODE_ENV_KEYS = [
   "AZURE_OPENAI_API_KEY",
 ];
 
-export function inspectOpenCodeAuth({ home = os.homedir(), env = process.env } = {}) {
+function inspectOpenCodeDbAccount(dbPath) {
+  if (!dbPath || !existsSync(dbPath)) return false;
+  const sqlite = getSqliteSync();
+  if (!sqlite?.DatabaseSync) return false;
+  let db = null;
+  try {
+    db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+    for (const sql of [
+      "SELECT 1 AS ok FROM control_account WHERE active = 1 LIMIT 1",
+      "SELECT 1 AS ok FROM account LIMIT 1",
+      "SELECT 1 AS ok FROM credential LIMIT 1",
+    ]) {
+      try {
+        const row = db.prepare(sql).get();
+        if (row) return true;
+      } catch {}
+    }
+  } catch {
+    return false;
+  } finally {
+    if (db) {
+      try {
+        db.close();
+      } catch {}
+    }
+  }
+  return false;
+}
+
+export function inspectOpenCodeAuth({ home = os.homedir(), env = process.env, platform = PLATFORM } = {}) {
   for (const key of OPENCODE_ENV_KEYS) {
     if (hasNonEmptyString(env?.[key])) {
       return { loggedIn: true, reason: "env_api_key" };
     }
   }
 
-  const dataHome = hasNonEmptyString(env?.XDG_DATA_HOME)
-    ? resolveUserPath(env.XDG_DATA_HOME, home)
-    : path.join(home, ".local", "share");
-  const authPath = path.join(dataHome, "opencode", "auth.json");
-  const authData = existsSync(authPath) ? readJsonSafe(authPath) : null;
-  if (authData && typeof authData === "object") {
-    if (Object.values(authData).some((v) => hasCredentialValue(v))) {
-      return { loggedIn: true, reason: "auth_json" };
+  const locations = discoverOpenCodeLocations({ platform, home, env });
+  for (const loc of locations) {
+    if (!loc.authPath || !existsSync(loc.authPath)) continue;
+    const authData = readJsonSafe(loc.authPath);
+    if (authData && typeof authData === "object" && Object.values(authData).some((v) => hasCredentialValue(v))) {
+      return { loggedIn: true, reason: "auth_json", ...(loc.hostId ? { hostId: loc.hostId } : {}) };
     }
   }
 
-  const configHome = hasNonEmptyString(env?.XDG_CONFIG_HOME)
-    ? resolveUserPath(env.XDG_CONFIG_HOME, home)
-    : path.join(home, ".config");
-  const cfgCandidates = [
-    env?.OPENCODE_CONFIG?.trim() ? resolveUserPath(env.OPENCODE_CONFIG, home) : "",
-    path.join(configHome, "opencode", "opencode.json"),
-    path.join(configHome, "opencode", "opencode.jsonc"),
-  ].filter(Boolean);
-  for (const cfgPath of cfgCandidates) {
-    if (!existsSync(cfgPath)) continue;
-    const cfg = readJsonSafe(cfgPath);
+  const cfgCandidates = [];
+  if (env?.OPENCODE_CONFIG?.trim()) {
+    cfgCandidates.push({ path: resolveUserPath(env.OPENCODE_CONFIG, home), hostId: "" });
+  }
+  for (const loc of locations) {
+    for (const p of loc.configPaths || []) {
+      cfgCandidates.push({ path: p, hostId: loc.hostId || "" });
+    }
+  }
+  for (const cfgItem of cfgCandidates) {
+    if (!existsSync(cfgItem.path)) continue;
+    const cfg = readJsonSafe(cfgItem.path);
     if (cfg && typeof cfg === "object" && cfg.provider && typeof cfg.provider === "object") {
       const hasInlineKey = Object.values(cfg.provider).some(
         (p) => p && typeof p === "object" && (hasNonEmptyString(p.options?.apiKey) || hasNonEmptyString(p.apiKey))
       );
       if (hasInlineKey) {
-        return { loggedIn: true, reason: "opencode_config" };
+        return { loggedIn: true, reason: "opencode_config", ...(cfgItem.hostId ? { hostId: cfgItem.hostId } : {}) };
       }
+    }
+  }
+
+  for (const loc of locations) {
+    if (loc.hasDb && inspectOpenCodeDbAccount(loc.dbPath)) {
+      return { loggedIn: true, reason: "opencode_db_account", ...(loc.hostId ? { hostId: loc.hostId } : {}) };
+    }
+  }
+
+  for (const loc of locations) {
+    if (loc.hostLoggedIn) {
+      return {
+        loggedIn: true,
+        reason: loc.hostAuthReason || "host_hub_config",
+        ...(loc.hostId ? { hostId: loc.hostId } : {}),
+      };
     }
   }
 
@@ -1189,6 +1367,67 @@ export function inspectClaudeAuth({
   return result;
 }
 
+export function inspectHermesAuth({ home = os.homedir(), env = process.env } = {}) {
+  const hermesDir = path.join(home, ".hermes");
+  if (hasNonEmptyString(env?.OPENROUTER_API_KEY) || hasNonEmptyString(env?.OPENAI_API_KEY) || hasNonEmptyString(env?.ANTHROPIC_API_KEY)) {
+    return { loggedIn: true, reason: "env_api_key" };
+  }
+  if (parseDotEnvHasAnyKey(path.join(hermesDir, ".env"), ["OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "HERMES_API_KEY"])) {
+    return { loggedIn: true, reason: "hermes_dotenv" };
+  }
+  const authJson = readJsonSafe(path.join(hermesDir, "auth.json"));
+  if (authJson && typeof authJson === "object" && Object.values(authJson).some((v) => hasCredentialValue(v))) {
+    return { loggedIn: true, reason: "auth_json" };
+  }
+  if (existsSync(path.join(hermesDir, "config.yaml")) || existsSync(path.join(hermesDir, "state.db"))) {
+    return { loggedIn: true, reason: "hermes_configured" };
+  }
+  return { loggedIn: false, reason: "no_credentials" };
+}
+
+export function inspectOpenClawAuth({ home = os.homedir(), env = process.env } = {}) {
+  if (hasNonEmptyString(env?.OPENCLAW_GATEWAY_TOKEN) || hasNonEmptyString(env?.OPENCLAW_API_KEY)) {
+    return { loggedIn: true, reason: "env_token" };
+  }
+  for (const rel of [".openclaw", ".moltbot", ".clawdbot"]) {
+    const base = path.join(home, rel);
+    if (!existsSync(base)) continue;
+    for (const cfgName of ["openclaw.json", "moltbot.json", "clawdbot.json"]) {
+      const cfg = readJsonSafe(path.join(base, cfgName));
+      if (cfg && typeof cfg === "object" && Object.keys(cfg).length > 0) {
+        return { loggedIn: true, reason: cfgName };
+      }
+    }
+    if (existsSync(path.join(base, "agents"))) {
+      return { loggedIn: true, reason: "openclaw_agents_store" };
+    }
+  }
+  return { loggedIn: false, reason: "no_credentials" };
+}
+
+export function inspectFactoryAuth({ home = os.homedir(), env = process.env } = {}) {
+  if (hasNonEmptyString(env?.FACTORY_API_KEY) || hasNonEmptyString(env?.DROID_API_KEY)) {
+    return { loggedIn: true, reason: "env_api_key" };
+  }
+  const facDir = path.join(home, ".factory");
+  for (const rel of ["auth.v2.keyring", "auth.json", "settings.json"]) {
+    if (existsSync(path.join(facDir, rel))) {
+      return { loggedIn: true, reason: rel };
+    }
+  }
+  return { loggedIn: false, reason: "no_credentials" };
+}
+
+export function inspectAccioAuth({ home = os.homedir() } = {}) {
+  const accRoot = path.join(home, ".accio", "accounts");
+  if (!existsSync(accRoot)) return { loggedIn: false, reason: "no_accounts" };
+  try {
+    const dirs = readdirSync(accRoot, { withFileTypes: true }).filter((d) => d.isDirectory());
+    if (dirs.length > 0) return { loggedIn: true, reason: "accio_account_dir" };
+  } catch {}
+  return { loggedIn: false, reason: "no_accounts" };
+}
+
 const LIVE_NATIVE_TRANSPORTS = new Set([
   "agentapi",
   "antigravity_agentapi",
@@ -1196,6 +1435,10 @@ const LIVE_NATIVE_TRANSPORTS = new Set([
   "opencode_http",
   "zcode_inbox",
   "claude_inbox",
+  "ecosystem_inbox",
+  "accio_gateway",
+  "openclaw_gateway",
+  "moonclaw_gateway",
 ]);
 
 const LIVE_NON_CLI_TRANSPORTS = new Set([
@@ -1224,6 +1467,24 @@ const DESKTOP_OPEN_LABELS = Object.freeze({
   gemini: "Gemini",
   kimi: "Kimi",
   "qwen-code": "Qwen Code",
+  accio: "Accio",
+  qoder: "Qoder",
+  copaw: "CoPaw",
+  "factory-droid": "Factory",
+  hermes: "Hermes",
+  openclaw: "OpenClaw",
+  moonclaw: "MoonClaw",
+  autoclaw: "AutoClaw",
+  qclaw: "QClaw",
+  lobsterai: "LobsterAI",
+  easyclaw: "EasyClaw",
+  maxclaw: "MaxClaw",
+  kimiclaw: "KimiClaw",
+  arkclaw: "ArkClaw",
+  traecli: "TRAE",
+  cherrystudio: "Cherry Studio",
+  grokbot: "Grok Bot",
+  kiro: "Kiro",
 });
 
 export function isBlockingAvailabilityIssue(issue) {
@@ -1253,7 +1514,9 @@ export function resolveActivationMode(probe, issue) {
 }
 
 export function applyAvailabilityToProbe(baseProbe, availability) {
-  const isCliTransport = /^(?:acp$|.+_(?:cli|exec|queue|exec_resume)$)/i.test(String(baseProbe?.transport || ""));
+  const isCliTransport = /^(?:acp$|.+_(?:cli|exec|queue|exec_resume|app_server|rpc)$)/i.test(
+    String(baseProbe?.transport || "")
+  );
   const merged = {
     ...baseProbe,
     cliInstalled:
@@ -1292,7 +1555,13 @@ function buildDesktopOpenHint(engine, extraHint = "") {
     : `${label} 桌面版已安装但未运行，请手动打开 ${label} 桌面版以启用界面调度。`;
 }
 
-function buildNotOnPathHint(engine, bin) {
+function buildNotOnPathHint(engine, bin, hostLabel = "") {
+  if (hostLabel) {
+    return {
+      issue: ISSUE_CODES.NOT_ON_PATH,
+      nextStep: `已定位宿主「${hostLabel}」内置的 ${engine} 可执行文件（${bin}），当前不在系统 PATH 中（LocalMCP 已自动按宿主路径与隔离环境调用）。`,
+    };
+  }
   return {
     issue: ISSUE_CODES.NOT_ON_PATH,
     nextStep: `已定位 ${engine} 可执行文件（${bin}），但不在当前 PATH 中（LocalMCP 已自动按完整路径调用）；如需在终端直接运行，请将 "${path.dirname(bin)}" 加入系统 PATH。`,
@@ -1315,6 +1584,7 @@ export function evaluateEngineAvailability(
     workbuddyAuth,
     opencodeAuth,
     geminiAuth,
+    piAuth,
     skipLiveAuthCommand = false,
   } = {}
 ) {
@@ -1324,6 +1594,7 @@ export function evaluateEngineAvailability(
       issue: ISSUE_CODES.NOT_INSTALLED,
       nextStep:
         OFFICIAL_INSTALL_HINTS[engine] ||
+        getAcpInstallHint(engine, "zh") ||
         `请先安装 ${probe?.engine || "目标智能体"} 后重试，再运行 list 刷新状态。`,
     };
   }
@@ -1384,10 +1655,12 @@ export function evaluateEngineAvailability(
         };
       }
       if (!onPath) {
-        return {
-          issue: ISSUE_CODES.NOT_ON_PATH,
-          nextStep: `已找到 Claude Code 可执行文件（${bin}），但不在当前 PATH 中（LocalMCP 已自动按完整路径调用）；如需在终端直接使用，请将目录 "${path.dirname(bin)}" 加入系统 PATH。`,
-        };
+        return probe.hostLabel
+          ? buildNotOnPathHint(probe.engine, bin, probe.hostLabel)
+          : {
+              issue: ISSUE_CODES.NOT_ON_PATH,
+              nextStep: `已找到 Claude Code 可执行文件（${bin}），但不在当前 PATH 中（LocalMCP 已自动按完整路径调用）；如需在终端直接使用，请将目录 "${path.dirname(bin)}" 加入系统 PATH。`,
+            };
       }
       return { issue: null, nextStep: "" };
     }
@@ -1411,7 +1684,7 @@ export function evaluateEngineAvailability(
       };
     }
     if (onPath === false) {
-      return buildNotOnPathHint(probe.engine, bin);
+      return buildNotOnPathHint(probe.engine, bin, probe.hostLabel || "");
     }
     return { issue: null, nextStep: "" };
   }
@@ -1426,7 +1699,7 @@ export function evaluateEngineAvailability(
       };
     }
     if (onPath === false) {
-      return buildNotOnPathHint(probe.engine, bin);
+      return buildNotOnPathHint(probe.engine, bin, probe.hostLabel || "");
     }
     return { issue: null, nextStep: "" };
   }
@@ -1441,13 +1714,13 @@ export function evaluateEngineAvailability(
       };
     }
     if (onPath === false) {
-      return buildNotOnPathHint(probe.engine, bin);
+      return buildNotOnPathHint(probe.engine, bin, probe.hostLabel || "");
     }
     return { issue: null, nextStep: "" };
   }
 
   if (engine === "opencode" && bin && probe?.transport === "opencode_cli") {
-    const auth = opencodeAuth || inspectOpenCodeAuth({ home, env });
+    const auth = opencodeAuth || inspectOpenCodeAuth({ home, env, platform });
     if (!auth.loggedIn) {
       const loginCmd = onPath ? "opencode auth login" : `"${bin}" auth login`;
       return {
@@ -1456,7 +1729,7 @@ export function evaluateEngineAvailability(
       };
     }
     if (onPath === false) {
-      return buildNotOnPathHint(probe.engine, bin);
+      return buildNotOnPathHint(probe.engine, bin, probe.hostLabel || "");
     }
     return { issue: null, nextStep: "" };
   }
@@ -1471,14 +1744,28 @@ export function evaluateEngineAvailability(
       };
     }
     if (onPath === false) {
-      return buildNotOnPathHint(probe.engine, bin);
+      return buildNotOnPathHint(probe.engine, bin, probe.hostLabel || "");
+    }
+    return { issue: null, nextStep: "" };
+  }
+
+  if (engine === "pi" && bin && /^pi_/i.test(String(probe?.transport || ""))) {
+    const auth = piAuth || inspectPiAuth({ home, env });
+    if (!auth.loggedIn) {
+      return {
+        issue: ISSUE_CODES.NOT_LOGGED_IN,
+        nextStep: "Pi CLI 尚未配置模型凭据，请运行 pi /login 或配置 ~/.pi/agent/auth.json 或对应 API Key。",
+      };
+    }
+    if (onPath === false) {
+      return buildNotOnPathHint(probe.engine, bin, probe.hostLabel || "");
     }
     return { issue: null, nextStep: "" };
   }
 
   if (probe.available) {
     if (probe.executable && onPath === false && !LIVE_NON_CLI_TRANSPORTS.has(probe.transport)) {
-      return buildNotOnPathHint(probe.engine, probe.executable);
+      return buildNotOnPathHint(probe.engine, probe.executable, probe.hostLabel || "");
     }
     return { issue: null, nextStep: "" };
   }
@@ -1488,6 +1775,7 @@ export function evaluateEngineAvailability(
       issue: ISSUE_CODES.NOT_INSTALLED,
       nextStep:
         OFFICIAL_INSTALL_HINTS[engine] ||
+        getAcpInstallHint(engine, "zh") ||
         `请先安装 ${probe?.engine || "目标智能体"} 后重试，再运行 list 刷新状态。`,
     };
   }

@@ -55,28 +55,74 @@ export function extractAntigravitySystemUserMessage(e) {
 }
 
 const isRunningToken = (val) => /^(?:running|pending|in_progress)$/i.test(String(val || "").trim());
+const isWaitingToken = (val) => /(?:wait|pending_confirmation|requires_confirmation|pending_approval)/i.test(String(val || "").trim());
 
 const MAX_OUTBOUND_COLLAB_HINTS = 12;
 const ANTIGRAVITY_COLLAB_LINE_RE = /mesh\.mjs|agent_dispatch|agent_notify|agent_result|send_message|invoke_subagent|spawn_agent|send_input|wait_agent|"task"/i;
 
+const EMPTY_ENTRY_TOOLS = Object.freeze([]);
+
 function extractAntigravityEntryTools(e) {
-  if (!e || typeof e !== "object") return [];
-  if (e.type === "PLANNER_RESPONSE") {
-    return Array.isArray(e.tool_calls) ? e.tool_calls : [];
+  if (!e || typeof e !== "object") return EMPTY_ENTRY_TOOLS;
+  if (e.type === "USER_INPUT" || e.type === "TOOL_RESPONSE" || e.source === "TOOL") {
+    return EMPTY_ENTRY_TOOLS;
   }
+  if (
+    Array.isArray(e.tool_calls) &&
+    !e.function_calls &&
+    !e.tool_uses &&
+    !e.tool_call &&
+    !e.function_call
+  ) {
+    return e.tool_calls;
+  }
+  if (
+    e.type === "PLANNER_RESPONSE" &&
+    !e.tool_calls &&
+    !e.function_calls &&
+    !e.tool_uses &&
+    !e.tool_call &&
+    !e.function_call
+  ) {
+    return EMPTY_ENTRY_TOOLS;
+  }
+  const list = [];
+  if (Array.isArray(e.tool_calls) && e.tool_calls.length > 0) list.push(...e.tool_calls);
+  if (Array.isArray(e.function_calls) && e.function_calls.length > 0) list.push(...e.function_calls);
+  if (Array.isArray(e.tool_uses) && e.tool_uses.length > 0) list.push(...e.tool_uses);
+  if (e.tool_call && typeof e.tool_call === "object") list.push(e.tool_call);
+  if (e.function_call && typeof e.function_call === "object") list.push(e.function_call);
+  if (list.length > 0) return list;
+
   if (e.type === "CORTEX_STEP_TYPE_ASK_QUESTION") {
-    return Array.isArray(e.tool_calls) && e.tool_calls.length > 0
-      ? e.tool_calls
-      : [
-          {
-            id: e.id || e.step_id || `ask_${e.step_index ?? ""}`,
-            name: "ask_question",
-            status: e.status || "",
-            args: e.args ?? e.arguments ?? e.ask_question ?? e.payload ?? e,
-          },
-        ];
+    return [
+      {
+        id: e.id || e.step_id || `ask_${e.step_index ?? ""}`,
+        name: "ask_question",
+        status: e.status || "",
+        args: e.args ?? e.arguments ?? e.ask_question ?? e.payload ?? e,
+      },
+    ];
   }
-  return [];
+  if (
+    e.type === "TOOL_CALL" ||
+    e.type === "FUNCTION_CALL" ||
+    (typeof e.type === "string" &&
+      /^CORTEX_STEP_TYPE_/i.test(e.type) &&
+      e.type !== "CORTEX_STEP_TYPE_USER_INPUT" &&
+      e.type !== "CORTEX_STEP_TYPE_PLANNER_RESPONSE" &&
+      (e.name || e.tool_name || e.args !== undefined || e.arguments !== undefined || e.payload !== undefined))
+  ) {
+    return [
+      {
+        id: e.tool_call_id || e.call_id || e.id || e.step_id || `step_${e.step_index ?? ""}`,
+        name: e.name || e.tool_name || String(e.type).replace(/^CORTEX_STEP_TYPE_/i, "").toLowerCase(),
+        status: e.status || "",
+        args: e.args ?? e.arguments ?? e.input ?? e.payload ?? "",
+      },
+    ];
+  }
+  return EMPTY_ENTRY_TOOLS;
 }
 
 function collectAntigravityOutboundHints(entryTools, target) {
@@ -213,7 +259,7 @@ function processAntigravityLine(line, state) {
     if (userContent) {
       state.rawItems.push({ kind: "user", text: userContent, time });
     }
-  } else if (e.type === "PLANNER_RESPONSE" || isAskStepEntry) {
+  } else if (e.type === "PLANNER_RESPONSE" || isAskStepEntry || entryTools.length > 0) {
     if (e.thought || e.thinking) {
       state.rawItems.push({ kind: "thinking", text: e.thought || e.thinking, time });
     }
@@ -228,9 +274,9 @@ function processAntigravityLine(line, state) {
     for (const tc of entryTools) {
       const step = normalizeToolStep(
         {
-          id: tc?.id || "",
-          name: tc?.name || "tool",
-          arguments: tc?.args ?? tc?.arguments ?? "",
+          id: tc?.id || tc?.call_id || tc?.tool_call_id || "",
+          name: tc?.name || tc?.tool_name || tc?.function?.name || "tool",
+          arguments: tc?.args ?? tc?.arguments ?? tc?.input ?? tc?.parameters ?? tc?.function?.arguments ?? "",
           time,
         },
         state.wsInfo?.cwd || ""
@@ -239,10 +285,13 @@ function processAntigravityLine(line, state) {
       state.rawItems.push(toolItem);
       if (toolItem.id) state.toolMap.set(toolItem.id, toolItem);
     }
-  } else if ((e.type === "TOOL_RESPONSE" || e.source === "TOOL") && e.tool_call_id) {
-    const target = state.toolMap.get(String(e.tool_call_id));
+  } else if (
+    (e.type === "TOOL_RESPONSE" || e.type === "FUNCTION_RESPONSE" || e.source === "TOOL") &&
+    (e.tool_call_id || e.call_id || e.function_call_id)
+  ) {
+    const target = state.toolMap.get(String(e.tool_call_id || e.call_id || e.function_call_id));
     if (target) {
-      enrichToolStepWithOutput(target, e.content || e.output || "", {
+      enrichToolStepWithOutput(target, e.content ?? e.output ?? e.response ?? "", {
         isError: Boolean(e.is_error || e.status === "ERROR"),
         sanitize: sanitizeSensitiveText,
       });
@@ -259,8 +308,12 @@ function resolveAntigravityStatus(state, mtimeMs) {
       isRunningToken(last?.status) ||
       lastToolCalls.some((tc) => isRunningToken(tc?.status))
   );
+  const hasWaitingToolStep = Boolean(
+    isWaitingToken(last?.status) || lastToolCalls.some((tc) => isWaitingToken(tc?.status))
+  );
   const agTerminalDone = Boolean(
-    last &&
+    !hasWaitingToolStep &&
+      last &&
       (last.type === "TASK_COMPLETE" ||
         (last.type === "PLANNER_RESPONSE" &&
           lastToolCalls.length === 0 &&
@@ -288,6 +341,8 @@ function resolveAntigravityStatus(state, mtimeMs) {
           if (firstQ) state.preview = firstQ.replace(/\s+/g, " ").trim().slice(0, 140);
         }
       }
+    } else if (hasWaitingToolStep && ageMs < 86_400_000) {
+      status = "waiting";
     } else if (ageMs < ACTIVE_MTIME_WINDOW_MS && (!agTerminalDone || hasRunningToolStep)) {
       status = "running";
     }

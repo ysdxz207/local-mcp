@@ -2,11 +2,12 @@
 
 <h1>LocalMCP</h1>
 
-<p><strong>クラウド版 Gemini・ChatGPT、マルチエンジン協調、リモート /ui ワークベンチをひとつにつなぐオープンソースデスクトップ</strong></p>
+<p><strong>クラウド版 Gemini・ChatGPT、マルチエンジン協調、リモートワークベンチをひとつにつなぐ</strong></p>
 
-<p>ログイン不要トンネル · マルチエンジンセッション協調 · 5段階レスポンシブ /ui ワークベンチ · ミリ秒ファイル検索 · Cua 背景デスクトップ操作</p>
+<p>ログイン不要トンネル · マルチエンジンセッション協調 · 5段階レスポンシブ リモートワークベンチ · ミリ秒ファイル検索 · Cua 背景デスクトップ操作</p>
 
 <p>
+  <a href="https://localmcp.net"><img src="https://img.shields.io/badge/Website-localmcp.net-dfb053?labelColor=151412" alt="公式サイト" /></a>
   <a href="https://github.com/ssesweb/local-mcp/releases/latest"><img src="badges/version.svg" alt="version" /></a>
   <img src="badges/platform.svg" alt="platform" />
   <a href="https://www.npmjs.com/package/localmcp-cli"><img src="https://img.shields.io/npm/v/localmcp-cli?label=npx%20localmcp-cli" alt="npx localmcp-cli" /></a>
@@ -18,11 +19,11 @@
 </p>
 
 <p>
-  <a href="../README.md">English</a> · <a href="README_ZH.md">简体中文</a> · <strong>日本語</strong>
+  <a href="../README.md">English</a> · <a href="README_ZH.md">简体中文</a> · <strong>日本語</strong> · <a href="https://localmcp.net"><strong>公式サイト localmcp.net</strong></a>
 </p>
 
 <p>
-  <a href="#ダウンロード">ダウンロード</a> · <a href="#コア機能">コア機能</a> · <a href="#使い方">使い方</a> · <a href="#内蔵ツールとスキル">内蔵ツール</a> · <a href="https://skillhub.cn/skills/localmcp">SkillHub</a> · <a href="https://github.com/ssesweb/local-mcp/releases/latest">リリース一覧</a> · <a href="https://github.com/ssesweb/local-mcp/issues">不具合報告</a>
+  <a href="https://localmcp.net">公式サイト</a> · <a href="https://localmcp.net/llms.txt">AI ドキュメント索引 (<code>llms.txt</code>)</a> · <a href="#ダウンロード">ダウンロード</a> · <a href="#コア機能">コア機能</a> · <a href="#使い方">使い方</a> · <a href="#内蔵ツールとスキル">内蔵ツール</a> · <a href="https://skillhub.cn/skills/localmcp">SkillHub</a> · <a href="https://clawhub.ai/skills/localmcp">ClawHub</a> · <a href="https://github.com/ssesweb/local-mcp/releases/latest">リリース一覧</a> · <a href="https://github.com/ssesweb/local-mcp/issues">不具合報告</a>
 </p>
 
 </div>
@@ -39,17 +40,17 @@
 
 ## ダウンロード
 
+> **公式サイト**：[https://localmcp.net](https://localmcp.net) · **AI ドキュメント索引**：[https://localmcp.net/llms.txt](https://localmcp.net/llms.txt)（AI エージェント・LLM 向け）
+
 ### デスクトップ版（ランタイム・トンネル・検索エンジン同梱）
 
 | OS | 種類 | 直接ダウンロード（常に最新版） |
 | :--- | :--- | :--- |
 | Windows x64 | インストーラー版（MSI サイレント更新対応） | [LocalMCP-win-x64.msi](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-win-x64.msi) |
 | Windows x64 | ポータブル版（ZIP） | [LocalMCP-win-x64-portable.zip](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-win-x64-portable.zip) |
-| macOS Apple Silicon (M1–M4) | ディスクイメージ（DMG） | [LocalMCP-mac-arm64.dmg](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-mac-arm64.dmg) |
+| macOS Apple Silicon | ディスクイメージ（DMG） | [LocalMCP-mac-arm64.dmg](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-mac-arm64.dmg) |
 
 > 過去版 / `SHA256SUMS.txt`：[GitHub Releases](https://github.com/ssesweb/local-mcp/releases/latest) · macOS 未署名：`システム設定 > プライバシーとセキュリティ > このまま開く`
-
-**旧バージョンの Windows ポータブル版を更新する場合。** 更新ボタンを押すと ZIP が開いたり、解凍アプリの選択画面が表示されたりする場合は、システムトレイから LocalMCP を終了してください。上の表から最新版の ZIP をダウンロードして新しいフォルダーに展開し、旧フォルダーの `data/` を新しい `LocalMCP.exe` と同じ階層にコピーしてから起動してください。設定を確認するまで旧フォルダーを残しておいてください。v0.2.5 以降は上書き更新に対応しています。
 
 - **Agent 自動導入**：[AGENT_SETUP.md](AGENT_SETUP.md)（導入 > 起動 > FRP 設定）
 
@@ -63,9 +64,11 @@ https://raw.githubusercontent.com/ssesweb/local-mcp/main/docs/AGENT_SETUP.md を
 
 ## 使い方
 
+> 製品概要と最新ダウンロードは公式サイト [https://localmcp.net](https://localmcp.net) を参照してください。AI アシスタントには [https://localmcp.net/llms.txt](https://localmcp.net/llms.txt) を読み込ませると構造化ドキュメント索引を利用できます。
+
 ### 1. 起動して URL をコピー
 
-`アプリ起動 > 中央リング > URL コピー` · モバイル：`スマホリモコン > QR 読取`
+`アプリ起動 > 中央リング > URL コピー` · モバイル：`ワークベンチ > QR 読取`
 
 ### 2. クラウド AI に連携
 
@@ -113,11 +116,11 @@ https://raw.githubusercontent.com/ssesweb/local-mcp/main/docs/AGENT_SETUP.md を
 - **セッション間のタスク指示と結果回収**：`agent_dispatch` で別エンジンやワークスペースへ作業を委譲し、`agent_result` / `agent_notify` で構造化された完了結果と通知を受け取れます。
 - **グローバルクォータ＆稼働監視**：各エンジンの利用可否、認証状態、リアルタイムのクォータ残量を一覧で把握できます。
 
-### リモートワークベンチ（`/ui`）
-スマートフォン・タブレット・デスクトップ向けの 5 段階レスポンシブ Web ワークベンチ。ローカル環境からも暗号化トンネル経由でもシームレスに操作できます。
+### リモートワークベンチ
+スマートフォン・タブレット・デスクトップ向けの 5 段階レスポンシブ Web ワークベンチ（`/remote/chat`）。ローカル環境からも暗号化トンネル経由でもシームレスに操作できます。
 - **ミリ秒セッション検索＆ファイル編集**：横断的なセッション高速検索に加え、ブラウザ上でファイル閲覧・編集が可能です。
 - **メディアストリーミング＆Web ターミナル**：WebP 画像最適化プレビュー、HTTP `206` レンジ対応の動画・音声ストリーミング、対話型オンラインターミナルを標準搭載。
-- **モバイルワンタップ接続**：デスクトップ版の「スマホリモコン」から QR コードを読み取るだけで、認証済みの `/ui` へ即座にアクセスできます。
+- **モバイルワンタップ接続**：デスクトップ版の「ワークベンチ」から QR コードを読み取るだけで、認証済みのリモートワークベンチへ即座にアクセスできます。
 
 <br>
 
@@ -143,14 +146,14 @@ OS に応じて必要なツールのみを自動公開し、`GUIDE.md` ルール
 | シェル・中継 | `code_diagnostics` | コード診断・エラー情報の取得 |
 | シェル・中継 | `run_shell` / `run_powershell` / `run_command` | 制御付きコマンド実行 |
 | シェル・中継 | `expose_port` | SSH 不要のローカルポート＆逆中継プレビュー |
-| シェル・中継 | `self_update` | 無瞬断インプレース再読込＆SHA-256 サイレント更新 |
+| シェル・中継 | `localmcp_info` | メタデータ・利用統計・診断報告・熱再読込・サイレント更新 |
 | 背景操作 | `desktop_inspect` | フォーカスを奪わずに UI ツリーを読み取り |
 | 背景操作 | `desktop_act` | 背景クリック・入力およびポインタ補完 |
 | 背景操作 | `take_screenshot` | 画面・ウィンドウのスクリーンショット取得 |
 | 背景操作 | `open_target` | ローカルファイル・アプリ・URL を開く |
 | 背景操作 | `run_applescript` | macOS ネイティブ AppleScript 操作 |
-| マルチエージェント | `agent_list` / `agent_register` | ローカルエージェントセッションの検出・登録 |
-| マルチエージェント | `agent_dispatch` / `agent_result` / `agent_notify` | セッション間のタスク指示・結果取得・通知 |
+| マルチエージェント | `agent_list` / `agent_project` / `agent_register` | セッション検出・プロジェクト作成・エージェント登録 |
+| マルチエージェント | `agent_dispatch` / `agent_result` / `agent_notify` | セッション間指示・プレビューURL・結果取得・通知 |
 | スキルパック | `localmcp-mesh` | マルチエージェント協調スキルパック |
 | スキルパック | `localmcp-calendar` | ローカル予定・リマインダースキルパック（Windows + macOS） |
 

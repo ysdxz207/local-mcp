@@ -50,8 +50,18 @@
 | **`clsx` / `tailwind-merge` / `class-variance-authority`** | `2.1.1` / `3.7.3` / `0.7.1` | `MIT` / `MIT` / `Apache-2.0` | 样式类名合并与变体管理 |
 | **`tw-animate-css`** | `1.4.0` | `MIT` | CSS 动画辅助类 |
 | **`vite` / `@vitejs/plugin-react`** | `8.4.1` / `6.3.1` | `MIT` | 桌面前端静态资源打包器 |
-| **`mdast-util-from-markdown` / `mdast-util-gfm` / `micromark-*`** | `2.1.0` / `3.1.0` / `2.x-3.x` | `MIT` | `/ui` 标准 CommonMark + GFM + CJK 友好 Markdown 静态解析打包 |
+| **`mdast-util-from-markdown` / `mdast-util-gfm` / `micromark-*`** | `2.1.0` / `3.1.0` / `2.x-3.x` | `MIT` | 远程工作台标准 CommonMark + GFM + CJK 友好 Markdown 静态解析打包 |
 | **`electron-builder` / `rcedit`** | `26.18.0` / `5.0.2` | `MIT` | Windows NSIS / 便携版与 macOS DMG 打包签名工具 |
+
+---
+
+## 4. 开源协议清单与工作流设计参考（Upstream Inspirations & Specifications）
+
+以下上游开源项目的标准协议目录、传输模式或工作流规范被适配参考（未直接捆绑其源码或二进制）：
+
+| 上游项目 | 许可证 | 参考内容说明 |
+| :--- | :--- | :--- |
+| **`getpaseo/paseo`** | `Apache-2.0` | ACP 智能体扩展注册表目录（40+ 标准 ACP CLI 参数与环境变量约定）、Codex/OpenCode/Pi 持久双向 RPC/SSE 交互模型及 `/handoff`、`/advisor`、`/committee` 协作预设规范 |
 
 ---
 

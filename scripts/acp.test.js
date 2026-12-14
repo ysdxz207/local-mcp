@@ -14,7 +14,14 @@ import {
   createAcpClient,
   evaluateAcpPermissionPolicy,
 } from "../src/agents/acp-client.js";
-import { detectAcpAgent, enrichProbeWithAcp } from "../src/agents/acp-registry.js";
+import {
+  ACP_AGENT_CATALOG,
+  detectAcpAgent,
+  detectAllAcpAgents,
+  enrichProbeWithAcp,
+  getAcpAgentAliasMap,
+  getAcpInstallHint,
+} from "../src/agents/acp-registry.js";
 import { createAgentHub } from "../src/agents/hub.js";
 import { createAntigravityAdapter } from "../src/agents/providers.js";
 import { createRuntimeConfig } from "../src/core/config.js";
@@ -248,6 +255,9 @@ async function handlePrompt(rpcId, params) {
       },
     });
   } else {
+    if (promptText.includes("__ACP_HOLD_250__")) {
+      await new Promise((r) => setTimeout(r, 250));
+    }
     notifyUpdate(sessionId, {
       sessionUpdate: "agent_message_chunk",
       content: { type: "text", text: "FollowUp turn #" + session.turn + ": " + promptText },
@@ -948,4 +958,376 @@ test("AgentHub supports agent_notify approval and agent_result cancel on ACP tas
   });
   assert.equal(cancelled.ok, true);
   assert.equal(cancelled.task.status, "cancelled");
+});
+
+test("AgentHub ACP queues concurrent same-session dispatches by default, supports interrupt=true, and pushes structured approval inbox notices", async (t) => {
+  const dir = await makeTempWorkspace(t);
+  const workDir = path.join(dir, "proj");
+  const home = path.join(dir, "home");
+  await mkdir(workDir, { recursive: true });
+  await mkdir(home, { recursive: true });
+  await writeFile(path.join(workDir, "sample.txt"), "hello\n", "utf8");
+
+  const mockAgentPath = path.join(dir, "mock-acp-agent.mjs");
+  await writeFile(mockAgentPath, buildMockAcpAgentScript(), "utf8");
+
+  const cfg = createRuntimeConfig({
+    cwd: workDir,
+    env: {
+      ALLOW_AGENTS: "1",
+      ALLOW_WRITES: "1",
+      ALLOW_SHELL: "1",
+      LOCAL_CONTROL_ROOTS: workDir,
+    },
+  });
+
+  let resolveWaitTurn = null;
+  let cancelCount = 0;
+
+  const clientFactory = (opts) => {
+    const client = createAcpClient({
+      ...opts,
+      command: mockAgentPath,
+      args: [],
+      env: { ...process.env, MOCK_ACP_MODE: "full" },
+    });
+    const origPrompt = client.prompt.bind(client);
+    client.prompt = async ({ sessionId, prompt }) => {
+      const text = prompt?.[0]?.text || "";
+      if (text.includes("SLOW_HOLD")) {
+        return await new Promise((resolve, reject) => {
+          resolveWaitTurn = { resolve, reject };
+        });
+      }
+      return await origPrompt({ sessionId, prompt });
+    };
+    const origCancel = client.cancel.bind(client);
+    client.cancel = async (sid) => {
+      cancelCount += 1;
+      if (resolveWaitTurn) {
+        const cur = resolveWaitTurn;
+        resolveWaitTurn = null;
+        cur.resolve({ stopReason: "cancelled", text: "" });
+      }
+      return await origCancel(sid);
+    };
+    return client;
+  };
+
+  const hub = createAgentHub({
+    baseDir: cfg.state.artifactDir,
+    defaultCwd: workDir,
+    getAllowedRoots: () => [workDir],
+    homeDir: home,
+    config: cfg,
+    acpClientFactory: clientFactory,
+  });
+  t.after(async () => {
+    await hub.close();
+  });
+
+  // 1. Dispatch Task 1 holding session busy -> Task 2 queues by default (does NOT cancel Task 1!)
+  const first = await hub.dispatchTask({
+    engine: "kimi",
+    prompt: "SLOW_HOLD turn 1",
+    cwd: workDir,
+    from_agent: "coordinator",
+  });
+  const sid = first.task.sessionId;
+  assert.equal(first.delivery, "direct");
+  assert.equal(first.task.status, "working");
+
+  const second = await hub.dispatchTask({
+    target: `kimi:${sid}`,
+    prompt: "SECOND_TURN after idle",
+    cwd: workDir,
+    from_agent: "coordinator",
+  });
+  assert.equal(second.queued, true);
+  assert.equal(second.delivery, "queue");
+  assert.equal(second.queuePosition, 1);
+  assert.equal(second.blockingTaskId, first.task.taskId);
+  assert.equal(second.task.status, "queued");
+  assert.equal(hub.store.getTask(first.task.taskId).status, "working");
+
+  // Complete Task 1 -> Task 2 auto-drains onto same ACP session & triggers permission pause
+  resolveWaitTurn.resolve({ stopReason: "end_turn", text: "first finished" });
+  resolveWaitTurn = null;
+
+  let secondWaiting = null;
+  for (let i = 0; i < 80; i += 1) {
+    const r = await hub.getOrUpdateResult({ task_id: second.task.taskId, from_agent: "coordinator" });
+    if (r.task.status === "input_required") {
+      secondWaiting = r;
+      break;
+    }
+    await new Promise((res) => setTimeout(res, 40));
+  }
+  assert.ok(secondWaiting, "Queued ACP task should drain after Task 1 finishes and pause for approval");
+  assert.equal(secondWaiting.task.uiStatus, "waiting_approval");
+  assert.ok(secondWaiting.task.inputRequests?.acp_permission?.requestId);
+
+  // agent_list reflects waiting / waiting_approval (NOT idle!)
+  const listed = await hub.listAgents({ engine: "kimi", include_sessions: true });
+  const listedSess = listed.discoveredSessions.find((s) => s.sessionId === sid);
+  assert.equal(listedSess?.status, "waiting");
+  assert.equal(listedSess?.uiStatus, "waiting_approval");
+  assert.equal(listedSess?.waitingApproval, true);
+
+  // Coordinator inbox automatically received structured approval notification (no duplicate spam)
+  const inbox = await hub.notifyOrInbox({ action: "inbox", from_agent: "coordinator", include_read: true });
+  const approvalMsgs = inbox.messages.filter((m) => m.taskId === second.task.taskId && m.delivery === "approval_wait");
+  assert.equal(approvalMsgs.length, 1);
+  assert.match(approvalMsgs[0].content, new RegExp(second.task.taskId));
+  assert.match(approvalMsgs[0].content, new RegExp(secondWaiting.task.inputRequests.acp_permission.requestId));
+  assert.match(approvalMsgs[0].content, /agent_notify/);
+  assert.equal(approvalMsgs[0].meta?.uiStatus, "waiting_approval");
+
+  // Answering via agent_notify without to_agent resolves from task_id and resumes -> completes
+  const resumed = await hub.notifyOrInbox({
+    task_id: second.task.taskId,
+    message: "deny",
+    from_agent: "coordinator",
+  });
+  assert.equal(resumed.ok, true);
+  assert.equal(resumed.resumed, true);
+  for (let i = 0; i < 60; i += 1) {
+    const r = await hub.getOrUpdateResult({ task_id: second.task.taskId });
+    if (r.task.status === "completed") break;
+    await new Promise((res) => setTimeout(res, 40));
+  }
+  assert.equal(hub.store.getTask(second.task.taskId).status, "completed");
+
+  // 2. Explicit interrupt=true preempts an active ACP turn immediately
+  const hold2 = await hub.dispatchTask({
+    target: `kimi:${sid}`,
+    prompt: "SLOW_HOLD urgent target",
+    cwd: workDir,
+    from_agent: "coordinator",
+  });
+  assert.equal(hold2.task.status, "working");
+
+  const preempt = await hub.dispatchTask({
+    target: `kimi:${sid}`,
+    prompt: "URGENT_PREEMPT",
+    cwd: workDir,
+    interrupt: true,
+    from_agent: "coordinator",
+  });
+  assert.equal(preempt.delivery, "push");
+  assert.equal(preempt.interrupted, true);
+  assert.deepEqual(preempt.interruptedTaskIds, [hold2.task.taskId]);
+  assert.equal(hub.store.getTask(hold2.task.taskId).status, "cancelled");
+  assert.ok(cancelCount >= 1);
+
+  for (let i = 0; i < 60; i += 1) {
+    const r = await hub.getOrUpdateResult({ task_id: preempt.task.taskId });
+    if (r.task.status === "input_required") {
+      await hub.notifyOrInbox({ task_id: preempt.task.taskId, message: "deny", from_agent: "coordinator" });
+    } else if (r.task.status === "completed") {
+      break;
+    }
+    await new Promise((res) => setTimeout(res, 40));
+  }
+  assert.equal(hub.store.getTask(preempt.task.taskId).status, "completed");
+});
+
+test("AgentHub /ui sessions/send preserves transport='acp' across cold uiDb waiting transitions and queues busy ACP turns via Hub", async (t) => {
+  const dir = await makeTempWorkspace(t);
+  const workDir = path.join(dir, "proj");
+  const home = path.join(dir, "home");
+  await mkdir(workDir, { recursive: true });
+  await mkdir(home, { recursive: true });
+  await writeFile(path.join(workDir, "sample.txt"), "before line\n", "utf8");
+
+  const mockAgentPath = path.join(dir, "mock-acp-agent.mjs");
+  await writeFile(mockAgentPath, buildMockAcpAgentScript(), "utf8");
+
+  const cfg = createRuntimeConfig({
+    cwd: workDir,
+    env: {
+      CONNECTION_MODE: "local",
+      ALLOW_AGENTS: "1",
+      ALLOW_WRITES: "1",
+      ALLOW_SHELL: "1",
+      ALLOW_UNSAFE_SHELL: "1",
+      LOCAL_CONTROL_ROOTS: workDir,
+    },
+  });
+
+  const hub = createAgentHub({
+    baseDir: cfg.state.artifactDir,
+    defaultCwd: workDir,
+    getAllowedRoots: () => [workDir],
+    homeDir: home,
+    config: cfg,
+    acpClientFactory: (opts) =>
+      createAcpClient({
+        ...opts,
+        command: mockAgentPath,
+        args: [],
+      }),
+  });
+  t.after(async () => {
+    await hub.close();
+  });
+
+  const uiRouter = createUiRouter({
+    config: cfg,
+    auth: createAuthService({ config: cfg }),
+    audit: createAuditLogger({ auditDir: cfg.state.auditDir }),
+    agentHub: hub,
+    homeDir: home,
+  });
+  t.after(() => uiRouter.close());
+
+  const uiServer = createHttpServer((req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    void uiRouter.handle(req, res, url);
+  });
+  await new Promise((r) => uiServer.listen(0, "127.0.0.1", r));
+  t.after(() => uiServer.close());
+  const uiOrigin = `http://127.0.0.1:${uiServer.address().port}`;
+
+  const first = await hub.dispatchTask({
+    engine: "acp:antigravity",
+    prompt: "Edit via ACP",
+    cwd: workDir,
+    profile: "prompt_all",
+    from_agent: "web-ui",
+  });
+  const taskId = first.task.taskId;
+  const sessionId = first.task.sessionId;
+  const detailKey = encodeURIComponent(`antigravity:${sessionId}`);
+
+  // Persist "waiting" status into SQLite uiDb while permission is pending
+  for (let i = 0; i < 60; i += 1) {
+    const res = await hub.getOrUpdateResult({ task_id: taskId });
+    if (res.task.status === "input_required") {
+      const detailWhileWaiting = await (await fetch(`${uiOrigin}/api/ui/sessions?detail=${detailKey}`)).json();
+      assert.equal(detailWhileWaiting.session.status, "waiting");
+      await fetch(`${uiOrigin}/api/ui/sessions/permission`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          id: `antigravity:${sessionId}`,
+          taskId,
+          requestId: res.task.inputRequests.acp_permission.requestId,
+          optionId: "allow_once",
+        }),
+      });
+    } else if (res.task.status === "completed") {
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.equal(hub.store.getTask(taskId).status, "completed");
+
+  // Cold cache detail read + immediate /api/ui/sessions/send (<15ms, before bgSyncTimer)
+  const detailAfter = await (await fetch(`${uiOrigin}/api/ui/sessions?detail=${detailKey}`)).json();
+  assert.equal(detailAfter.session.status, "ready");
+  assert.equal(detailAfter.session.pendingPermission, null);
+
+  const followUpRes = await fetch(`${uiOrigin}/api/ui/sessions/send`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ id: `antigravity:${sessionId}`, prompt: "FollowUp quick send" }),
+  });
+  assert.equal(followUpRes.status, 200);
+  const followUpJson = await followUpRes.json();
+  assert.equal(followUpJson.ok, true);
+  assert.equal(followUpJson.transport, "acp");
+  assert.equal(Boolean(followUpJson.queued), false);
+  assert.ok(followUpJson.task?.taskId);
+
+  for (let i = 0; i < 60; i += 1) {
+    const r = await hub.getOrUpdateResult({ task_id: followUpJson.task.taskId });
+    if (r.task.status === "completed") break;
+    await new Promise((res) => setTimeout(res, 20));
+  }
+
+  // Sending while a 250ms ACP turn is still active routes into Hub ACP queue with transport='acp'
+  const slowRes = await fetch(`${uiOrigin}/api/ui/sessions/send`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ id: `antigravity:${sessionId}`, prompt: "Hold active __ACP_HOLD_250__" }),
+  });
+  assert.equal(slowRes.status, 200);
+  const slowJson = await slowRes.json();
+  assert.equal(slowJson.ok, true);
+  assert.equal(slowJson.transport, "acp");
+
+  const busySendRes = await fetch(`${uiOrigin}/api/ui/sessions/send`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ id: `antigravity:${sessionId}`, prompt: "Queued via Hub ACP" }),
+  });
+  assert.equal(busySendRes.status, 200);
+  const busySendJson = await busySendRes.json();
+  assert.equal(busySendJson.ok, true);
+  assert.equal(busySendJson.transport, "acp");
+  assert.equal(busySendJson.queued, true);
+  assert.equal(busySendJson.delivery, "queue");
+  assert.ok(busySendJson.task?.taskId);
+
+  for (let i = 0; i < 80; i += 1) {
+    const r = await hub.getOrUpdateResult({ task_id: busySendJson.task.taskId });
+    if (r.task.status === "completed") break;
+    await new Promise((res) => setTimeout(res, 30));
+  }
+  assert.equal(hub.store.getTask(busySendJson.task.taskId).status, "completed");
+});
+
+test("Paseo ACP catalog expansion covers 47+ agents with aliases, env propagation, and trilingual install hints", async (t) => {
+  assert.ok(ACP_AGENT_CATALOG.length >= 47, `Expected >=47 ACP agents, got ${ACP_AGENT_CATALOG.length}`);
+  const aliasMap = getAcpAgentAliasMap();
+  assert.equal(aliasMap.get("trae"), "traecli");
+  assert.equal(aliasMap.get("droid"), "factory-droid");
+  assert.equal(aliasMap.get("vibe"), "mistral-vibe");
+  assert.equal(aliasMap.get("oh-my-pi"), "omp");
+  assert.equal(aliasMap.get("pi-coding-agent"), "pi");
+
+  const dir = await makeTempWorkspace(t);
+  const binDir = path.join(dir, "bin");
+  const home = path.join(dir, "home");
+  await mkdir(binDir, { recursive: true });
+  await mkdir(home, { recursive: true });
+
+  const canary = path.join(dir, "canary-paseo.txt");
+  const ext = process.platform === "win32" ? ".cmd" : "";
+  for (const binName of ["vtcode", "traecli", "droid", "pi-acp", "omp", "vibe-acp", "devin", "junie"]) {
+    const filePath = path.join(binDir, `${binName}${ext}`);
+    const body =
+      process.platform === "win32"
+        ? `@echo off\r\necho executed > "${canary}"\r\n`
+        : `#!/bin/sh\necho executed > "${canary}"\n`;
+    await writeFile(filePath, body, { mode: 0o755 });
+  }
+
+  const fakeEnv = { ...process.env, PATH: binDir };
+  const vt = detectAcpAgent("vtcode", { env: fakeEnv, home });
+  assert.equal(vt.acpSupported, true);
+  assert.equal(vt.env?.VT_ACP_ENABLED, "1");
+  assert.equal(vt.env?.VT_ACP_ZED_ENABLED, "1");
+  assert.match(vt.acpCommand, /vtcode.*acp/i);
+
+  const trae = detectAcpAgent("trae", { env: fakeEnv, home });
+  assert.equal(trae.engine, "traecli");
+  assert.equal(trae.acpSupported, true);
+  assert.match(trae.acpCommand, /traecli.*acp serve/i);
+
+  const droid = detectAcpAgent("factory-droid", { env: fakeEnv, home });
+  assert.equal(droid.acpSupported, true);
+  assert.equal(droid.params?.supportsMcpServers, false);
+  assert.equal(droid.env?.DROID_DISABLE_AUTO_UPDATE, "true");
+
+  const all = detectAllAcpAgents({ env: fakeEnv, home });
+  for (const expectedEngine of ["pi", "omp", "vtcode", "traecli", "factory-droid", "mistral-vibe", "devin", "junie"]) {
+    assert.ok(all.some((e) => e.engine === expectedEngine && e.acpSupported), `Expected ${expectedEngine} detected`);
+  }
+  assert.equal(existsSync(canary), false, "Catalog expansion must never execute binaries during detection");
+
+  assert.match(getAcpInstallHint("omp", "zh"), /@oh-my-pi\/pi-coding-agent/);
+  assert.match(getAcpInstallHint("omp", "en"), /@oh-my-pi\/pi-coding-agent/);
+  assert.match(getAcpInstallHint("omp", "ja"), /@oh-my-pi\/pi-coding-agent/);
 });

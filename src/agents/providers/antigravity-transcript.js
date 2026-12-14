@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { childEnvironment } from "../../core/config.js";
-import { mapEffortForAgy } from "../model-catalog.js";
+import { mapEffortForAgy, resolveAntigravityModelAndEffort } from "../model-catalog.js";
 import { isPidAlive } from "../process-utils.js";
 import { sanitizeSensitiveText } from "../store.js";
 import { UUID_FIND_RE } from "./bin-resolve.js";
@@ -118,7 +118,7 @@ export function readTranscriptTail(conversationId, maxLines = 12, brainDir = res
       try {
         const parsed = JSON.parse(lines[i]);
         entries.push(parsed);
-        if (parsed?.type === "PLANNER_RESPONSE") {
+        if (parsed?.type === "PLANNER_RESPONSE" || parsed?.type === "CORTEX_STEP_TYPE_ASK_QUESTION") {
           plannerLineIndex = startIdx + i;
           plannerEntry = parsed;
         }
@@ -156,6 +156,28 @@ export function readTranscriptTail(conversationId, maxLines = 12, brainDir = res
   }
 }
 
+function extractAskSummary(entry, rawArgs, fallback = "") {
+  const args =
+    typeof rawArgs === "string"
+      ? (() => {
+          try {
+            return JSON.parse(rawArgs);
+          } catch {
+            return {};
+          }
+        })()
+      : rawArgs && typeof rawArgs === "object"
+      ? rawArgs
+      : {};
+  const q0 = Array.isArray(args.questions) ? args.questions[0]?.question : "";
+  const cand = q0 || args.question || args.prompt || entry?.content || fallback || "";
+  return sanitizeSensitiveText(String(cand || "")).trim().slice(0, 600);
+}
+
+function isWaitingToolStatus(status) {
+  return /(?:wait|pending_confirmation|requires_confirmation|pending_approval|approval)/i.test(String(status || ""));
+}
+
 export function inferAntigravityState(entries, mtimeMs, nowMs = Date.now()) {
   if (!entries.length) {
     return { status: "working", summary: "", inputRequests: null };
@@ -165,17 +187,60 @@ export function inferAntigravityState(entries, mtimeMs, nowMs = Date.now()) {
   const lastPlanner = [...entries].reverse().find((e) => e.type === "PLANNER_RESPONSE");
   const contentPreview = sanitizeSensitiveText(lastPlanner?.content || last?.content || "").trim();
 
-  if (last.type === "PLANNER_RESPONSE") {
-    const toolCalls = Array.isArray(last.tool_calls) ? last.tool_calls : [];
-    const askCall = toolCalls.find((tc) => tc?.name === "ask_question");
-    if (askCall) {
+  if (last.type === "CORTEX_STEP_TYPE_ASK_QUESTION") {
+    const stepStatus = String(last.status || "").trim();
+    if (!/^(?:cancel(?:led|ed)?|error|failed|done|completed)$/i.test(stepStatus)) {
+      const reqId = String(last.id || last.step_id || "").trim();
+      const promptText = extractAskSummary(last, last.args ?? last.arguments ?? last.ask_question ?? last.payload, contentPreview);
       return {
         status: "input_required",
-        summary: contentPreview.slice(0, 600) || "Waiting for user input via ask_question.",
+        summary: promptText || "Waiting for user input via ask_question.",
         inputRequests: {
           ask_question: {
             kind: "question",
-            prompt: contentPreview.slice(0, 600) || "Agent requested user input.",
+            ...(reqId ? { requestId: reqId } : {}),
+            prompt: promptText || "Agent requested user input.",
+          },
+        },
+      };
+    }
+  }
+
+  if (last.type === "PLANNER_RESPONSE") {
+    const toolCalls = Array.isArray(last.tool_calls) ? last.tool_calls : [];
+    const askCall = toolCalls.find((tc) => tc?.name === "ask_question" && !/^(?:cancel(?:led|ed)?|error|failed)$/i.test(String(tc?.status || "")));
+    if (askCall) {
+      const reqId = String(askCall.id || "").trim();
+      const promptText = extractAskSummary(last, askCall.args ?? askCall.arguments, contentPreview) || contentPreview.slice(0, 600);
+      return {
+        status: "input_required",
+        summary: promptText || "Waiting for user input via ask_question.",
+        inputRequests: {
+          ask_question: {
+            kind: "question",
+            ...(reqId ? { requestId: reqId } : {}),
+            prompt: promptText || "Agent requested user input.",
+          },
+        },
+      };
+    }
+    const waitingCall = toolCalls.find((tc) => isWaitingToolStatus(tc?.status));
+    if (waitingCall) {
+      const args = waitingCall.args && typeof waitingCall.args === "object" ? waitingCall.args : {};
+      const cmd = sanitizeSensitiveText(String(args.CommandLine || args.command || args.Path || args.TargetFile || "")).trim();
+      const reqId = String(waitingCall.id || "").trim();
+      const title = sanitizeSensitiveText(String(waitingCall.name || "tool")).trim();
+      const summary = cmd ? `${title}: ${cmd}` : contentPreview.slice(0, 400) || `Waiting approval for ${title}`;
+      return {
+        status: "input_required",
+        summary,
+        inputRequests: {
+          approval: {
+            kind: "approval",
+            ...(reqId ? { requestId: reqId } : {}),
+            toolName: title,
+            ...(cmd ? { command: cmd } : {}),
+            summary,
           },
         },
       };
@@ -187,6 +252,21 @@ export function inferAntigravityState(entries, mtimeMs, nowMs = Date.now()) {
         inputRequests: null,
       };
     }
+  }
+
+  if (isWaitingToolStatus(last.status)) {
+    const summary = contentPreview.slice(0, 600) || `Waiting confirmation (${last.type || "step"})`;
+    return {
+      status: "input_required",
+      summary,
+      inputRequests: {
+        approval: {
+          kind: "approval",
+          ...(last.id ? { requestId: String(last.id) } : {}),
+          summary,
+        },
+      },
+    };
   }
 
   if (ageMs > 180_000 && lastPlanner && (!Array.isArray(lastPlanner.tool_calls) || lastPlanner.tool_calls.length === 0)) {
@@ -284,6 +364,13 @@ export function isTranscriptStillAtBaseline(tail, inferred, task, nowMs, waitWin
     return false;
   }
 
+  if (
+    inferred?.status === "input_required" &&
+    (tail.lineCount > baselineLineCount || tailChanged || (tail.mtimeMs > baselineMtimeMs && summaryChanged))
+  ) {
+    return false;
+  }
+
   if (baselineLineCount > 0 && tail.lineCount > baselineLineCount && !hasNewPlannerLine) {
     return true;
   }
@@ -364,14 +451,18 @@ export function buildAgyArgs({ prompt, model = "", effort = "", profile = "", mo
     : ["accept-edits", "plan"].includes(profile)
     ? profile
     : "accept-edits";
+  const resolved = model
+    ? resolveAntigravityModelAndEffort({ model, effort, allowDefaultFallback: false })
+    : { slugModel: "", effort: mapEffortForAgy(effort) };
+  const effectiveModel = resolved.slugModel || (String(model || "").trim() && !/^MODEL_[A-Z0-9_]+$/i.test(String(model).trim()) ? String(model).trim() : "");
+  const effectiveEffort = resolved.effort || mapEffortForAgy(effort);
   const args = ["--output-format", "stream-json", "--mode", resolvedMode];
   if (resolvedMode !== "plan") {
     args.push("--dangerously-skip-permissions");
   }
   if (cwd && !conversationId) args.push("--add-dir", cwd);
-  if (model) args.push("--model", model);
-  const agyEffort = mapEffortForAgy(effort);
-  if (agyEffort) args.push("--effort", agyEffort);
+  if (effectiveModel) args.push("--model", effectiveModel);
+  if (effectiveEffort) args.push("--effort", effectiveEffort);
   if (conversationId) args.push("--conversation", conversationId);
   args.push("-p", prompt);
   return args;

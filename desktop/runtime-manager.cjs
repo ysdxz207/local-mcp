@@ -22,13 +22,29 @@ const {
   resolveFrpcBinary,
 } = require("./frp-helper.cjs");
 const {
+  TSFUNNEL_ADMIN_URLS,
+  buildDefaultTsfunnelHostname,
+  ensureTsfunnelBinary,
+  getDefaultTsfunnelStateDir,
+  getTsfunnelStatus,
+  hasTsfunnelAuthState,
+  removeTsfunnelBinary,
+  resolveTsfunnelBinary,
+  sanitizeHostnameLabel,
+} = require("./tsfunnel-helper.cjs");
+const {
   cleanupLegacyHotUpdateArtifacts,
   compareSemver: compareSemverStrict,
   computeRuntimeAbi,
   evaluateRolloutGate,
   isLegacyProgramFilesInstall,
   isUpdateBlockedByCircuit,
+  prestageAppDeltaZip,
+  prestageMacZipUpdate,
+  prestageWinZipUpdate,
+  readPackagedBinVersions,
   recordUpdateApplyFailure,
+  resolveMacAppBundlePath,
   safeRemoveDirSync,
   validateSafeDataDir,
 } = require("./hot-updater.cjs");
@@ -38,6 +54,15 @@ const {
   normalizeWindowBounds,
   resolveEffectiveLiteMode,
 } = require("./perf-profile.cjs");
+const {
+  acquireTunnelLease,
+  buildFixedTunnelResourceKeys,
+  inspectPortConflict,
+  pickAvailablePort,
+  registerActiveInstancePort,
+  resolveCoordDir,
+  unregisterActiveInstancePort,
+} = require("../src/core/instance-coordination.cjs");
 const {
   TUNNEL_SUBDOMAIN_MAX_LENGTH,
   MAX_TUNNEL_SUBDOMAIN_PREFIX_LENGTH,
@@ -52,10 +77,13 @@ const {
   buildUnifiedUpdateState,
   countActiveAgentTasks,
   extractReleaseDigest,
+  flushUiEngagement,
   isAutoUpdateEnabledForPolicy,
+  loadBundledVersionMeta,
   maxSemver,
   normalizeUpdatePolicy,
   readUpdatePreferences,
+  recordUiActivity,
   writeUpdatePreferences,
 } = require("../src/core/update-state.cjs");
 
@@ -170,6 +198,7 @@ function isCloudflareAuthInvalidCacheError(text) {
 }
 
 function isCloudflareControlPlaneOrNonProtocolError(err, msg) {
+  if (err?.isTunnelLeaseConflict) return true;
   if (err?.cfControlPlaneError) return true;
   if (err?.cfEnteredTunnelRun === false) return true;
   if (err?.cfTunnelRegistered) return true;
@@ -403,11 +432,107 @@ function pickNotesSync(info, pref = "auto") {
   return Array.isArray(info.notes) ? info.notes.map(String) : [];
 }
 
+/**
+ * Probe local loopback HTTP health directly via node:http (agent: false), bypassing proxy env vars.
+ */
+function probeLoopbackHttpHealth(urlStr, timeoutMs = 1500) {
+  return new Promise((resolve) => {
+    let target;
+    try {
+      target = new URL(urlStr);
+    } catch {
+      resolve(false);
+      return;
+    }
+    const ms = Math.max(100, Number(timeoutMs) || 1500);
+    let settled = false;
+    let req = null;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(guardTimer);
+      resolve(Boolean(ok));
+    };
+    const guardTimer = setTimeout(() => {
+      try {
+        req?.destroy();
+      } catch {}
+      finish(false);
+    }, ms + 50);
+    guardTimer.unref?.();
+
+    try {
+      req = http.request(
+        {
+          hostname: target.hostname || "127.0.0.1",
+          port: target.port ? Number(target.port) : 80,
+          path: `${target.pathname || "/"}${target.search || ""}`,
+          method: "GET",
+          agent: false,
+          timeout: ms,
+        },
+        (res) => {
+          const ok = res.statusCode === 200;
+          res.resume();
+          finish(ok);
+        }
+      );
+      req.on("timeout", () => {
+        try {
+          req.destroy();
+        } catch {}
+        finish(false);
+      });
+      req.on("error", () => finish(false));
+      req.end();
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+function readLastNonEmptyLogLine(filePath, maxBytes = 8192) {
+  if (!filePath) return "";
+  let fd = -1;
+  try {
+    const st = fs.statSync(filePath);
+    if (!st.isFile() || st.size <= 0) return "";
+    const len = Math.min(maxBytes, st.size);
+    const buf = Buffer.allocUnsafe(len);
+    fd = fs.openSync(filePath, "r");
+    fs.readSync(fd, buf, 0, len, st.size - len);
+    const lines = buf
+      .toString("utf8")
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const last = lines[lines.length - 1] || "";
+    return last.length > 240 ? last.slice(-240) : last;
+  } catch {
+    return "";
+  } finally {
+    if (fd >= 0) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+  }
+}
+
 class RuntimeManager extends EventEmitter {
   constructor(rootDir, options = {}) {
     super();
     this.rootDir = rootDir;
     this.homedir = options.homedir || os.homedir();
+    this.instanceId = String(options.instanceId || process.env.LOCALMCP_INSTANCE_ID || "").trim();
+    this.isIsolatedInstance = Boolean(
+      options.isIsolatedInstance || (this.instanceId && this.instanceId !== "default")
+    );
+    this.coordDir = options.coordDir || resolveCoordDir({ homedir: this.homedir });
+    this.allowQuickFallbackOnConflict = options.allowQuickFallbackOnConflict !== false;
+    this.activeTunnelLease = null;
+    this.tunnelConflictNotice = null;
+    this.sessionForcedLocal = false;
     this.bundledAppDir = options.bundledAppDir || process.env.LOCAL_MCP_BUNDLED_APP_DIR || rootDir;
     this.dataDir = options.dataDir || rootDir;
     this.binDir = options.binDir || "";
@@ -427,9 +552,40 @@ class RuntimeManager extends EventEmitter {
       : [1000, 2000, 4000, 6000, 8000];
     this.downloadStallTimeoutMs =
       Number(options.downloadStallTimeoutMs) > 0 ? Number(options.downloadStallTimeoutMs) : 25000;
+    this.execPath = String(options.execPath || process.execPath || "").trim();
     this.hotRetryDelaysMs = Array.isArray(options.hotRetryDelaysMs)
       ? options.hotRetryDelaysMs
       : [600, 1200, 2000];
+    this.prestageMacZipFn =
+      typeof options.prestageMacZipFn === "function" ? options.prestageMacZipFn : prestageMacZipUpdate;
+    const resolvedMacAppBundle = resolveMacAppBundlePath(this.execPath);
+    const isRealMacAppBundle =
+      Boolean(resolvedMacAppBundle) &&
+      path.basename(resolvedMacAppBundle).toLowerCase() !== "electron.app";
+    this.enableMacPrestage =
+      options.enableMacPrestage !== undefined
+        ? Boolean(options.enableMacPrestage)
+        : process.platform === "darwin" &&
+          (typeof options.prestageMacZipFn === "function" || isRealMacAppBundle);
+    this.prestageWinZipFn =
+      typeof options.prestageWinZipFn === "function" ? options.prestageWinZipFn : prestageWinZipUpdate;
+    this.winInstallDirOverride = String(options.winInstallDir || "").trim();
+    this.enableWinPrestage =
+      options.enableWinPrestage !== undefined
+        ? Boolean(options.enableWinPrestage)
+        : process.platform === "win32" &&
+          (typeof options.prestageWinZipFn === "function" ||
+            path.basename(this.execPath || "").toLowerCase() === "localmcp.exe" ||
+            Boolean(this.winInstallDirOverride));
+    this.prestageAppDeltaFn =
+      typeof options.prestageAppDeltaFn === "function" ? options.prestageAppDeltaFn : prestageAppDeltaZip;
+    this.enableAppDeltaPrestage =
+      options.enableAppDeltaPrestage !== undefined
+        ? Boolean(options.enableAppDeltaPrestage)
+        : this.enableMacPrestage || this.enableWinPrestage || typeof options.prestageAppDeltaFn === "function";
+    this.probeAppManifestFn =
+      typeof options.probeAppManifestFn === "function" ? options.probeAppManifestFn : null;
+    this.sessionJustUpdatedReceipt = null;
     this.appVersion = this.readCurrentVersion();
     this.updateInfo = {
       state: "idle",
@@ -453,10 +609,20 @@ class RuntimeManager extends EventEmitter {
       releaseTitle: "",
       releasePage: DEFAULT_RELEASE_URL,
       downloadUrl: "",
+      appDeltaUrl: "",
+      appDeltaSha256: "",
+      appManifestUrl: "",
       checksumsUrl: "",
       expectedSha256: "",
       sha256Map: {},
       stagedInstallerPath: "",
+      stagedAppBundlePath: "",
+      stagedWinDirPath: "",
+      stagedExePath: "",
+      stagedAppDirPath: "",
+      readySinceAt: "",
+      applying: false,
+      applyingVersion: "",
       verifiedSha256: "",
       killSwitch: false,
       rolloutAllowed: true,
@@ -481,11 +647,27 @@ class RuntimeManager extends EventEmitter {
     this.auditDir = path.join(this.dataDir, ".mcp-audit");
     this.artifactDir = path.join(this.dataDir, ".mcp-artifacts");
     this.downloadsDir = path.join(this.artifactDir, "downloads");
+    this.macUpdateStageDir = path.join(this.artifactDir, "staged-mac-update");
     this.sessionEnvPath = path.join(this.artifactDir, "quick-session.env");
     this.settingsPath = path.join(this.artifactDir, "desktop-settings.json");
     this.settingsBackupPath = `${this.settingsPath}.bak`;
     this.updateCachePath = path.join(this.artifactDir, "update-state.json");
     this.tunnelStatePath = path.join(this.artifactDir, "tunnel-state.json");
+    this.tsfunnelStateDir =
+      options.tsfunnelStateDir ||
+      (this.isIsolatedInstance
+        ? path.join(this.artifactDir, "tsfunnel-state")
+        : getDefaultTsfunnelStateDir({ homedir: this.homedir }));
+    this.tsfunnelBinOverride = options.tsfunnelBin || "";
+    this.tsfunnelSpawnFn = typeof options.spawnFn === "function" ? options.spawnFn : spawn;
+    this.tsfunnelProbeFn = typeof options.tsfunnelProbeFn === "function" ? options.tsfunnelProbeFn : null;
+    this.tsfunnelWarmupTimeoutMs =
+      Number(options.tsfunnelWarmupTimeoutMs) > 0 ? Number(options.tsfunnelWarmupTimeoutMs) : 75000;
+    this.tsfunnelWarmupPollMs =
+      Number(options.tsfunnelWarmupPollMs) > 0 ? Number(options.tsfunnelWarmupPollMs) : 3000;
+    this.tsfunnelStartupTimeoutMs =
+      Number(options.tsfunnelStartupTimeoutMs) > 0 ? Number(options.tsfunnelStartupTimeoutMs) : 30000;
+    this._deviceId = this.readCachedDeviceIdSync();
     this.mainLogPath = path.join(this.logDir, "desktop-main.log");
     this.serverLogPath = path.join(this.logDir, "quick-server.log");
     this.tunnelLogPath = path.join(this.logDir, "quick-tunnel.log");
@@ -543,6 +725,29 @@ class RuntimeManager extends EventEmitter {
     this.trackedTunnelChildren = new Set();
     this.cfAuthChild = null;
     this.cfAuthLoginUrl = "";
+    this.tailscaleState = {
+      step: "idle",
+      authUrl: "",
+      fqdn: "",
+      tailscaleIPs: [],
+      errorCode: "",
+      errorMessage: "",
+      probeAttempt: 0,
+      lastProbeAt: "",
+      guidanceActive: false,
+      coldStartNote: false,
+    };
+    this.tailscaleDownloadState = {
+      downloading: false,
+      progress: 0,
+      downloadedBytes: 0,
+      totalBytes: 0,
+      stage: "",
+      message: "",
+      error: "",
+    };
+    this._tailscaleDownloadPromise = null;
+    this._tailscaleRecheckWaiters = new Set();
     this.sseRequest = null;
     this.sseResponse = null;
     this.sseReadline = null;
@@ -691,6 +896,11 @@ class RuntimeManager extends EventEmitter {
         rolloutGate.allowed &&
         !circuit.blocked &&
         this.hasVerifiedFullInstaller(latestVersion, downloadUrl, cached.sha256Map);
+      const cachedPath =
+        readyToApply && downloadUrl
+          ? path.join(this.downloadsDir, path.basename(new URL(downloadUrl).pathname))
+          : "";
+      const stagedBundle = readyToApply && cachedPath ? this.getVerifiedStagedAppBundlePath(cachedPath) : "";
       const notesI18n = {};
       if (cached.notesI18n && typeof cached.notesI18n === "object") {
         for (const k of ["zh", "en", "ja"]) {
@@ -728,6 +938,8 @@ class RuntimeManager extends EventEmitter {
         latestVersion,
         hasUpdate,
         readyToApply,
+        stagedInstallerPath: readyToApply ? cachedPath || this.updateInfo.stagedInstallerPath || "" : "",
+        stagedAppBundlePath: readyToApply ? stagedBundle : "",
         updateMode: hasUpdate ? "full" : "",
         expectedBytes: hasUpdate ? Number(cached.expectedBytes) || 0 : 0,
         notes: Array.isArray(cached.notes) ? cached.notes.map(String) : [],
@@ -793,6 +1005,7 @@ class RuntimeManager extends EventEmitter {
         latestVersion: this.updateInfo.latestVersion || this.appVersion,
         hasUpdate: Boolean(this.updateInfo.hasUpdate),
         readyToApply: Boolean(this.updateInfo.readyToApply),
+        readySinceAt: this.updateInfo.readyToApply ? String(this.updateInfo.readySinceAt || "") : "",
         updateMode: String(this.updateInfo.updateMode || ""),
         updateType: unified.updateInfo.updateType,
         requiresRestart: unified.updateInfo.requiresRestart,
@@ -806,6 +1019,8 @@ class RuntimeManager extends EventEmitter {
         notesI18n: this.updateInfo.notesI18n || {},
         releasePage: this.updateInfo.releasePage || DEFAULT_RELEASE_URL,
         downloadUrl: this.updateInfo.downloadUrl || "",
+        appDeltaUrl: this.updateInfo.appDeltaUrl || "",
+        appManifestUrl: this.updateInfo.appManifestUrl || "",
         checksumsUrl: this.updateInfo.checksumsUrl || "",
         sha256Map: this.updateInfo.sha256Map || {},
         killSwitch: Boolean(this.updateInfo.killSwitch),
@@ -823,7 +1038,10 @@ class RuntimeManager extends EventEmitter {
     this.syncSettingsFromDiskIfChanged({ emit: false });
     const pref = langPref || this.settings.language || "auto";
     return buildUnifiedUpdateState({
-      raw: this.updateInfo,
+      raw: {
+        ...this.updateInfo,
+        justUpdated: this.sessionJustUpdatedReceipt || this.updateInfo.justUpdated,
+      },
       currentVersion: this.appVersion,
       uiLanguage: pref,
       settings: this.settings,
@@ -836,26 +1054,56 @@ class RuntimeManager extends EventEmitter {
     const unified = this.getUnifiedUpdateSnapshot(langPref);
     return {
       ...unified.updateInfo,
+      applying: Boolean(this.updateInfo.applying),
+      applyingVersion: String(this.updateInfo.applyingVersion || ""),
+      readySinceAt: String(this.updateInfo.readySinceAt || ""),
+      justUpdated: this.sessionJustUpdatedReceipt || unified.justUpdated,
       state: unified.state,
       policy: unified.policy,
       notifyAgentOnUpdate: unified.notifyAgentOnUpdate,
       lastNotifiedVersion: unified.lastNotifiedVersion,
       activeTaskCount: unified.activeTaskCount,
-      justUpdated: unified.justUpdated,
     };
+  }
+
+  recordUiOpened() {
+    try {
+      recordUiActivity({
+        artifactDir: this.artifactDir,
+        dataDir: this.dataDir,
+        currentVersion: this.appVersion,
+        consumeJustUpdated: true,
+        settings: this.settings,
+      });
+    } catch {}
   }
 
   recordPostUpdateSuccess(postUpdate = {}) {
     const ver = String(this.appVersion || postUpdate?.targetVersion || "").trim().replace(/^v/i, "");
     if (!ver) return null;
     const prevVer = String(postUpdate?.previousVersion || "").trim().replace(/^v/i, "");
-    const highlights = Array.isArray(postUpdate?.highlights) && postUpdate.highlights.length > 0
-      ? postUpdate.highlights.slice(0, 3)
-      : Array.isArray(this.updateInfo.highlights)
-      ? this.updateInfo.highlights.slice(0, 3)
-      : [];
-    const summary = String(postUpdate?.summary || this.updateInfo.summary || highlights[0] || "").trim();
+    let highlights =
+      Array.isArray(postUpdate?.highlights) && postUpdate.highlights.length > 0
+        ? postUpdate.highlights.slice(0, 3)
+        : Array.isArray(this.updateInfo.highlights)
+        ? this.updateInfo.highlights.slice(0, 3)
+        : [];
+    let summary = String(postUpdate?.summary || this.updateInfo.summary || "").trim();
     const releaseUrl = String(postUpdate?.releaseUrl || this.updateInfo.releaseUrl || DEFAULT_RELEASE_URL).trim();
+    if (!summary || highlights.length === 0) {
+      const meta = loadBundledVersionMeta(this.getBundledAppDir());
+      if (meta && meta.version && compareSemverStrict(meta.version, ver) === 0) {
+        const digest = extractReleaseDigest({
+          notes: meta.notes,
+          notesI18n: meta.notesI18n,
+          releaseUrl: releaseUrl || meta.releaseUrl || DEFAULT_RELEASE_URL,
+          uiLanguage: this.settings?.language || "auto",
+        });
+        if (!highlights.length && digest.highlights.length > 0) highlights = digest.highlights;
+        if (!summary && digest.summary) summary = digest.summary;
+      }
+    }
+    if (!summary && highlights[0]) summary = highlights[0];
     const receipt = {
       version: ver,
       previousVersion: prevVer,
@@ -864,12 +1112,16 @@ class RuntimeManager extends EventEmitter {
       highlights,
       releaseUrl,
     };
+    this.sessionJustUpdatedReceipt = receipt;
     this.updateInfo = {
       ...this.updateInfo,
       currentVersion: this.appVersion,
       latestVersion: this.appVersion,
       hasUpdate: false,
       readyToApply: false,
+      readySinceAt: "",
+      applying: false,
+      applyingVersion: "",
       updateMode: "",
       verifying: false,
       downloading: false,
@@ -900,10 +1152,184 @@ class RuntimeManager extends EventEmitter {
       if (!electronVer && pkg?.devDependencies?.electron) {
         electronVer = String(pkg.devDependencies.electron).replace(/^[^\d]*/, "");
       }
-      return computeRuntimeAbi(pkg, electronVer);
+      if (!electronVer && pkg?.localmcpRuntime?.electronMajor) {
+        electronVer = `${pkg.localmcpRuntime.electronMajor}.0.0`;
+      }
+      const binVersions = readPackagedBinVersions(pkg, this.rootDir);
+      return computeRuntimeAbi(pkg, electronVer, binVersions);
     } catch {
       return computeRuntimeAbi({}, electronVer);
     }
+  }
+
+  resolveWinInstallDir() {
+    if (this.winInstallDirOverride) return path.resolve(this.winInstallDirOverride);
+    if (this.mode === "portable") {
+      return path.dirname(this.execPath || process.execPath);
+    }
+    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+    return path.join(localAppData, "Programs", "LocalMCP");
+  }
+
+  resolveWinFullStageDir(targetVersion = "") {
+    const cleanVer = String(targetVersion || "").replace(/[^\w.-]/g, "") || String(Date.now());
+    const instDir = this.resolveWinInstallDir();
+    const base = this.mode === "portable" ? instDir : path.dirname(instDir);
+    return path.join(base, `.LocalMCP-stage-${cleanVer}`);
+  }
+
+  resolveAppDeltaStageDir(targetVersion = "") {
+    const cleanVer = String(targetVersion || "").replace(/[^\w.-]/g, "") || String(Date.now());
+    if (process.platform === "win32") {
+      return path.join(this.resolveWinInstallDir(), "resources", `.app-stage-${cleanVer}`);
+    }
+    const macApp = resolveMacAppBundlePath(this.execPath || "");
+    if (macApp) {
+      const resDir = path.join(macApp, "Contents", "Resources");
+      try {
+        fs.accessSync(resDir, fs.constants.W_OK);
+        return path.join(resDir, `.app-stage-${cleanVer}`);
+      } catch {}
+    }
+    return path.join(this.artifactDir, `staged-app-delta-${cleanVer}`);
+  }
+
+  isValidWinStagedDir(dirPath) {
+    try {
+      const p = String(dirPath || "").trim();
+      if (!p || !fs.existsSync(p)) return false;
+      const st = fs.lstatSync(p);
+      if (st.isSymbolicLink() || !st.isDirectory()) return false;
+      return (
+        fs.existsSync(path.join(p, "LocalMCP.exe")) &&
+        fs.existsSync(path.join(p, "resources", "app", "desktop", "main.cjs"))
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  isValidStagedAppDir(dirPath) {
+    try {
+      const p = String(dirPath || "").trim();
+      if (!p || !fs.existsSync(p)) return false;
+      const st = fs.lstatSync(p);
+      if (st.isSymbolicLink() || !st.isDirectory()) return false;
+      return (
+        fs.existsSync(path.join(p, "package.json")) &&
+        fs.existsSync(path.join(p, "desktop", "main.cjs")) &&
+        fs.existsSync(path.join(p, "src", "server.js"))
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  async ensureWinPrestagedDir({
+    zipPath,
+    verifiedPath = `${zipPath}.verified.json`,
+    version = this.updateInfo.latestVersion || "",
+    url = "",
+    bytes = 0,
+    sha256 = "",
+    signal = null,
+  } = {}) {
+    if (!this.enableWinPrestage || path.extname(String(zipPath || "")).toLowerCase() !== ".zip") {
+      return { stagedRoot: "", stagedExePath: "" };
+    }
+    if (verifiedPath && fs.existsSync(verifiedPath)) {
+      try {
+        const prevMeta = JSON.parse(fs.readFileSync(verifiedPath, "utf8"));
+        const existing = String(prevMeta?.stagedWinDirPath || "").trim();
+        if (existing && (!sha256 || prevMeta?.sha256 === sha256) && this.isValidWinStagedDir(existing)) {
+          return { stagedRoot: existing, stagedExePath: path.join(existing, "LocalMCP.exe") };
+        }
+      } catch {}
+    }
+    const stageDir = this.resolveWinFullStageDir(version);
+    const res = await this.prestageWinZipFn({
+      zipPath,
+      stageDir,
+      mode: this.mode === "portable" ? "portable" : "installed",
+      runSmokeCheck: true,
+      signal,
+    });
+    const stagedRoot = String(res?.stagedRoot || "").trim();
+    const stagedExePath = String(res?.stagedExePath || (stagedRoot ? path.join(stagedRoot, "LocalMCP.exe") : "")).trim();
+    if (verifiedPath) {
+      try {
+        const existingMeta = fs.existsSync(verifiedPath) ? JSON.parse(fs.readFileSync(verifiedPath, "utf8")) : {};
+        fs.writeFileSync(
+          verifiedPath,
+          JSON.stringify({
+            ...existingMeta,
+            version: version || existingMeta.version || "",
+            url: url || existingMeta.url || "",
+            bytes: bytes || existingMeta.bytes || 0,
+            sha256: sha256 || existingMeta.sha256 || "",
+            expectedShaVerified: true,
+            stagedWinDirPath: stagedRoot,
+            stagedExePath,
+            verifiedAt: existingMeta.verifiedAt || new Date().toISOString(),
+          }),
+          "utf8"
+        );
+      } catch {}
+    }
+    return { stagedRoot, stagedExePath };
+  }
+
+  async ensureAppDeltaPrestaged({
+    zipPath,
+    verifiedPath = `${zipPath}.verified.json`,
+    version = this.updateInfo.latestVersion || "",
+    url = "",
+    bytes = 0,
+    sha256 = "",
+    signal = null,
+  } = {}) {
+    if (!this.enableAppDeltaPrestage || path.extname(String(zipPath || "")).toLowerCase() !== ".zip") {
+      return "";
+    }
+    if (verifiedPath && fs.existsSync(verifiedPath)) {
+      try {
+        const prevMeta = JSON.parse(fs.readFileSync(verifiedPath, "utf8"));
+        const existing = String(prevMeta?.stagedAppDirPath || "").trim();
+        if (existing && (!sha256 || prevMeta?.sha256 === sha256) && this.isValidStagedAppDir(existing)) {
+          return existing;
+        }
+      } catch {}
+    }
+    const stageDir = this.resolveAppDeltaStageDir(version);
+    const res = await this.prestageAppDeltaFn({
+      zipPath,
+      stageDir,
+      platform: process.platform,
+      nodeBinary: this.nodeBinary || process.execPath,
+      runSmokeCheck: true,
+      signal,
+    });
+    const stagedAppDirPath = String(res?.stagedAppDir || "").trim();
+    if (verifiedPath) {
+      try {
+        const existingMeta = fs.existsSync(verifiedPath) ? JSON.parse(fs.readFileSync(verifiedPath, "utf8")) : {};
+        fs.writeFileSync(
+          verifiedPath,
+          JSON.stringify({
+            ...existingMeta,
+            version: version || existingMeta.version || "",
+            url: url || existingMeta.url || "",
+            bytes: bytes || existingMeta.bytes || 0,
+            sha256: sha256 || existingMeta.sha256 || "",
+            expectedShaVerified: true,
+            stagedAppDirPath,
+            verifiedAt: existingMeta.verifiedAt || new Date().toISOString(),
+          }),
+          "utf8"
+        );
+      } catch {}
+    }
+    return stagedAppDirPath;
   }
 
   hasVerifiedFullInstaller(targetVer, downloadUrl, sha256Map = this.updateInfo?.sha256Map) {
@@ -935,6 +1361,85 @@ class RuntimeManager extends EventEmitter {
     }
   }
 
+  isValidMacStagedBundle(bundlePath) {
+    try {
+      const p = String(bundlePath || "").trim();
+      if (!p || !p.endsWith(".app") || !fs.existsSync(p)) return false;
+      const st = fs.lstatSync(p);
+      if (st.isSymbolicLink() || !st.isDirectory()) return false;
+      return (
+        fs.existsSync(path.join(p, "Contents", "MacOS")) &&
+        fs.existsSync(path.join(p, "Contents", "Resources", "app", "desktop", "main.cjs"))
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  getVerifiedStagedAppBundlePath(installerPath) {
+    try {
+      if (!installerPath) return "";
+      const verifiedPath = `${installerPath}.verified.json`;
+      if (!fs.existsSync(verifiedPath)) return "";
+      const meta = JSON.parse(fs.readFileSync(verifiedPath, "utf8"));
+      const staged = String(meta?.stagedAppBundlePath || "").trim();
+      return this.isValidMacStagedBundle(staged) ? staged : "";
+    } catch {
+      return "";
+    }
+  }
+
+  async ensureMacPrestagedApp({
+    zipPath,
+    verifiedPath = `${zipPath}.verified.json`,
+    version = this.updateInfo.latestVersion || "",
+    url = "",
+    bytes = 0,
+    sha256 = "",
+    signal = null,
+  } = {}) {
+    if (!this.enableMacPrestage || path.extname(String(zipPath || "")).toLowerCase() !== ".zip") {
+      return "";
+    }
+    if (verifiedPath && fs.existsSync(verifiedPath)) {
+      try {
+        const prevMeta = JSON.parse(fs.readFileSync(verifiedPath, "utf8"));
+        const existing = String(prevMeta?.stagedAppBundlePath || "").trim();
+        if (existing && (!sha256 || prevMeta?.sha256 === sha256) && this.isValidMacStagedBundle(existing)) {
+          return existing;
+        }
+      } catch {}
+    }
+
+    const res = await this.prestageMacZipFn({
+      zipPath,
+      stageDir: this.macUpdateStageDir,
+      runSmokeCheck: true,
+      signal,
+    });
+    const stagedAppBundlePath = String(res?.stagedAppBundlePath || "").trim();
+    if (verifiedPath) {
+      try {
+        const existingMeta = fs.existsSync(verifiedPath) ? JSON.parse(fs.readFileSync(verifiedPath, "utf8")) : {};
+        fs.writeFileSync(
+          verifiedPath,
+          JSON.stringify({
+            ...existingMeta,
+            version: version || existingMeta.version || "",
+            url: url || existingMeta.url || "",
+            bytes: bytes || existingMeta.bytes || 0,
+            sha256: sha256 || existingMeta.sha256 || "",
+            expectedShaVerified: true,
+            stagedAppBundlePath,
+            verifiedAt: existingMeta.verifiedAt || new Date().toISOString(),
+          }),
+          "utf8"
+        );
+      } catch {}
+    }
+    return stagedAppBundlePath;
+  }
+
   pickPlatformDownloadUrl(downloads, fallbackPage) {
     if (!downloads || typeof downloads !== "object") return fallbackPage;
     if (process.platform === "darwin") {
@@ -942,7 +1447,7 @@ class RuntimeManager extends EventEmitter {
       return downloads.macZip || downloads.macDmg || fallbackPage;
     }
     if (this.mode === "portable") return downloads.winPortable || fallbackPage;
-    return downloads.winSetup || fallbackPage;
+    return downloads.winPortable || downloads.winSetup || fallbackPage;
   }
 
   async fetchSingleUpdateSource(url, signal = null) {
@@ -1009,6 +1514,8 @@ class RuntimeManager extends EventEmitter {
         notes = Array.isArray(data.notes) ? data.notes.map(String) : notesI18n.zh || [];
         releasePage = data.releasePage || data.releaseUrl || releasePage;
         downloadUrl = this.pickPlatformDownloadUrl(data.downloads, releasePage);
+        var appDeltaZip = String(data.downloads?.appDeltaZip || "").trim();
+        var appManifestUrl = String(data.downloads?.appManifest || "").trim();
         if (data.downloads?.sha256 && typeof data.downloads.sha256 === "object") {
           sha256Map = { ...data.downloads.sha256 };
         }
@@ -1050,12 +1557,16 @@ class RuntimeManager extends EventEmitter {
             else if (name.endsWith("-win-x64-portable.zip")) assetDownloads.winPortable = dl;
             else if (name.endsWith("-mac-arm64.zip")) assetDownloads.macZip = dl;
             else if (name.endsWith("-mac-arm64.dmg")) assetDownloads.macDmg = dl;
+            else if (name.endsWith("-app.zip")) assetDownloads.appDeltaZip = dl;
+            else if (name === "LocalMCP-app-manifest.json") assetDownloads.appManifestUrl = dl;
             else if (name === "SHA256SUMS.txt") sumsMain = dl;
             else if (name === "SHA256SUMS-win.txt") sumsWin = dl;
             else if (name === "SHA256SUMS-mac.txt") sumsMac = dl;
           }
         }
         downloadUrl = this.pickPlatformDownloadUrl(assetDownloads, releasePage);
+        var appDeltaZip = String(assetDownloads.appDeltaZip || "").trim();
+        var appManifestUrl = String(assetDownloads.appManifestUrl || "").trim();
         expectedBytes = Number(assetSizes[downloadUrl] || 0);
         checksumsUrl = sumsMain || (process.platform === "darwin" ? sumsMac : sumsWin) || "";
       }
@@ -1075,6 +1586,8 @@ class RuntimeManager extends EventEmitter {
         highlights: explicitHighlights,
         urgency: explicitUrgency,
         downloadUrl,
+        appDeltaZip: appDeltaZip || "",
+        appManifestUrl: appManifestUrl || "",
         checksumsUrl,
         sha256Map,
         expectedBytes,
@@ -1143,6 +1656,11 @@ class RuntimeManager extends EventEmitter {
     this.updateInfo = {
       ...this.updateInfo,
       readyToApply: false,
+      readySinceAt: "",
+      stagedAppBundlePath: "",
+      stagedWinDirPath: "",
+      stagedExePath: "",
+      stagedAppDirPath: "",
       downloading: false,
       retrying: false,
       verifying: false,
@@ -1151,6 +1669,7 @@ class RuntimeManager extends EventEmitter {
       totalBytes: 0,
       error: "",
     };
+    safeRemoveDirSync(this.macUpdateStageDir);
     this.saveCachedUpdateState();
     this.emitState();
     this.writeAppLog("info", "Update download cancelled by user (.part retained for resume)");
@@ -1244,6 +1763,8 @@ class RuntimeManager extends EventEmitter {
           ...(cand.hasManifestDownloads ? cand : {}),
           sha256Map: mergedShaMap,
           checksumsUrl: cand.checksumsUrl || prev.checksumsUrl || "",
+          appDeltaZip: cand.appDeltaZip || prev.appDeltaZip || "",
+          appManifestUrl: cand.appManifestUrl || prev.appManifestUrl || "",
           expectedBytes: Number(cand.expectedBytes) || Number(prev.expectedBytes) || 0,
           notes: cand.notes?.length ? cand.notes : prev.notes,
           notesI18n: Object.keys(cand.notesI18n || {}).length ? cand.notesI18n : prev.notesI18n,
@@ -1330,17 +1851,33 @@ class RuntimeManager extends EventEmitter {
           isManual: false,
         });
         const circuit = hasUpdate ? isUpdateBlockedByCircuit(this.dataDir, best.latestVersion) : { blocked: false, reason: "" };
-        const readyToApply =
+        const activePreparedUrl =
+          best.updateMode === "hot" || (this.updateInfo.updateMode === "hot" && this.updateInfo.appDeltaUrl)
+            ? this.updateInfo.appDeltaUrl || best.appDeltaZip || best.downloadUrl
+            : best.downloadUrl;
+        let readyToApply =
           hasUpdate &&
           rolloutGate.allowed &&
           !circuit.blocked &&
-          this.hasVerifiedFullInstaller(best.latestVersion, best.downloadUrl, best.sha256Map);
+          this.hasVerifiedFullInstaller(best.latestVersion, activePreparedUrl, best.sha256Map);
         let updateMode = "";
         let expectedBytes = 0;
+        let appDeltaUrl = best.appDeltaZip || "";
+        let appDeltaSha256 = "";
         if (hasUpdate) {
           const probe = await this.probeUpdateModeAndSize(best);
           updateMode = probe.updateMode;
           expectedBytes = probe.expectedBytes;
+          if (probe.appDeltaUrl) appDeltaUrl = probe.appDeltaUrl;
+          if (probe.appDeltaSha256) appDeltaSha256 = probe.appDeltaSha256;
+          if (probe.sha256Extra) {
+            best.sha256Map = { ...(best.sha256Map || {}), ...probe.sha256Extra };
+          }
+          const verifyUrl = updateMode === "hot" && appDeltaUrl ? appDeltaUrl : best.downloadUrl;
+          readyToApply =
+            rolloutGate.allowed &&
+            !circuit.blocked &&
+            this.hasVerifiedFullInstaller(best.latestVersion, verifyUrl, best.sha256Map);
         }
         if (_downloadSessionId > 0 && _downloadSessionId !== this._downloadSessionId) {
           if (this.updateInfo.checking) {
@@ -1366,15 +1903,20 @@ class RuntimeManager extends EventEmitter {
           releaseUrl: best.releasePage || DEFAULT_RELEASE_URL,
           uiLanguage: this.settings.language || "auto",
         });
+        const sameReadyVersion =
+          readyToApply &&
+          this.updateInfo.latestVersion === best.latestVersion &&
+          Boolean(this.updateInfo.readySinceAt);
         this.updateInfo = {
           ...this.updateInfo,
           currentVersion: this.appVersion,
           latestVersion: hasUpdate ? best.latestVersion : this.appVersion,
           hasUpdate,
           readyToApply,
+          readySinceAt: sameReadyVersion ? this.updateInfo.readySinceAt : readyToApply ? new Date().toISOString() : "",
           updateMode,
           updateType: updateMode === "hot" ? "hot" : "full",
-          requiresRestart: Boolean(hasUpdate && (updateMode !== "hot" || readyToApply)),
+          requiresRestart: Boolean(hasUpdate),
           summary: hasUpdate ? digest.summary : "",
           highlights: hasUpdate ? digest.highlights : [],
           urgency: hasUpdate ? digest.urgency : "normal",
@@ -1387,9 +1929,28 @@ class RuntimeManager extends EventEmitter {
           releaseTitle: best.releaseTitle || "",
           releasePage: best.releasePage,
           downloadUrl: best.downloadUrl,
+          appDeltaUrl,
+          appDeltaSha256,
+          appManifestUrl: best.appManifestUrl || "",
           checksumsUrl: best.checksumsUrl || "",
           sha256Map: best.sha256Map || {},
           stagedInstallerPath: readyToApply ? this.updateInfo.stagedInstallerPath : "",
+          stagedAppBundlePath:
+            readyToApply && this.isValidMacStagedBundle(this.updateInfo.stagedAppBundlePath)
+              ? this.updateInfo.stagedAppBundlePath
+              : "",
+          stagedWinDirPath:
+            readyToApply && this.isValidWinStagedDir(this.updateInfo.stagedWinDirPath)
+              ? this.updateInfo.stagedWinDirPath
+              : "",
+          stagedExePath:
+            readyToApply && this.isValidWinStagedDir(this.updateInfo.stagedWinDirPath)
+              ? this.updateInfo.stagedExePath
+              : "",
+          stagedAppDirPath:
+            readyToApply && this.isValidStagedAppDir(this.updateInfo.stagedAppDirPath)
+              ? this.updateInfo.stagedAppDirPath
+              : "",
           verifiedSha256: readyToApply ? this.updateInfo.verifiedSha256 : "",
           killSwitch: false,
           rolloutAllowed: rolloutGate.allowed,
@@ -1461,6 +2022,51 @@ class RuntimeManager extends EventEmitter {
   }
 
   async probeUpdateModeAndSize(cand) {
+    const manifestUrl = String(cand?.appManifestUrl || "").trim();
+    const deltaUrl = String(cand?.appDeltaZip || "").trim();
+    const trustedRe = this.getTrustedReleaseHostRegex();
+    if (manifestUrl && deltaUrl && trustedRe.test(manifestUrl) && trustedRe.test(deltaUrl)) {
+      try {
+        let manifest = null;
+        if (this.probeAppManifestFn) {
+          manifest = await this.probeAppManifestFn(manifestUrl, cand);
+        } else {
+          const fetched = await this.fetchBufferWithRetry(manifestUrl, {
+            accept: "application/json",
+            timeoutMs: 3500,
+          });
+          if (fetched.ok && fetched.buffer) {
+            manifest = JSON.parse(fetched.buffer.toString("utf8"));
+          }
+        }
+        const curAbi = this.getRuntimeAbi();
+        const remoteVer = String(manifest?.version || "").replace(/^v/i, "").trim();
+        const targetVer = String(cand?.latestVersion || "").replace(/^v/i, "").trim();
+        const manifestSha = String(manifest?.sha256 || "").trim().toLowerCase();
+        const manifestSize = Number(manifest?.size || 0);
+        if (
+          manifest &&
+          manifest.runtimeAbi &&
+          curAbi &&
+          manifest.runtimeAbi === curAbi &&
+          remoteVer &&
+          targetVer &&
+          compareSemverStrict(remoteVer, targetVer) === 0 &&
+          /^[0-9a-f]{64}$/.test(manifestSha) &&
+          manifestSize > 0
+        ) {
+          const deltaBase = path.basename(new URL(deltaUrl).pathname);
+          return {
+            updateMode: "hot",
+            expectedBytes: manifestSize,
+            appDeltaUrl: deltaUrl,
+            appDeltaSha256: manifestSha,
+            sha256Extra: { [deltaBase]: manifestSha },
+          };
+        }
+      } catch {}
+    }
+
     const dlUrl = String(cand?.downloadUrl || "").trim();
     const cachedBytes = Number(cand?.expectedBytes || 0);
     const expectedBytes =
@@ -1526,7 +2132,7 @@ class RuntimeManager extends EventEmitter {
     const dirs = Array.isArray(scanDirs)
       ? Array.from(new Set(scanDirs.filter(Boolean)))
       : Array.from(new Set([this.downloadsDir, os.tmpdir()].filter(Boolean)));
-    const installerRe = /^LocalMCP-.*(?:\.msi|\.exe|\.dmg|-portable\.zip|-mac-arm64\.zip)$/i;
+    const installerRe = /^LocalMCP-.*(?:\.msi|\.exe|\.dmg|-portable\.zip|-mac-arm64\.zip|-app\.zip)$/i;
     const versionRe = /^LocalMCP-v?(\d+\.\d+\.\d+)(?:-|\.)/i;
     const removed = [];
     const kept = [];
@@ -1669,7 +2275,7 @@ class RuntimeManager extends EventEmitter {
     throw lastErr || new Error("Network error");
   }
 
-  async prepareFullUpdateIfCompatible({ silent = false, force = false } = {}) {
+  async prepareFullUpdateIfCompatible({ silent = false, force = false, forceFull = false } = {}) {
     if (!this.isBundled || this.mode === "dev") {
       return { mode: "skipped", reason: "dev_mode" };
     }
@@ -1690,11 +2296,11 @@ class RuntimeManager extends EventEmitter {
       }
     }
     if (this.isDownloadActive()) {
-      const prep = await this.downloadAndPrepareUpdate({ force });
+      const prep = await this.downloadAndPrepareUpdate({ force, forceFull });
       if (prep?.cancelled) {
         return { mode: "cancelled", prep };
       }
-      return { mode: "full", prep };
+      return { mode: prep?.updateMode || "full", prep };
     }
     if (!this.updateInfo.hasUpdate || !this.updateInfo.latestVersion) {
       await this.checkForUpdates({ silent, force });
@@ -1715,11 +2321,11 @@ class RuntimeManager extends EventEmitter {
       }
     }
     try {
-      const prep = await this.downloadAndPrepareUpdate({ force });
+      const prep = await this.downloadAndPrepareUpdate({ force, forceFull });
       if (prep?.cancelled) {
         return { mode: "cancelled", prep };
       }
-      return { mode: "full", prep };
+      return { mode: prep?.updateMode || "full", prep };
     } catch (err) {
       if (silent && !force && this.updateInfo.latestVersion) {
         recordUpdateApplyFailure(
@@ -1732,7 +2338,130 @@ class RuntimeManager extends EventEmitter {
     }
   }
 
-  downloadAndPrepareUpdate({ force = false } = {}) {
+  async _finalizePreparedArchive({
+    useHotDelta = false,
+    activeUpdateMode = "full",
+    ext = "",
+    destPath = "",
+    verifiedPath = "",
+    rawUrl = "",
+    bytes = 0,
+    actualSha = "",
+    knownTotal = 0,
+    reused = false,
+    attempts = 0,
+    sessionAbortCtrl = null,
+    isSessionActive = () => true,
+    updateSessionInfo = () => false,
+  }) {
+    let stagedAppBundlePath = "";
+    let stagedWinDirPath = "";
+    let stagedExePath = "";
+    let stagedAppDirPath = "";
+    try {
+      fs.writeFileSync(
+        verifiedPath,
+        JSON.stringify({
+          version: this.updateInfo.latestVersion || "",
+          url: rawUrl,
+          bytes,
+          sha256: actualSha,
+          expectedShaVerified: true,
+          verifiedAt: new Date().toISOString(),
+        }),
+        "utf8"
+      );
+    } catch {}
+    if (useHotDelta && ext === ".zip" && this.enableAppDeltaPrestage) {
+      stagedAppDirPath = await this.ensureAppDeltaPrestaged({
+        zipPath: destPath,
+        verifiedPath,
+        version: this.updateInfo.latestVersion || "",
+        url: rawUrl,
+        bytes,
+        sha256: actualSha,
+        signal: sessionAbortCtrl?.signal || null,
+      });
+      if (!isSessionActive()) {
+        safeRemoveDirSync(this.resolveAppDeltaStageDir(this.updateInfo.latestVersion || ""));
+        return { ok: false, cancelled: true };
+      }
+    } else if (this.enableMacPrestage && ext === ".zip") {
+      stagedAppBundlePath = await this.ensureMacPrestagedApp({
+        zipPath: destPath,
+        verifiedPath,
+        version: this.updateInfo.latestVersion || "",
+        url: rawUrl,
+        bytes,
+        sha256: actualSha,
+        signal: sessionAbortCtrl?.signal || null,
+      });
+      if (!isSessionActive()) {
+        safeRemoveDirSync(this.macUpdateStageDir);
+        return { ok: false, cancelled: true };
+      }
+    } else if (this.enableWinPrestage && ext === ".zip") {
+      const winStaged = await this.ensureWinPrestagedDir({
+        zipPath: destPath,
+        verifiedPath,
+        version: this.updateInfo.latestVersion || "",
+        url: rawUrl,
+        bytes,
+        sha256: actualSha,
+        signal: sessionAbortCtrl?.signal || null,
+      });
+      stagedWinDirPath = winStaged.stagedRoot || "";
+      stagedExePath = winStaged.stagedExePath || "";
+      if (!isSessionActive()) {
+        safeRemoveDirSync(this.resolveWinFullStageDir(this.updateInfo.latestVersion || ""));
+        return { ok: false, cancelled: true };
+      }
+    }
+    const readyAt = this.updateInfo.readySinceAt || new Date().toISOString();
+    const effectiveTotal = knownTotal > 0 ? knownTotal : bytes;
+    if (
+      !updateSessionInfo({
+        updateMode: activeUpdateMode,
+        updateType: activeUpdateMode === "hot" ? "hot" : "full",
+        expectedBytes: effectiveTotal,
+        readyToApply: true,
+        readySinceAt: readyAt,
+        stagedInstallerPath: destPath,
+        stagedAppBundlePath,
+        stagedWinDirPath,
+        stagedExePath,
+        stagedAppDirPath,
+        verifiedSha256: actualSha,
+        downloading: false,
+        verifying: false,
+        retrying: false,
+        downloadProgress: 100,
+        downloadedBytes: bytes,
+        totalBytes: effectiveTotal,
+        error: "",
+      })
+    ) {
+      return { ok: false, cancelled: true };
+    }
+    this.saveCachedUpdateState();
+    this.emitState();
+    return {
+      ok: true,
+      updateMode: activeUpdateMode,
+      installerPath: destPath,
+      stagedAppBundlePath,
+      stagedWinDirPath,
+      stagedExePath,
+      stagedAppDirPath,
+      ext,
+      ...(reused ? { reused: true } : {}),
+      bytes,
+      sha256: actualSha,
+      ...(attempts ? { attempts } : {}),
+    };
+  }
+
+  downloadAndPrepareUpdate({ force = false, forceFull = false } = {}) {
     if (this._downloadInFlight) {
       return this._downloadInFlight;
     }
@@ -1756,6 +2485,7 @@ class RuntimeManager extends EventEmitter {
     let settled = null;
     run = this._runDownloadAndPrepareUpdate({
       force,
+      forceFull,
       sessionId,
       sessionAbortCtrl,
       prevSettled,
@@ -1781,6 +2511,7 @@ class RuntimeManager extends EventEmitter {
 
   async _runDownloadAndPrepareUpdate({
     force = false,
+    forceFull = false,
     sessionId = 0,
     sessionAbortCtrl = new AbortController(),
     prevSettled = null,
@@ -1831,14 +2562,16 @@ class RuntimeManager extends EventEmitter {
     if (this.updateInfo.killSwitch) {
       throw new Error("远程更新通道已临时暂停（killSwitch）");
     }
-    const rawUrl = String(this.updateInfo.downloadUrl || "").trim();
+    const useHotDelta = Boolean(!forceFull && this.updateInfo.updateMode === "hot" && this.updateInfo.appDeltaUrl);
+    const activeUpdateMode = useHotDelta ? "hot" : "full";
+    const rawUrl = String((useHotDelta ? this.updateInfo.appDeltaUrl : this.updateInfo.downloadUrl) || "").trim();
     const trustedHostRe = this.getTrustedReleaseHostRegex();
     if (!rawUrl || !trustedHostRe.test(rawUrl)) {
       throw new Error("未获取到直连安装包地址，请在浏览器打开下载页");
     }
     const parsed = new URL(rawUrl);
     const baseName =
-      path.basename(parsed.pathname) || `LocalMCP-${this.updateInfo.latestVersion || "latest"}-setup.exe`;
+      path.basename(parsed.pathname) || `LocalMCP-${this.updateInfo.latestVersion || "latest"}-win-x64-portable.zip`;
     const ext = path.extname(baseName).toLowerCase();
     if (![".exe", ".dmg", ".zip", ".msi"].includes(ext)) {
       throw new Error("当前更新链接为网页地址，请在浏览器打开下载");
@@ -1853,9 +2586,6 @@ class RuntimeManager extends EventEmitter {
     } else if (process.platform === "win32") {
       if (this.mode === "portable" && ext !== ".zip") {
         throw new Error("便携版仅支持 portable ZIP 更新包，已拒绝下载安装版");
-      }
-      if (this.mode === "installed" && ext === ".zip") {
-        throw new Error("安装版仅支持 MSI/EXE 安装包，已拒绝下载便携 ZIP");
       }
     }
 
@@ -1955,41 +2685,21 @@ class RuntimeManager extends EventEmitter {
         } else {
           fs.rmSync(partPath, { force: true });
           fs.rmSync(metaPath, { force: true });
-          try {
-            fs.writeFileSync(
-              verifiedPath,
-              JSON.stringify({
-                version: this.updateInfo.latestVersion || "",
-                url: rawUrl,
-                bytes: destSize,
-                sha256: actualSha,
-                expectedShaVerified: true,
-                verifiedAt: new Date().toISOString(),
-              }),
-              "utf8"
-            );
-          } catch {}
-          if (
-            !updateSessionInfo({
-              updateMode: "full",
-              expectedBytes: knownTotal,
-              readyToApply: true,
-              stagedInstallerPath: destPath,
-              verifiedSha256: actualSha,
-              downloading: false,
-              verifying: false,
-              retrying: false,
-              downloadProgress: 100,
-              downloadedBytes: destSize,
-              totalBytes: knownTotal,
-              error: "",
-            })
-          ) {
-            return { ok: false, cancelled: true };
-          }
-          this.saveCachedUpdateState();
-          this.emitState();
-          return { ok: true, installerPath: destPath, ext, reused: true, bytes: destSize, sha256: actualSha };
+          return await this._finalizePreparedArchive({
+            useHotDelta,
+            activeUpdateMode,
+            ext,
+            destPath,
+            verifiedPath,
+            rawUrl,
+            bytes: destSize,
+            actualSha,
+            knownTotal,
+            reused: true,
+            sessionAbortCtrl,
+            isSessionActive,
+            updateSessionInfo,
+          });
         }
       }
     }
@@ -2011,7 +2721,7 @@ class RuntimeManager extends EventEmitter {
 
     if (
       !updateSessionInfo({
-        updateMode: "full",
+        updateMode: activeUpdateMode,
         expectedBytes: initialTotal,
         downloading: true,
         retrying: false,
@@ -2145,7 +2855,7 @@ class RuntimeManager extends EventEmitter {
           const startPct = knownTotal > 0 ? Math.min(99, Math.floor((received / knownTotal) * 100)) : 0;
           if (
             !updateSessionInfo({
-              updateMode: "full",
+              updateMode: activeUpdateMode,
               expectedBytes: knownTotal || this.updateInfo.expectedBytes,
               downloading: true,
               retrying: false,
@@ -2235,7 +2945,7 @@ class RuntimeManager extends EventEmitter {
                     lastEmitAt = now;
                     if (
                       updateSessionInfo({
-                        updateMode: "full",
+                        updateMode: activeUpdateMode,
                         ...(knownTotal > 0 ? { expectedBytes: knownTotal } : {}),
                         downloading: true,
                         retrying: false,
@@ -2362,52 +3072,44 @@ class RuntimeManager extends EventEmitter {
         );
       }
 
-      try {
-        fs.writeFileSync(
-          verifiedPath,
-          JSON.stringify({
-            version: this.updateInfo.latestVersion || "",
-            url: rawUrl,
-            bytes: finalSize,
-            sha256: actualSha,
-            expectedShaVerified: true,
-            verifiedAt: new Date().toISOString(),
-          }),
-          "utf8"
-        );
-      } catch {}
-
-      if (
-        !updateSessionInfo({
-          readyToApply: true,
-          stagedInstallerPath: destPath,
-          verifiedSha256: actualSha,
-          downloading: false,
-          verifying: false,
-          retrying: false,
-          downloadProgress: 100,
-          downloadedBytes: finalSize,
-          totalBytes: finalSize,
-          error: "",
-        })
-      ) {
-        return { ok: false, cancelled: true };
-      }
-      this.saveCachedUpdateState();
-      this.emitState();
-      return { ok: true, installerPath: destPath, ext, bytes: finalSize, sha256: actualSha, attempts: attemptsUsed };
+      return await this._finalizePreparedArchive({
+        useHotDelta,
+        activeUpdateMode,
+        ext,
+        destPath,
+        verifiedPath,
+        rawUrl,
+        bytes: finalSize,
+        actualSha,
+        knownTotal: finalSize,
+        attempts: attemptsUsed,
+        sessionAbortCtrl,
+        isSessionActive,
+        updateSessionInfo,
+      });
     } catch (err) {
       if (!isSessionActive()) {
+        safeRemoveDirSync(this.macUpdateStageDir);
         return { ok: false, cancelled: true };
       }
       const msg = err instanceof Error ? err.message : String(err);
+      this.writeAppLog("error", `Update prepare/verify failed: ${msg}`);
+      if (fs.existsSync(verifiedPath)) {
+        fs.rmSync(verifiedPath, { force: true });
+      }
+      safeRemoveDirSync(this.macUpdateStageDir);
       if (
         updateSessionInfo({
           readyToApply: false,
+          readySinceAt: "",
+          stagedAppBundlePath: "",
+          stagedWinDirPath: "",
+          stagedExePath: "",
+          stagedAppDirPath: "",
           downloading: false,
           verifying: false,
           retrying: false,
-          error: `下载失败: ${msg}`,
+          error: `下载或预检失败: ${msg}`,
         })
       ) {
         this.saveCachedUpdateState();
@@ -2589,6 +3291,10 @@ class RuntimeManager extends EventEmitter {
       frpCustomDomain: "",
       frpSubdomain: "",
       frpPublicUrl: "",
+      tailscaleEnabled: false,
+      tailscaleHostname: "",
+      tailscaleAuthKey: "",
+      tailscaleLastFqdn: "",
       autoConnect: false,
       autoUpdate: true,
       updatePolicy: DEFAULT_UPDATE_POLICY,
@@ -2725,6 +3431,91 @@ class RuntimeManager extends EventEmitter {
     return crypto.randomUUID();
   }
 
+  readCachedDeviceIdSync() {
+    try {
+      const p = path.join(this.artifactDir, "device-id.json");
+      if (!fs.existsSync(p)) return "";
+      const parsed = JSON.parse(fs.readFileSync(p, "utf8"));
+      return String(parsed?.deviceId || "").trim();
+    } catch {
+      return "";
+    }
+  }
+
+  getDefaultTsfunnelHostname() {
+    const devId = this._deviceId || this.readCachedDeviceIdSync();
+    return buildDefaultTsfunnelHostname({ deviceId: devId, hostname: os.hostname() });
+  }
+
+  getEffectiveTsfunnelHostname() {
+    const fallback = this.getDefaultTsfunnelHostname();
+    const custom = String(this.settings?.tailscaleHostname || "").trim();
+    return custom ? sanitizeHostnameLabel(custom, fallback) : fallback;
+  }
+
+  getTsfunnelEnv() {
+    return this.tsfunnelBinOverride
+      ? { ...process.env, LOCAL_MCP_TSFUNNEL_BIN: this.tsfunnelBinOverride }
+      : process.env;
+  }
+
+  getTailscaleFunnelStatus() {
+    const tsStatus = getTsfunnelStatus({
+      binDir: this.binDir,
+      dataDir: this.dataDir,
+      homedir: this.homedir,
+      stateDir: this.tsfunnelStateDir,
+      env: this.getTsfunnelEnv(),
+    });
+    const fqdn = String(this.tailscaleState?.fqdn || this.settings?.tailscaleLastFqdn || "").trim();
+    return {
+      installed: Boolean(tsStatus.installed),
+      binarySource: tsStatus.source || "",
+      binaryPath: tsStatus.path || "",
+      managedPath: tsStatus.managedPath || "",
+      managedInstalled: Boolean(tsStatus.managedInstalled),
+      sizeBytes: tsStatus.sizeBytes || 0,
+      enabled: Boolean(this.settings?.tailscaleEnabled),
+      authorized: Boolean(tsStatus.stateExists || this.settings?.tailscaleLastFqdn),
+      stateExists: Boolean(tsStatus.stateExists),
+      stateDir: tsStatus.stateDir,
+      hostname: this.getEffectiveTsfunnelHostname(),
+      defaultHostname: this.getDefaultTsfunnelHostname(),
+      fqdn,
+      publicOrigin: fqdn ? `https://${fqdn}` : "",
+      tailscaleIPs: Array.isArray(this.tailscaleState?.tailscaleIPs)
+        ? [...this.tailscaleState.tailscaleIPs]
+        : [],
+      downloading: Boolean(this.tailscaleDownloadState?.downloading),
+      downloadProgress: Number(this.tailscaleDownloadState?.progress) || 0,
+      downloadedBytes: Number(this.tailscaleDownloadState?.downloadedBytes) || 0,
+      totalBytes: Number(this.tailscaleDownloadState?.totalBytes) || 0,
+      downloadStage: this.tailscaleDownloadState?.stage || "",
+      downloadMessage: this.tailscaleDownloadState?.message || "",
+      downloadError: this.tailscaleDownloadState?.error || "",
+      step: this.tailscaleState?.step || "idle",
+      authUrl: this.tailscaleState?.authUrl || "",
+      httpsAdminUrl: TSFUNNEL_ADMIN_URLS.dns,
+      funnelAdminUrl: TSFUNNEL_ADMIN_URLS.funnel,
+      machinesAdminUrl: TSFUNNEL_ADMIN_URLS.machines,
+      errorCode: this.tailscaleState?.errorCode || "",
+      errorMessage: this.tailscaleState?.errorMessage || "",
+      probeAttempt: Number(this.tailscaleState?.probeAttempt) || 0,
+      lastProbeAt: this.tailscaleState?.lastProbeAt || "",
+      guidanceActive: Boolean(this.tailscaleState?.guidanceActive),
+      coldStartNote: Boolean(this.tailscaleState?.coldStartNote),
+    };
+  }
+
+  isTailscaleFunnelAutoReady() {
+    const status = this.getTailscaleFunnelStatus();
+    return Boolean(
+      this.settings?.tailscaleEnabled &&
+        status.installed &&
+        (status.stateExists || String(this.settings?.tailscaleAuthKey || process.env.TS_AUTHKEY || "").trim())
+    );
+  }
+
   getDefaultDeviceName() {
     const rawHost = String(os.hostname() || "")
       .trim()
@@ -2800,6 +3591,9 @@ class RuntimeManager extends EventEmitter {
       "frpUser",
       "frpCustomDomain",
       "frpSubdomain",
+      "tailscaleHostname",
+      "tailscaleAuthKey",
+      "tailscaleLastFqdn",
     ]) {
       if (has(key) && diskObj[key] !== undefined && diskObj[key] !== null) {
         next[key] = String(diskObj[key]).trim();
@@ -2859,6 +3653,7 @@ class RuntimeManager extends EventEmitter {
       next.defaultShell = normalizeDefaultShell(diskObj.defaultShell);
     }
     for (const boolKey of [
+      "tailscaleEnabled",
       "autoConnect",
       "autoUpdate",
       "notifyAgentOnUpdate",
@@ -3094,6 +3889,19 @@ class RuntimeManager extends EventEmitter {
     }
     if (rest.notifyAgentOnUpdate !== undefined) {
       rest.notifyAgentOnUpdate = Boolean(rest.notifyAgentOnUpdate);
+    }
+    if (rest.tailscaleEnabled !== undefined) {
+      rest.tailscaleEnabled = Boolean(rest.tailscaleEnabled);
+    }
+    if (rest.tailscaleHostname !== undefined) {
+      const cleanTsHost = String(rest.tailscaleHostname || "").trim();
+      rest.tailscaleHostname = cleanTsHost ? sanitizeHostnameLabel(cleanTsHost, "") : "";
+    }
+    if (rest.tailscaleAuthKey !== undefined) {
+      rest.tailscaleAuthKey = String(rest.tailscaleAuthKey || "").trim();
+    }
+    if (rest.tailscaleLastFqdn !== undefined) {
+      rest.tailscaleLastFqdn = String(rest.tailscaleLastFqdn || "").trim();
     }
 
     const prevPolicy = normalizeUpdatePolicy(this.settings.updatePolicy, this.settings.autoUpdate);
@@ -3396,11 +4204,15 @@ class RuntimeManager extends EventEmitter {
     };
   }
 
+  isSessionLocalMode() {
+    return this.settings.connectionMode === "local" || Boolean(this.sessionForcedLocal);
+  }
+
   getConnectorUrl({ masked = false } = {}) {
     if (this.phase !== "connected" || !this.publicOrigin || !this.sessionSecret) {
       return "";
     }
-    if (this.settings.connectionMode === "local") return this.publicOrigin + "/mcp";
+    if (this.isSessionLocalMode()) return this.publicOrigin + "/mcp";
     const key = masked ? "••••••••" : this.sessionSecret;
     return `${this.publicOrigin}/mcp?secret-key=${key}`;
   }
@@ -3409,7 +4221,7 @@ class RuntimeManager extends EventEmitter {
     if (this.phase !== "connected" || !this.publicOrigin || !this.sessionSecret) {
       return "";
     }
-    if (this.settings.connectionMode === "local") return `${this.publicOrigin}/remote/chat`;
+    if (this.isSessionLocalMode()) return `${this.publicOrigin}/remote/chat`;
     const key = masked ? "••••••••" : encodeURIComponent(this.sessionSecret);
     return `${this.publicOrigin}/remote/chat#k=${key}`;
   }
@@ -3502,6 +4314,11 @@ class RuntimeManager extends EventEmitter {
       arch: process.arch,
       mode: this.mode,
       dataDir: this.dataDir,
+      instanceId: this.instanceId,
+      isIsolatedInstance: this.isIsolatedInstance,
+      deviceId: this._deviceId || "",
+      effectiveLocalMode: this.isSessionLocalMode(),
+      tunnelConflict: this.tunnelConflictNotice || null,
       phase: this.phase,
       phaseDetail: this.phaseDetail,
       errorMessage: this.errorMessage,
@@ -3596,6 +4413,11 @@ class RuntimeManager extends EventEmitter {
         frpPublicUrl: this.settings.frpPublicUrl || "",
         frpConfigured: isFrpConfigReady(this.settings),
         frpBinaryReady: Boolean(resolveFrpcBinary({ binDir: this.binDir, dataDir: this.dataDir })),
+        tailscaleEnabled: Boolean(this.settings.tailscaleEnabled),
+        tailscaleHostname: this.settings.tailscaleHostname || "",
+        tailscaleAuthKey: this.settings.tailscaleAuthKey || "",
+        tailscaleDefaultHostname: this.getDefaultTsfunnelHostname(),
+        tailscaleLastFqdn: this.settings.tailscaleLastFqdn || "",
         autoConnect: Boolean(this.settings.autoConnect),
         autoUpdate: unified.autoUpdate,
         updatePolicy: unified.policy,
@@ -3614,6 +4436,7 @@ class RuntimeManager extends EventEmitter {
         trayLightweightNotified: Boolean(this.settings.trayLightweightNotified),
         customSecretKey: this.settings.persistedSecretKey || "",
       },
+      tailscaleFunnel: this.getTailscaleFunnelStatus(),
     };
   }
 
@@ -3627,6 +4450,16 @@ class RuntimeManager extends EventEmitter {
     if (!this._uiCopyMod) {
       this._uiCopyMod = await this.importAppModule("src", "ui", "copy.js").catch(() => null);
     }
+    try {
+      const devMod = await this.importAppModule("src", "core", "device-id.js");
+      const devRes = devMod?.resolveOrCreateDeviceId?.({
+        artifactDir: this.artifactDir,
+        instanceId: this.instanceId,
+      });
+      if (devRes?.deviceId) {
+        this._deviceId = String(devRes.deviceId).trim();
+      }
+    } catch {}
     const nextLaunchCount = (Number(this.settings.launchCount) || 0) + 1;
     this.saveSettings({
       launchCount: nextLaunchCount,
@@ -3649,50 +4482,29 @@ class RuntimeManager extends EventEmitter {
   }
 
   async isPortBindable(port, host = "127.0.0.1") {
-    return await new Promise((resolve) => {
-      const srv = net.createServer();
-      srv.unref?.();
-      srv.once("error", (err) => {
-        resolve({ ok: false, code: err?.code || "ERR" });
-      });
-      srv.listen(port, host, () => {
-        srv.close(() => resolve({ ok: true }));
-      });
+    return await inspectPortConflict({
+      port,
+      host,
+      coordDir: this.coordDir,
+      selfPid: process.pid,
+      selfDataDir: this.dataDir,
+      extraPidFiles: [path.join(this.homedir, ".local-mcp", "cli.pid.json")],
     });
   }
 
   async pickFreePort({ min = STICKY_PORT_MIN, max = STICKY_PORT_MAX, excludePort = null } = {}) {
-    const span = max - min + 1;
-    const seen = new Set();
-    for (let i = 0; i < 48; i += 1) {
-      const candidate = min + crypto.randomInt(0, span);
-      if (seen.has(candidate) || isExcludedStickyPort(candidate) || candidate === excludePort) {
-        continue;
-      }
-      seen.add(candidate);
-      const probe = await this.isPortBindable(candidate, "127.0.0.1");
-      if (probe.ok) {
-        return candidate;
-      }
-    }
-    for (let candidate = min; candidate <= max; candidate += 1) {
-      if (seen.has(candidate) || isExcludedStickyPort(candidate) || candidate === excludePort) {
-        continue;
-      }
-      const probe = await this.isPortBindable(candidate, "127.0.0.1");
-      if (probe.ok) {
-        return candidate;
-      }
-    }
-    return await new Promise((resolve, reject) => {
-      const srv = net.createServer();
-      srv.once("error", reject);
-      srv.listen(0, "127.0.0.1", () => {
-        const addr = srv.address();
-        const port = typeof addr === "object" && addr ? addr.port : 28795;
-        srv.close(() => resolve(port));
-      });
+    const res = await pickAvailablePort({
+      preferredPort: null,
+      excludePorts: excludePort ? [excludePort] : [],
+      min,
+      max,
+      host: "127.0.0.1",
+      coordDir: this.coordDir,
+      selfPid: process.pid,
+      selfDataDir: this.dataDir,
+      extraPidFiles: [path.join(this.homedir, ".local-mcp", "cli.pid.json")],
     });
+    return res.port;
   }
 
   async resolveStickyLocalPort() {
@@ -3705,14 +4517,20 @@ class RuntimeManager extends EventEmitter {
       const nextPort = await this.pickFreePort({ excludePort: previousPort });
       this.saveSettings({ preferredLocalPort: nextPort });
       if (probe.code === "EADDRINUSE" || probe.code === "EACCES") {
+        const ownerTag =
+          probe.ownerKind === "localmcp-instance"
+            ? `active LocalMCP instance (pid=${probe.ownerInfo?.pid || "?"}, mode=${probe.ownerInfo?.mode || "?"})`
+            : "external process";
         this.writeAppLog(
           "warn",
-          `Preferred local port ${previousPort} unavailable (${probe.code}); switched to ${nextPort}`
+          `Preferred local port ${previousPort} occupied by ${ownerTag} (${probe.code}); switched to ${nextPort}`
         );
         this.emit("local-port-changed", {
           previousPort,
           nextPort,
           reason: probe.code,
+          ownerKind: probe.ownerKind || "external",
+          ownerInfo: probe.ownerInfo || null,
         });
       }
       return nextPort;
@@ -3725,9 +4543,10 @@ class RuntimeManager extends EventEmitter {
 
   writeSessionEnvFile(port, secret, options = {}) {
     const p = this.settings.permissions;
+    const effectiveLocal = this.isSessionLocalMode();
     const tunnelMode = String(
       options.tunnelMode ||
-        (this.settings.connectionMode === "local"
+        (effectiveLocal
           ? "local"
           : this.activeProvider ||
             (this.settings.tunnelProvider && this.settings.tunnelProvider !== "auto"
@@ -3737,13 +4556,14 @@ class RuntimeManager extends EventEmitter {
     const frpProxyType = String(this.settings.frpProxyType || "http").trim().toLowerCase() || "http";
     const publicMcpUrl = String(
       options.publicMcpUrl ??
-        (this.settings.connectionMode !== "local" && this.publicOrigin ? `${this.publicOrigin}/mcp` : "")
+        (!effectiveLocal && this.publicOrigin ? `${this.publicOrigin}/mcp` : "")
     ).trim();
     const lines = [
       `PORT=${port}`,
       "HOST=127.0.0.1",
       "MCP_PATH=/mcp",
-      "CONNECTION_MODE=" + this.settings.connectionMode,
+      "CONNECTION_MODE=" + (effectiveLocal ? "local" : this.settings.connectionMode),
+      ...(this.instanceId ? [`LOCALMCP_INSTANCE_ID=${this.instanceId}`] : []),
       `PRIMARY_SKILL_DIR=${JSON.stringify(this.settings.primarySkillDir || "")}`,
       `DISABLED_SKILLS=${JSON.stringify((this.settings.disabledSkills || []).join(","))}`,
       `PINNED_SKILLS=${JSON.stringify((this.settings.pinnedSkills || []).join(","))}`,
@@ -3794,6 +4614,8 @@ class RuntimeManager extends EventEmitter {
     this.stopTunnelWatchdog();
     this.reconnectAttempt = 0;
     this.reconnectWaitSec = 0;
+    this.tunnelConflictNotice = null;
+    this.sessionForcedLocal = false;
     this.generation += 1;
     const gen = this.generation;
     this.phase = "connecting";
@@ -3807,7 +4629,7 @@ class RuntimeManager extends EventEmitter {
     this.emitState();
 
     try {
-      const port = await this.resolveStickyLocalPort();
+      let port = await this.resolveStickyLocalPort();
       const secret = this.settings.rotateKeyEachSession
         ? this.generateShortSecret()
         : this.settings.persistedSecretKey && this.settings.persistedSecretKey.length >= 8
@@ -3821,8 +4643,48 @@ class RuntimeManager extends EventEmitter {
       await fsp.writeFile(this.serverLogPath, "", "utf8").catch(() => {});
       await fsp.writeFile(this.tunnelLogPath, "", "utf8").catch(() => {});
 
-      await this.spawnBackend(gen, port);
+      for (let bindTry = 0; bindTry < 4; bindTry += 1) {
+        try {
+          await this.spawnBackend(gen, port);
+          break;
+        } catch (bindErr) {
+          const errMsg = String(bindErr?.message || "");
+          if (!/EADDRINUSE/i.test(errMsg) || bindTry === 3 || this.generation !== gen || this.disposed) {
+            throw bindErr;
+          }
+          const conflict = await inspectPortConflict({
+            port,
+            host: "127.0.0.1",
+            coordDir: this.coordDir,
+            selfPid: process.pid,
+            selfDataDir: this.dataDir,
+          }).catch(() => ({ ownerKind: "external", ownerInfo: null }));
+          const nextPort = await this.pickFreePort({ excludePort: port });
+          this.saveSettings({ preferredLocalPort: nextPort });
+          this.emit("local-port-changed", {
+            previousPort: port,
+            nextPort,
+            reason: "EADDRINUSE",
+            ownerKind: conflict?.ownerKind || "external",
+            ownerInfo: conflict?.ownerInfo || null,
+          });
+          port = nextPort;
+          this.sessionPort = port;
+          this.writeSessionEnvFile(port, secret);
+        }
+      }
       if (this.generation !== gen) return this.getSnapshot();
+      registerActiveInstancePort({
+        coordDir: this.coordDir,
+        instanceKey: this.dataDir,
+        pid: process.pid,
+        backendPid: this.backendChild?.pid || 0,
+        mode: "desktop",
+        instanceId: this.instanceId,
+        deviceId: this._deviceId || "",
+        dataDir: this.dataDir,
+        port,
+      });
       this.ensureBackendSse(port, secret);
 
       const provider = this.settings.tunnelProvider || "auto";
@@ -3837,18 +4699,43 @@ class RuntimeManager extends EventEmitter {
 
       this.publicOrigin = origin;
       this.writeSessionEnvFile(port, secret, {
-        tunnelMode: this.settings.connectionMode === "local" ? "local" : this.activeProvider || "cloudflare_quick",
-        publicMcpUrl: this.settings.connectionMode === "local" || !origin ? "" : `${origin}/mcp`,
+        tunnelMode: this.isSessionLocalMode() ? "local" : this.activeProvider || "cloudflare_quick",
+        publicMcpUrl: this.isSessionLocalMode() || !origin ? "" : `${origin}/mcp`,
+      });
+      registerActiveInstancePort({
+        coordDir: this.coordDir,
+        instanceKey: this.dataDir,
+        pid: process.pid,
+        backendPid: this.backendChild?.pid || 0,
+        mode: "desktop",
+        instanceId: this.instanceId,
+        deviceId: this._deviceId || "",
+        dataDir: this.dataDir,
+        port,
+        publicOrigin: this.isSessionLocalMode() ? "" : origin,
+        provider: this.isSessionLocalMode() ? "local" : this.activeProvider || "",
       });
       await this.notifyBackendReload(port, secret);
       this.phase = "connected";
       this.phaseDetail = "";
       this.connectedAt = new Date().toISOString();
+      if (this.activeProvider === "tailscale_funnel") {
+        this.tailscaleState = {
+          ...this.tailscaleState,
+          step: "ready",
+          authUrl: "",
+          errorCode: "",
+          errorMessage: "",
+          guidanceActive: false,
+        };
+      } else {
+        this.resetTailscaleStateForUi();
+      }
       if (!this.settings.everConnected) {
         this.saveSettings({ everConnected: true });
       }
       this.ensureBackendSse(port, secret);
-      if (this.settings.connectionMode !== "local") {
+      if (!this.isSessionLocalMode()) {
         this.startTunnelWatchdog(gen);
       }
       this.writeAppLog("info", `Session ready on ${origin} (${this.activeProvider})`);
@@ -3858,6 +4745,7 @@ class RuntimeManager extends EventEmitter {
       if (this.generation === gen) {
         const msg = err instanceof Error ? err.message : String(err);
         await this.cleanupChildrenOnly();
+        this.resetTailscaleStateForUi();
         this.phase = "error";
         this.phaseDetail = "";
         this.errorMessage = msg;
@@ -3891,11 +4779,14 @@ class RuntimeManager extends EventEmitter {
     this.connectedAt = null;
     this.publicOrigin = "";
     this.activeProvider = "";
+    this.tunnelConflictNotice = null;
+    this.sessionForcedLocal = false;
     this.sessionPort = null;
     this.sessionSecret = "";
     this.tunnelWatchdogLastCheckAt = 0;
     this.tunnelWatchdogLastReason = "";
     this.tunnelWatchdogLastResult = "";
+    this.resetTailscaleStateForUi();
     this.writeAppLog("info", "Quick tunnel session stopped");
     this.emitState();
     return this.getSnapshot();
@@ -3958,7 +4849,7 @@ class RuntimeManager extends EventEmitter {
           "if (-not $cfg) { exit 0 }",
           "$cfgSlash = $cfg.Replace('\\', '/')",
           "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {",
-          "  $_.CommandLine -and $_.Name -match '^(cloudflared|frpc|node|electron)(\\.exe)?$' -and (",
+          "  $_.CommandLine -and $_.Name -match '^(cloudflared|frpc|localmcp-tsfunnel|node|electron)(\\.exe)?$' -and (",
           "    $_.CommandLine.IndexOf($cfg, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or",
           "    $_.CommandLine.IndexOf($cfgSlash, [StringComparison]::OrdinalIgnoreCase) -ge 0",
           "  )",
@@ -3984,6 +4875,7 @@ class RuntimeManager extends EventEmitter {
       try {
         const { stdout } = await execFileAsync("ps", ["-A", "-o", "pid=,args="], {
           timeout: 4000,
+          windowsHide: true,
         });
         for (const rawLine of String(stdout || "").split(/\r?\n/)) {
           const line = rawLine.trim();
@@ -3996,7 +4888,7 @@ class RuntimeManager extends EventEmitter {
             Number.isFinite(pid) &&
             pid > 0 &&
             !excludePids.has(pid) &&
-            /\b(cloudflared|frpc|node|electron)\b/i.test(cmd)
+            /\b(cloudflared|frpc|localmcp-tsfunnel|node|electron)\b/i.test(cmd)
           ) {
             pidsToKill.push(pid);
           }
@@ -4020,12 +4912,18 @@ class RuntimeManager extends EventEmitter {
     this.reconnectAttempt = 0;
     this.reconnectWaitSec = 0;
     this.stopBackendSse();
+    this._wakeTailscaleRecheckWaiters();
     const backend = this.backendChild;
     this.backendChild = null;
     await Promise.all([
       this.killTunnelOnly(),
       this._terminateChildInstance(backend),
     ]);
+    unregisterActiveInstancePort({
+      coordDir: this.coordDir,
+      instanceKey: this.dataDir,
+      pid: process.pid,
+    });
   }
 
   async notifyBackendReload(port, secret) {
@@ -4077,8 +4975,8 @@ class RuntimeManager extends EventEmitter {
     }
     if (this.publicOrigin && this.sessionSecret) {
       this.writeSessionEnvFile(port, this.sessionSecret, {
-        tunnelMode: this.settings.connectionMode === "local" ? "local" : this.activeProvider || "cloudflare_quick",
-        publicMcpUrl: this.settings.connectionMode === "local" ? "" : `${this.publicOrigin}/mcp`,
+        tunnelMode: this.isSessionLocalMode() ? "local" : this.activeProvider || "cloudflare_quick",
+        publicMcpUrl: this.isSessionLocalMode() ? "" : `${this.publicOrigin}/mcp`,
       });
     }
     const useElectronAsNode =
@@ -4091,7 +4989,8 @@ class RuntimeManager extends EventEmitter {
       PORT: String(port),
       HOST: "127.0.0.1",
       MCP_PATH: "/mcp",
-      CONNECTION_MODE: this.settings.connectionMode,
+      CONNECTION_MODE: this.isSessionLocalMode() ? "local" : this.settings.connectionMode,
+      ...(this.instanceId ? { LOCALMCP_INSTANCE_ID: this.instanceId } : {}),
       FRP_PROXY_TYPE: String(this.settings.frpProxyType || "http").trim().toLowerCase() || "http",
       PRIMARY_SKILL_DIR: this.settings.primarySkillDir || "",
       DISABLED_SKILLS: (this.settings.disabledSkills || []).join(","),
@@ -4142,8 +5041,12 @@ class RuntimeManager extends EventEmitter {
       }
     });
 
-    const ready = await this.waitForHttpReady(`http://127.0.0.1:${port}/health`, 8000, gen, child);
+    const ready = await this.waitForHttpReady(`http://127.0.0.1:${port}/health`, 15000, gen, child);
     if (!ready || this.disposed || this.generation !== gen) {
+      const earlyExit =
+        child.exitCode !== null || child.signalCode !== null
+          ? `exit=${child.exitCode ?? child.signalCode}`
+          : "";
       if (this.backendChild === child) {
         this.backendChild = null;
       }
@@ -4157,7 +5060,15 @@ class RuntimeManager extends EventEmitter {
         }
         await Promise.race([exited, new Promise((r) => setTimeout(r, 1000))]);
       }
-      throw new Error(this.disposed || this.generation !== gen ? "本地 MCP 服务启动已取消" : "本地 MCP 服务启动超时");
+      if (this.disposed || this.generation !== gen) {
+        throw new Error("本地 MCP 服务启动已取消");
+      }
+      if (earlyExit) {
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      const tailLine = readLastNonEmptyLogLine(this.serverLogPath);
+      const baseMsg = earlyExit ? `本地 MCP 服务启动前已退出 (${earlyExit})` : "本地 MCP 服务启动超时";
+      throw new Error(tailLine ? `${baseMsg}: ${tailLine}` : baseMsg);
     }
   }
 
@@ -4792,6 +5703,64 @@ class RuntimeManager extends EventEmitter {
     return { found: true, ...parsed, sourceName: path.basename(filePath) };
   }
 
+  releaseActiveTunnelLease() {
+    if (this.activeTunnelLease) {
+      try {
+        this.activeTunnelLease.release();
+      } catch {}
+      this.activeTunnelLease = null;
+    }
+  }
+
+  acquireFixedTunnelLease(provider, params = {}, port = 0) {
+    this.releaseActiveTunnelLease();
+    const meta = buildFixedTunnelResourceKeys({ provider, ...params });
+    if (!meta.keys.length) return null;
+    const res = acquireTunnelLease({
+      coordDir: this.coordDir,
+      provider,
+      displayTarget: meta.displayTarget,
+      keys: meta.keys,
+      owner: {
+        pid: process.pid,
+        instanceId: this.instanceId || "desktop:default",
+        deviceId: this._deviceId || "",
+        dataDir: this.dataDir,
+        port,
+        mode: "desktop",
+      },
+    });
+    if (!res.ok) {
+      throw res.error;
+    }
+    this.activeTunnelLease = res.lease;
+    return res.lease;
+  }
+
+  buildTunnelConflictNotice(conflictErr, downgradedTo) {
+    const provider = String(conflictErr?.provider || "");
+    const displayTarget = String(conflictErr?.displayTarget || provider || "");
+    const holderPid = Number(conflictErr?.conflict?.ownerPid) || 0;
+    const holderInstanceId = String(conflictErr?.conflict?.ownerInstanceId || "");
+    const copy = this.getLocalizedCopy?.() || this._uiCopyMod?.getUiCopy?.(this.settings?.language || "auto");
+    const tpl = copy?.desktop?.tunnelConflictNotice || {
+      bodyQuick: "固定隧道 {target} 正被本机另一实例占用（PID {pid}），已保留原连接并将当前实例切换为独立临时隧道。",
+      bodyLocal: "固定隧道 {target} 正被本机另一实例占用（PID {pid}），已保留原连接并将当前实例安全降级为仅本机模式。",
+    };
+    const rawBody = downgradedTo === "local" ? tpl.bodyLocal : tpl.bodyQuick;
+    const message = String(rawBody || "")
+      .replace(/\{target\}/g, displayTarget)
+      .replace(/\{pid\}/g, String(holderPid || "?"));
+    return {
+      provider,
+      displayTarget,
+      holderPid,
+      holderInstanceId,
+      downgradedTo,
+      message,
+    };
+  }
+
   async killTunnelOnly() {
     const targets = Array.from(
       new Set([...(this.trackedTunnelChildren || []), this.tunnelChild].filter(Boolean))
@@ -4801,12 +5770,16 @@ class RuntimeManager extends EventEmitter {
     if (targets.length > 0) {
       await Promise.all(targets.map((child) => this._terminateChildInstance(child)));
     }
+    this.releaseActiveTunnelLease();
   }
 
   getAutoProviderOrder(tunActive = hasActiveTunInterface()) {
     const order = [];
     if (this.hasCloudflareCert() && String(this.settings.cfAuthHostname || "").trim()) {
       order.push("cloudflare_auth");
+    }
+    if (this.isTailscaleFunnelAutoReady()) {
+      order.push("tailscale_funnel");
     }
     if (isFrpConfigReady(this.settings)) {
       order.push("frp_custom");
@@ -4826,6 +5799,7 @@ class RuntimeManager extends EventEmitter {
       cloudflare_quick: "CF 临时隧道",
       cloudflare_auth: "CF 账号授权",
       frp_custom: "自定义 FRP",
+      tailscale_funnel: "Tailscale Funnel",
     };
     return map[id] || id;
   }
@@ -5045,7 +6019,7 @@ class RuntimeManager extends EventEmitter {
     return this.writeTunnelRuntimeState(next);
   }
 
-  async _connectSingleTunnelProvider(candidate, gen, port, secret, verifyDetail = "正在验证公网端到端握手") {
+  async _connectSingleTunnelProvider(candidate, gen, port, secret, verifyDetail = "正在验证公网端到端握手", providerOptions = {}) {
     const isCf = candidate === "cloudflare_auth" || candidate === "cloudflare_quick" || candidate === "cloudflare";
     const autoProbeMs = Math.max(
       100,
@@ -5067,6 +6041,7 @@ class RuntimeManager extends EventEmitter {
         : undefined;
       try {
         const origin = await this.spawnTunnelByProvider(candidate, gen, port, {
+          ...providerOptions,
           protocol,
           ...(registerTimeoutMs ? { registerTimeoutMs } : {}),
           onChild: (c) => {
@@ -5173,13 +6148,59 @@ class RuntimeManager extends EventEmitter {
   }
 
   async connectAndVerifyTunnel(provider, gen, port, secret) {
+    const handleConflictFallback = async (conflictErr) => {
+      this.writeAppLog("warn", `Fixed tunnel lease conflict: ${conflictErr.message}`);
+      await this.killTunnelOnly();
+      if (this.generation !== gen) return "";
+      if (this.allowQuickFallbackOnConflict) {
+        const cfBin = this.resolveCloudflaredBinary?.() || "";
+        const hasCfBin = Boolean(cfBin && (path.isAbsolute(cfBin) ? fs.existsSync(cfBin) : true));
+        if (hasCfBin) {
+          this.phaseDetail = "固定隧道已被占用 · 正在切换为独立临时隧道";
+          this.emitState();
+          try {
+            const origin = await this._connectSingleTunnelProvider(
+              "cloudflare_quick",
+              gen,
+              port,
+              secret,
+              "正在验证独立临时隧道握手",
+              { fastAutoProbe: true }
+            );
+            this.activeProvider = "cloudflare_quick";
+            const notice = this.buildTunnelConflictNotice(conflictErr, "cloudflare_quick");
+            this.tunnelConflictNotice = notice;
+            this.emit("tunnel-conflict-downgrade", notice);
+            return origin;
+          } catch (qErr) {
+            this.writeAppLog("warn", `Quick tunnel fallback after conflict failed: ${qErr?.message || qErr}`);
+            await this.killTunnelOnly();
+          }
+        }
+      }
+      this.sessionForcedLocal = true;
+      this.activeProvider = "local";
+      const notice = this.buildTunnelConflictNotice(conflictErr, "local");
+      this.tunnelConflictNotice = notice;
+      this.emit("tunnel-conflict-downgrade", notice);
+      return `http://127.0.0.1:${port}`;
+    };
+
     if (provider !== "auto") {
       this.activeProvider = provider;
-      return await this._connectSingleTunnelProvider(provider, gen, port, secret, "正在验证公网端到端握手");
+      try {
+        return await this._connectSingleTunnelProvider(provider, gen, port, secret, "正在验证公网端到端握手");
+      } catch (err) {
+        if (err?.isTunnelLeaseConflict && this.generation === gen) {
+          return await handleConflictFallback(err);
+        }
+        throw err;
+      }
     }
 
     const candidates = this.getAutoProviderOrder();
     let lastError = "";
+    let lastConflictErr = null;
     for (let idx = 0; idx < candidates.length; idx += 1) {
       const candidate = candidates[idx];
       if (this.generation !== gen) {
@@ -5190,19 +6211,42 @@ class RuntimeManager extends EventEmitter {
       this.phaseDetail = `智能路由 · 尝试 ${label} (${idx + 1}/${candidates.length})`;
       this.emitState();
       try {
-        const origin = await this._connectSingleTunnelProvider(candidate, gen, port, secret, `智能路由 · 验证 ${label}`);
+        const origin = await this._connectSingleTunnelProvider(
+          candidate,
+          gen,
+          port,
+          secret,
+          `智能路由 · 验证 ${label}`,
+          candidate === "tailscale_funnel" ? { interactiveGuide: false, warmupTimeoutMs: 25000 } : {}
+        );
         if (this.generation !== gen) {
           await this.killTunnelOnly();
           return "";
         }
         this.activeProvider = candidate;
         this.writeAppLog("info", `Smart route selected ${candidate} -> ${origin}`);
+        if (lastConflictErr) {
+          const notice = this.buildTunnelConflictNotice(lastConflictErr, candidate);
+          this.tunnelConflictNotice = notice;
+          this.emit("tunnel-conflict-downgrade", notice);
+        }
         return origin;
       } catch (err) {
         lastError = err instanceof Error ? err.message : String(err);
+        if (err?.isTunnelLeaseConflict) {
+          lastConflictErr = err;
+        }
         this.writeAppLog("warn", `Smart route candidate ${candidate} failed: ${lastError}`);
         await this.killTunnelOnly();
       }
+    }
+    if (lastConflictErr && this.generation === gen) {
+      this.sessionForcedLocal = true;
+      this.activeProvider = "local";
+      const notice = this.buildTunnelConflictNotice(lastConflictErr, "local");
+      this.tunnelConflictNotice = notice;
+      this.emit("tunnel-conflict-downgrade", notice);
+      return `http://127.0.0.1:${port}`;
     }
     throw new Error(`智能路由全部通道不可用: ${lastError || "请检查网络"}`);
   }
@@ -5214,6 +6258,9 @@ class RuntimeManager extends EventEmitter {
     }
     if (provider === "cloudflare_auth") {
       return await this.spawnCloudflareAuthTunnel(gen, port, options);
+    }
+    if (provider === "tailscale_funnel") {
+      return await this.spawnTailscaleFunnelTunnel(gen, port, options);
     }
     if (provider === "frp_custom") {
       return await this.spawnFrpCustomTunnel(gen, port);
@@ -5235,6 +6282,16 @@ class RuntimeManager extends EventEmitter {
 
     const proxyName = `mcp-local-control-${crypto.randomBytes(2).toString("hex")}`;
     const toml = buildFrpcToml(this.settings, port, proxyName);
+
+    const frpLease = this.acquireFixedTunnelLease("frp_custom", {
+      frpServerAddr: this.settings.frpServerAddr,
+      frpServerPort: this.settings.frpServerPort,
+      frpProxyType: this.settings.frpProxyType,
+      frpRemotePort: this.settings.frpRemotePort,
+      frpCustomDomain: this.settings.frpCustomDomain,
+      frpSubdomain: this.settings.frpSubdomain,
+      frpPublicUrl: publicOrigin,
+    }, port);
 
     const frpcBin = await ensureFrpcBinary({
       binDir: this.binDir,
@@ -5273,6 +6330,7 @@ class RuntimeManager extends EventEmitter {
         windowsHide: true,
       });
       this._registerTunnelChild(child);
+      frpLease?.renew?.({ childPid: child.pid, port });
 
       let lastErrLine = "";
       this.pipeChildLogs("tunnel", gen, child, this.tunnelLogPath, (line) => {
@@ -5321,6 +6379,584 @@ class RuntimeManager extends EventEmitter {
         }
       });
     });
+  }
+
+  _wakeTailscaleRecheckWaiters() {
+    if (!this._tailscaleRecheckWaiters) return;
+    for (const resolveFn of Array.from(this._tailscaleRecheckWaiters)) {
+      this._tailscaleRecheckWaiters.delete(resolveFn);
+      try {
+        resolveFn();
+      } catch {}
+    }
+  }
+
+  resetTailscaleStateForUi() {
+    this._wakeTailscaleRecheckWaiters();
+    this.tailscaleState = {
+      step: "idle",
+      authUrl: "",
+      fqdn: String(this.tailscaleState?.fqdn || this.settings?.tailscaleLastFqdn || "").trim(),
+      tailscaleIPs: Array.isArray(this.tailscaleState?.tailscaleIPs)
+        ? [...this.tailscaleState.tailscaleIPs]
+        : [],
+      errorCode: "",
+      errorMessage: "",
+      probeAttempt: 0,
+      lastProbeAt: "",
+      guidanceActive: false,
+      coldStartNote: Boolean(this.tailscaleState?.coldStartNote),
+    };
+  }
+
+  recheckTailscaleFunnel() {
+    if (this.tailscaleState?.step === "cert_pending") {
+      this.tailscaleState = {
+        ...this.tailscaleState,
+        step: "cert_provisioning",
+        errorCode: "",
+        errorMessage: "",
+      };
+      this.phaseDetail = "正在自动签发 HTTPS 证书，首次约 15–30 秒…";
+    }
+    this._wakeTailscaleRecheckWaiters();
+    this.emitState();
+    return { ok: true, snapshot: this.getSnapshot() };
+  }
+
+  async installTailscaleFunnelExtension(options = {}) {
+    if (this._tailscaleDownloadPromise) {
+      return await this._tailscaleDownloadPromise;
+    }
+    const runInstall = async () => {
+      this.tailscaleDownloadState = {
+        downloading: true,
+        progress: 0,
+        downloadedBytes: 0,
+        totalBytes: 0,
+        stage: "downloading",
+        message: "正在准备下载 Tailscale Funnel 扩展包",
+        error: "",
+      };
+      this.emitState();
+      try {
+        const binPath = await ensureTsfunnelBinary({
+          binDir: this.binDir,
+          dataDir: this.dataDir,
+          env: this.getTsfunnelEnv(),
+          baseUrl: options.baseUrl,
+          downloadUrl: options.downloadUrl,
+          checksumsUrl: options.checksumsUrl,
+          expectedSha256: options.expectedSha256,
+          fetchFn: options.fetchFn,
+          onProgress: (prog = {}) => {
+            this.tailscaleDownloadState = {
+              downloading: prog.stage !== "ready",
+              progress: Number(prog.percent) || 0,
+              downloadedBytes: Number(prog.downloadedBytes) || 0,
+              totalBytes: Number(prog.totalBytes) || 0,
+              stage: String(prog.stage || "downloading"),
+              message: String(prog.message || ""),
+              error: "",
+            };
+            this.emitState();
+          },
+        });
+        this.tailscaleDownloadState = {
+          downloading: false,
+          progress: 100,
+          downloadedBytes: this.tailscaleDownloadState.downloadedBytes,
+          totalBytes: this.tailscaleDownloadState.totalBytes,
+          stage: "ready",
+          message: "Tailscale Funnel 扩展包已就绪",
+          error: "",
+        };
+        this.saveSettings({ tailscaleEnabled: true });
+        this.emitState();
+        return { ok: true, path: binPath, ...this.getTailscaleFunnelStatus(), snapshot: this.getSnapshot() };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.tailscaleDownloadState = {
+          downloading: false,
+          progress: 0,
+          downloadedBytes: 0,
+          totalBytes: 0,
+          stage: "error",
+          message: "",
+          error: msg,
+        };
+        this.emitState();
+        throw err;
+      }
+    };
+
+    const p = runInstall().finally(() => {
+      if (this._tailscaleDownloadPromise === p) {
+        this._tailscaleDownloadPromise = null;
+      }
+    });
+    this._tailscaleDownloadPromise = p;
+    return await p;
+  }
+
+  async removeTailscaleFunnelExtension({ removeState = false } = {}) {
+    if (
+      (this.activeProvider === "tailscale_funnel" || this.settings.tunnelProvider === "tailscale_funnel") &&
+      this.phase !== "idle"
+    ) {
+      await this.stopSession();
+    }
+    const res = removeTsfunnelBinary({
+      dataDir: this.dataDir,
+      removeState: Boolean(removeState),
+      stateDir: this.tsfunnelStateDir,
+    });
+    const patch = { tailscaleEnabled: false };
+    if (this.settings.tunnelProvider === "tailscale_funnel") {
+      patch.tunnelProvider = "auto";
+    }
+    if (removeState) {
+      patch.tailscaleLastFqdn = "";
+    }
+    this.saveSettings(patch);
+    this.resetTailscaleStateForUi();
+    if (removeState) {
+      this.tailscaleState.fqdn = "";
+      this.tailscaleState.tailscaleIPs = [];
+      this.tailscaleState.coldStartNote = false;
+    }
+    this.emitState();
+    return { ...res, ...this.getTailscaleFunnelStatus(), snapshot: this.getSnapshot() };
+  }
+
+  classifyTailscaleWarmupError(err) {
+    const parts = [
+      err?.code,
+      err?.cause?.code,
+      err?.message,
+      err?.cause?.message,
+    ]
+      .filter(Boolean)
+      .map((s) => String(s));
+    const joined = parts.join(" ");
+    if (
+      /\b(ENOTFOUND|EAI_AGAIN|ESERVFAIL|NXDOMAIN)\b/i.test(joined) ||
+      /getaddrinfo|could not resolve|dns/i.test(joined)
+    ) {
+      return "dns_provisioning";
+    }
+    return "cert_provisioning";
+  }
+
+  async warmUpTailscaleFunnelPublicEndpoint(gen, origin, child, options = {}) {
+    const interactiveGuide = options.interactiveGuide !== false;
+    const pollMs = Math.max(10, Number(options.pollIntervalMs) || this.tsfunnelWarmupPollMs || 3000);
+    const initialWindowMs = Math.max(
+      pollMs,
+      Number(options.warmupTimeoutMs) || this.tsfunnelWarmupTimeoutMs || 75000
+    );
+    const probeFn =
+      typeof options.probeFn === "function"
+        ? options.probeFn
+        : typeof this.tsfunnelProbeFn === "function"
+        ? this.tsfunnelProbeFn
+        : async (targetUrl, { signal } = {}) => {
+            const resp = await fetch(targetUrl, {
+              method: "GET",
+              redirect: "manual",
+              signal,
+            });
+            await resp.body?.cancel?.().catch(() => {});
+            return { ok: resp.status >= 200 && resp.status < 300, status: resp.status };
+          };
+
+    const waitNextPollOrRecheck = (delayMs) =>
+      new Promise((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          this._tailscaleRecheckWaiters.delete(finish);
+          resolve();
+        };
+        this._tailscaleRecheckWaiters.add(finish);
+        const timer = setTimeout(finish, delayMs);
+        timer.unref?.();
+      });
+
+    const waitManualRecheck = () =>
+      new Promise((resolve) => {
+        const finish = () => {
+          this._tailscaleRecheckWaiters.delete(finish);
+          resolve();
+        };
+        this._tailscaleRecheckWaiters.add(finish);
+      });
+
+    const isChildDead = () =>
+      !child || child.exitCode !== null || child.signalCode !== null;
+
+    let windowDeadline = Date.now() + initialWindowMs;
+    let attempt = 0;
+
+    while (this.generation === gen && !this.disposed) {
+      if (isChildDead()) {
+        throw new Error("Tailscale Funnel 进程在公网域名预热期间退出");
+      }
+
+      attempt += 1;
+      let probeOk = false;
+      let nextStep = "cert_provisioning";
+      let lastDetail = "";
+
+      try {
+        const res = await probeFn(`${origin}/health`, {
+          signal: AbortSignal.timeout(5000),
+          attempt,
+        });
+        if (res && (res.ok || (Number(res.status) >= 200 && Number(res.status) < 300))) {
+          probeOk = true;
+        } else {
+          lastDetail = res?.status ? `HTTP ${res.status}` : "probe not ready";
+          nextStep = "cert_provisioning";
+        }
+      } catch (err) {
+        lastDetail = err?.cause?.message || err?.message || "probe error";
+        nextStep = this.classifyTailscaleWarmupError(err);
+      }
+
+      if (this.generation !== gen || this.disposed) return false;
+      if (probeOk) {
+        this.tailscaleState = {
+          ...this.tailscaleState,
+          step: "ready",
+          authUrl: "",
+          errorCode: "",
+          errorMessage: "",
+          probeAttempt: attempt,
+          lastProbeAt: new Date().toISOString(),
+          coldStartNote: attempt > 1 || Boolean(this.tailscaleState?.coldStartNote),
+        };
+        this.emitState();
+        return true;
+      }
+
+      if (Date.now() >= windowDeadline) {
+        if (!interactiveGuide) {
+          throw new Error(`Tailscale Funnel 公网域名或 HTTPS 证书尚未就绪 (${lastDetail || nextStep})`);
+        }
+        this.tailscaleState = {
+          ...this.tailscaleState,
+          step: "cert_pending",
+          authUrl: "",
+          errorCode: "cert_pending",
+          errorMessage: lastDetail,
+          probeAttempt: attempt,
+          lastProbeAt: new Date().toISOString(),
+          guidanceActive: true,
+          coldStartNote: true,
+        };
+        this.phaseDetail = "域名/证书仍在生效中";
+        this.emitState();
+        await waitManualRecheck();
+        if (this.generation !== gen || this.disposed) return false;
+        windowDeadline = Date.now() + Math.min(initialWindowMs, 35000);
+        continue;
+      }
+
+      this.tailscaleState = {
+        ...this.tailscaleState,
+        step: nextStep,
+        authUrl: "",
+        errorCode: "",
+        errorMessage: "",
+        probeAttempt: attempt,
+        lastProbeAt: new Date().toISOString(),
+        guidanceActive: Boolean(interactiveGuide),
+        coldStartNote: true,
+      };
+      this.phaseDetail =
+        nextStep === "dns_provisioning"
+          ? "正在签发公网域名…"
+          : "正在自动签发 HTTPS 证书，首次约 15–30 秒…";
+      this.emitState();
+
+      await waitNextPollOrRecheck(pollMs);
+    }
+    return false;
+  }
+
+  async spawnTailscaleFunnelTunnel(gen, port, options = {}) {
+    const interactiveGuide = options.interactiveGuide !== false;
+    const hostname = this.getEffectiveTsfunnelHostname();
+    const tsLease = this.acquireFixedTunnelLease("tailscale_funnel", {
+      tsHostname: hostname,
+      tsStateDir: this.tsfunnelStateDir,
+    }, port);
+    let tsBin = resolveTsfunnelBinary({
+      binDir: this.binDir,
+      dataDir: this.dataDir,
+      env: this.getTsfunnelEnv(),
+    });
+    if (!tsBin) {
+      if (!interactiveGuide) {
+        throw new Error("未安装 Tailscale Funnel 扩展包");
+      }
+      this.phaseDetail = "正在下载 Tailscale Funnel 扩展包";
+      this.emitState();
+      const installed = await this.installTailscaleFunnelExtension();
+      tsBin = installed.path;
+    }
+    if (this.generation !== gen) return "";
+
+    fs.mkdirSync(this.tsfunnelStateDir, { recursive: true });
+    await this.reapStaleConfigProcesses(this.tsfunnelStateDir).catch(() => {});
+    if (this.generation !== gen) return "";
+
+    this.tailscaleState = {
+      step: "idle",
+      authUrl: "",
+      fqdn: String(this.settings?.tailscaleLastFqdn || "").trim(),
+      tailscaleIPs: [],
+      errorCode: "",
+      errorMessage: "",
+      probeAttempt: 0,
+      lastProbeAt: "",
+      guidanceActive: false,
+      coldStartNote: false,
+    };
+    this.phaseDetail = "正在连接 Tailscale 网络";
+    this.emitState();
+
+    const spawned = await new Promise((resolve, reject) => {
+      let settled = false;
+      let child = null;
+      let startupTimer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          void this._terminateChildInstance(child);
+          reject(new Error("Tailscale Funnel 启动超时，请检查网络连接"));
+        }
+      }, this.tsfunnelStartupTimeoutMs);
+
+      const clearStartupTimer = () => {
+        if (startupTimer) {
+          clearTimeout(startupTimer);
+          startupTimer = null;
+        }
+      };
+
+      const args = [
+        "--hostname",
+        hostname,
+        "--state-dir",
+        this.tsfunnelStateDir,
+        "--target",
+        `http://127.0.0.1:${port}`,
+        "--retry-interval",
+        "3s",
+      ];
+
+      const tsEnv = buildCleanTunnelEnv();
+      const tsAuthKey = String(this.settings?.tailscaleAuthKey || process.env.TS_AUTHKEY || "").trim();
+      if (tsAuthKey) {
+        tsEnv.TS_AUTHKEY = tsAuthKey;
+      }
+
+      child = this.tsfunnelSpawnFn(tsBin, args, {
+        cwd: this.dataDir,
+        env: tsEnv,
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
+      this._registerTunnelChild(child);
+      tsLease?.renew?.({ childPid: child.pid, port });
+      options.onChild?.(child);
+
+      let lastErrMsg = "";
+
+      const handleEvent = (ev) => {
+        if (!ev || typeof ev !== "object" || this.generation !== gen) return;
+        if (ev.event === "auth_url" && ev.url) {
+          clearStartupTimer();
+          if (!interactiveGuide) {
+            if (!settled) {
+              settled = true;
+              void this._terminateChildInstance(child);
+              reject(new Error("Tailscale 尚未完成登录授权"));
+            }
+            return;
+          }
+          this.tailscaleState = {
+            ...this.tailscaleState,
+            step: "auth_login",
+            authUrl: String(ev.url).trim(),
+            errorCode: "",
+            errorMessage: "",
+            guidanceActive: true,
+          };
+          this.phaseDetail = "请在浏览器登录 Tailscale 账号";
+          this.emitState();
+          return;
+        }
+
+        if (ev.event === "connected") {
+          const fqdn = String(ev.fqdn || "").trim().replace(/\.$/, "");
+          const ips = Array.isArray(ev.tailscaleIPs) ? ev.tailscaleIPs : [];
+          this.tailscaleState = {
+            ...this.tailscaleState,
+            fqdn: fqdn || this.tailscaleState.fqdn,
+            tailscaleIPs: ips,
+            authUrl: "",
+          };
+          if (fqdn && fqdn !== this.settings.tailscaleLastFqdn) {
+            this.saveSettings({ tailscaleLastFqdn: fqdn, tailscaleEnabled: true });
+          }
+          this.phaseDetail = "正在检测 Tailscale HTTPS 与 Funnel 状态";
+          this.emitState();
+          return;
+        }
+
+        if (ev.event === "error") {
+          const code = String(ev.code || "other").trim();
+          const msg = String(ev.message || "").trim();
+          if (msg) lastErrMsg = msg;
+          if (code === "https_disabled" || code === "funnel_disabled") {
+            clearStartupTimer();
+            if (!interactiveGuide) {
+              if (!settled) {
+                settled = true;
+                void this._terminateChildInstance(child);
+                reject(new Error(msg || `Tailscale Funnel 未就绪 (${code})`));
+              }
+              return;
+            }
+            const step = code === "https_disabled" ? "enable_https" : "enable_funnel";
+            this.tailscaleState = {
+              ...this.tailscaleState,
+              step,
+              authUrl: "",
+              errorCode: code,
+              errorMessage: msg,
+              probeAttempt: (Number(this.tailscaleState?.probeAttempt) || 0) + 1,
+              lastProbeAt: new Date().toISOString(),
+              guidanceActive: true,
+            };
+            this.phaseDetail =
+              code === "https_disabled"
+                ? "请在 Tailscale 控制台开启 MagicDNS 与 HTTPS"
+                : "请在 Tailscale 控制台开启 Funnel 权限";
+            this.emitState();
+            return;
+          }
+          if (!settled) {
+            settled = true;
+            clearStartupTimer();
+            void this._terminateChildInstance(child);
+            reject(new Error(msg || "Tailscale Funnel 启动失败"));
+          }
+          return;
+        }
+
+        if (ev.event === "ready" && ev.url) {
+          clearStartupTimer();
+          let origin = "";
+          let fqdn = "";
+          try {
+            const parsed = new URL(String(ev.url).trim());
+            origin = parsed.origin;
+            fqdn = parsed.hostname;
+          } catch {}
+          if (!origin) return;
+          child._tunnelRegistered = true;
+          this.tailscaleState = {
+            ...this.tailscaleState,
+            fqdn: fqdn || this.tailscaleState.fqdn,
+            authUrl: "",
+            errorCode: "",
+            errorMessage: "",
+          };
+          if (fqdn) {
+            this.saveSettings({ tailscaleLastFqdn: fqdn, tailscaleEnabled: true });
+          }
+          if (!settled) {
+            settled = true;
+            resolve({ origin, child });
+          }
+        }
+      };
+
+      let prevLoggedSignature = "";
+      this.pipeChildLogs("tunnel", gen, child, this.tunnelLogPath, (line) => {
+        const trimmed = String(line || "").trim();
+        if (!trimmed) return;
+        if (trimmed.startsWith("{")) {
+          try {
+            const ev = JSON.parse(trimmed);
+            if (ev && typeof ev === "object" && ev.event) {
+              const sig = `${ev.event}:${ev.code || ""}:${ev.url || ""}`;
+              if (sig !== prevLoggedSignature) {
+                prevLoggedSignature = sig;
+              }
+              handleEvent(ev);
+              return;
+            }
+          } catch {}
+        }
+        if (/error|failed|denied|timeout/i.test(trimmed)) {
+          lastErrMsg = trimmed;
+        }
+      });
+
+      child.once("error", (err) => {
+        if (!settled) {
+          settled = true;
+          clearStartupTimer();
+          reject(new Error(`启动 localmcp-tsfunnel 失败: ${err.message}`));
+        }
+      });
+
+      child.once("exit", (code) => {
+        const wasCurrent = this.tunnelChild === child;
+        this.trackedTunnelChildren?.delete(child);
+        if (wasCurrent) {
+          this.tunnelChild = null;
+        }
+        this._wakeTailscaleRecheckWaiters();
+        if (this.generation !== gen) return;
+        if (!settled) {
+          settled = true;
+          clearStartupTimer();
+          reject(
+            new Error(
+              lastErrMsg
+                ? `Tailscale Funnel 退出: ${lastErrMsg.slice(0, 120)}`
+                : `Tailscale Funnel 意外退出 (code=${code ?? 1})`
+            )
+          );
+        } else if (wasCurrent && this.phase === "connected") {
+          this.scheduleTunnelReconnect(gen, "tailscale_funnel", "Tailscale Funnel 隧道已断开");
+        }
+      });
+    });
+
+    if (this.generation !== gen) {
+      await this.killTunnelOnly();
+      return "";
+    }
+
+    await this.warmUpTailscaleFunnelPublicEndpoint(gen, spawned.origin, spawned.child, {
+      interactiveGuide,
+      warmupTimeoutMs: options.warmupTimeoutMs,
+      pollIntervalMs: options.pollIntervalMs,
+      probeFn: options.probeFn,
+    });
+    if (this.generation !== gen) {
+      await this.killTunnelOnly();
+      return "";
+    }
+    return spawned.origin;
   }
 
   _getConnectCopy() {
@@ -5491,6 +7127,13 @@ class RuntimeManager extends EventEmitter {
       return wrapped;
     };
 
+    const hostname = String(this.settings.cfAuthHostname || "").trim();
+    let tunnelName = String(this.settings.cfAuthTunnelName || "mcp-local-control").trim() || "mcp-local-control";
+    let cfLease = this.acquireFixedTunnelLease("cloudflare_auth", {
+      hostname,
+      cfTunnelName: tunnelName,
+    }, port);
+
     if (!this.hasCloudflareCert()) {
       this.phaseDetail = "请在浏览器中点击授权 (仅此一次)";
       this.emitState();
@@ -5501,7 +7144,6 @@ class RuntimeManager extends EventEmitter {
       }
       if (this.generation !== gen) return "";
     }
-    const hostname = String(this.settings.cfAuthHostname || "").trim();
     if (!hostname) {
       throw markControlPlaneError(new Error("请在设置中填写一次绑定域名"));
     }
@@ -5510,7 +7152,6 @@ class RuntimeManager extends EventEmitter {
     const cfDir = this.cfConfigDir || path.join(os.homedir(), ".cloudflared");
     const isActiveTunnel = (t) => Boolean(t?.id) && (!t.deleted_at || String(t.deleted_at).startsWith("0001-01-01"));
     const hasLocalCred = (id) => Boolean(id) && this.isValidCloudflareCredentialsFile(path.join(cfDir, `${id}.json`), id);
-    let tunnelName = String(this.settings.cfAuthTunnelName || "mcp-local-control").trim() || "mcp-local-control";
     const cfEnv = buildCleanTunnelEnv();
 
     let tunnelId = "";
@@ -5650,6 +7291,11 @@ class RuntimeManager extends EventEmitter {
     if (!this.isValidCloudflareCredentialsFile(credFile, tunnelId)) {
       throw markControlPlaneError(new Error(`缺少或无效的隧道凭证文件: ${path.basename(credFile)}`));
     }
+    cfLease = this.acquireFixedTunnelLease("cloudflare_auth", {
+      hostname,
+      cfTunnelId: tunnelId,
+      cfTunnelName: tunnelName,
+    }, port);
     const cfgPath = path.join(this.artifactDir, "cf-auth-session.yml");
     let metricsPort = 0;
     try {
@@ -5719,6 +7365,7 @@ class RuntimeManager extends EventEmitter {
         child._cfEnteredTunnelRun = true;
         child._cfMetricsCandidateOrigin = `http://127.0.0.1:${metricsPort}`;
         this._registerTunnelChild(child);
+        cfLease?.renew?.({ childPid: child.pid, port });
         options.onChild?.(child);
 
         this.pipeChildLogs("tunnel", gen, child, this.tunnelLogPath, (line) => {
@@ -6016,15 +7663,7 @@ class RuntimeManager extends EventEmitter {
 
   async isLocalBackendHealthy(port = this.sessionPort, timeoutMs = 2000) {
     if (!port) return false;
-    try {
-      const res = await fetch(`http://127.0.0.1:${port}/health`, {
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      await res.body?.cancel?.().catch(() => {});
-      return res.status === 200;
-    } catch {
-      return false;
-    }
+    return await probeLoopbackHttpHealth(`http://127.0.0.1:${port}/health`, timeoutMs);
   }
 
   async pickFreeMetricsPort() {
@@ -6049,9 +7688,9 @@ class RuntimeManager extends EventEmitter {
         allowUnlockScreenTrigger: true,
       };
     }
-    if (normalized === "frp_custom") {
+    if (normalized === "frp_custom" || normalized === "tailscale_funnel") {
       return {
-        provider: "frp_custom",
+        provider: normalized,
         tier: "fixed",
         intervalMs: this.tunnelWatchdogIntervalMs,
         fastRetryDelaysMs: [...this.tunnelWatchdogFastRetryDelaysMs],
@@ -7254,6 +8893,10 @@ class RuntimeManager extends EventEmitter {
       else if (dirRecord?.linked) status = "linked";
       else if (detected) status = "detected";
 
+      const hostLabel = agentRecord?.hostLabel || acpRecord?.hostLabel || "";
+      const hostId = agentRecord?.hostId || acpRecord?.hostId || "";
+      const embeddedHosts = Array.isArray(agentRecord?.embeddedHosts) ? agentRecord.embeddedHosts : [];
+
       catalogRows.push({
         id: entry.id,
         label: entry.label,
@@ -7266,6 +8909,9 @@ class RuntimeManager extends EventEmitter {
         agentIssue: agentRecord?.issue || null,
         agentNextStep: agentRecord?.nextStep || "",
         agentActivationMode: agentRecord?.activationMode || (acpSupported ? "acp" : ""),
+        ...(hostId ? { hostId } : {}),
+        ...(hostLabel ? { hostLabel } : {}),
+        ...(embeddedHosts.length > 0 ? { embeddedHosts } : {}),
         skillDir,
         executable,
         openTargetPath,
@@ -7295,6 +8941,8 @@ class RuntimeManager extends EventEmitter {
         agentIssue: null,
         agentNextStep: "",
         agentActivationMode: "acp",
+        ...(acp.hostId ? { hostId: acp.hostId } : {}),
+        ...(acp.hostLabel ? { hostLabel: acp.hostLabel } : {}),
         skillDir: "",
         executable,
         openTargetPath,
@@ -7506,10 +9154,11 @@ class RuntimeManager extends EventEmitter {
       if (child && (child.exitCode !== null || child.signalCode !== null)) {
         return false;
       }
-      try {
-        const res = await fetch(url, { signal: AbortSignal.timeout(1000) });
-        if (res.ok) return true;
-      } catch {}
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) break;
+      if (await probeLoopbackHttpHealth(url, Math.min(1500, Math.max(100, remainingMs)))) {
+        return true;
+      }
       if (child && (child.exitCode !== null || child.signalCode !== null)) {
         return false;
       }
@@ -7551,6 +9200,9 @@ class RuntimeManager extends EventEmitter {
 
   async dispose() {
     this.disposed = true;
+    try {
+      flushUiEngagement({ artifactDir: this.artifactDir, dataDir: this.dataDir });
+    } catch {}
     this._downloadSessionId = 0;
     this._downloadInFlight = null;
     if (this._downloadAbortController && !this._downloadAbortController.signal.aborted) {
@@ -7607,4 +9259,6 @@ module.exports = {
   sanitizeTunnelSubdomainPrefix,
   sanitizeCfAuthPrefixInput,
   generateTunnelSubdomainPrefix,
+  probeLoopbackHttpHealth,
+  readLastNonEmptyLogLine,
 };

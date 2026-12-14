@@ -1,3 +1,4 @@
+import { isPidAlive } from "../../agents/process-utils.js";
 import { annotateSessionsWithProjects } from "../session-index.js";
 import { stripTimelineStepPayloads } from "../step-details.js";
 import {
@@ -6,10 +7,13 @@ import {
   buildDetailVersion,
   extractCollabSummaryFromTimeline,
   getTasksGroupedBySession,
+  isFallbackSessionTitle,
   loadFullParsedDetailByEngine,
   mergeCollabSummaries,
+  resolveSessionStopCapability,
   resolveSessionTaskCalibration,
   resolveSourceFingerprint,
+  sanitizeTaskTimelineOutput,
   stripInternalSession,
 } from "./controller-helpers.js";
 import {
@@ -24,12 +28,6 @@ import {
 
 const JSONL_TAIL_ENGINES = new Set(["antigravity", "codex", "claude"]);
 const MAX_TAIL_ANCHOR_SESSIONS = 200;
-
-function isFallbackSessionTitle(title) {
-  const s = String(title || "").trim();
-  if (!s) return true;
-  return /^(?:会话\s+[0-9a-f]{6,}|(?:Codex|Claude)\s+[0-9a-z_-]{6,})$/i.test(s);
-}
 
 export function createDetailLoader({
   agentHub,
@@ -119,17 +117,33 @@ export function createDetailLoader({
         : null;
       const task = cal?.authTask || agentHub.store.getTask(existing.activeTaskId);
       if (task) {
+        const effStatus = cal ? cal.effStatus : existing.status;
+        const stopCap = resolveSessionStopCapability({
+          engine,
+          status: effStatus,
+          transport: task.transport || existing.transport || "",
+          activeTask: task,
+          probe: snap.probeMap.get(engine),
+          hasAlivePid: Boolean(cal?.hasAlivePid),
+          isLiveAcp: Boolean(cal?.isLiveAcp),
+          queuedCount: q.length,
+        });
         const mergedLive = {
           ...existing,
           ...(cal
             ? {
-                status: cal.effStatus,
+                status: effStatus,
                 activeTaskId: task.taskId,
-                canStop: cal.canStop,
                 pendingPermission: cal.pendingPermission,
-                pendingQuestion: cal.effStatus === "waiting" ? existing.pendingQuestion ?? null : null,
+                pendingQuestion: effStatus === "waiting" ? existing.pendingQuestion ?? null : null,
+                lastError: effStatus === "error" ? cal.lastError || "" : "",
+                lastErrorTaskId: effStatus === "error" ? cal.lastErrorTaskId || "" : "",
+                lastErrorAt: effStatus === "error" ? cal.lastErrorAt || "" : "",
               }
             : {}),
+          canStop: stopCap.canStop,
+          stopMode: stopCap.stopMode,
+          remoteStopSupported: stopCap.remoteStopSupported,
           queuedCount: q.length,
           queuedItems: q,
         };
@@ -155,8 +169,8 @@ export function createDetailLoader({
           const out = agentHub.store.readTaskOutput(task.taskId, { cursor: null, maxChars: 8000 });
           const items = [];
           if (task.prompt) items.push({ kind: "user", text: task.prompt, time: task.createdAt });
-          const rawOut = out?.text || out?.chunk || task.result?.summary || "";
-          const headTruncated = Boolean(out?.truncated && Number(out?.cursor || 0) > 0);
+          const rawOut = sanitizeTaskTimelineOutput(out?.text || out?.chunk || task.result?.summary || "");
+          const headTruncated = Boolean(rawOut && out?.truncated && Number(out?.cursor || 0) > 0);
           const outText = headTruncated ? `... (earlier output omitted; showing latest)\n\n${rawOut}` : rawOut;
           if (outText) items.push({ kind: "assistant", text: outText, time: task.lastUpdatedAt || "" });
           liveTimeline = foldTimelineItems(items, {
@@ -205,6 +219,32 @@ export function createDetailLoader({
     ) {
       const dbRow = uiDb.getSession(cleanId) || existing;
       const mergedStatus = existing.status || dbRow.status;
+      const activeTaskObj = (existing.activeTaskId || dbRow.activeTaskId)
+        ? agentHub.store.getTask?.(existing.activeTaskId || dbRow.activeTaskId) || null
+        : null;
+      const cachedStopCap = resolveSessionStopCapability({
+        engine,
+        status: mergedStatus,
+        transport: activeTaskObj?.transport || existing.transport || dbRow.transport || "",
+        activeTask: activeTaskObj,
+        probe: snap.probeMap.get(engine),
+        hasAlivePid: Boolean(activeTaskObj?.pid && isPidAlive(activeTaskObj.pid)),
+        isLiveAcp: Boolean(activeTaskObj && agentHub.acpManager?.hasTask?.(activeTaskObj.taskId)),
+        queuedCount: q.length,
+      });
+      const cachedLastError =
+        mergedStatus === "error"
+          ? String(
+              existing.lastError ||
+                activeTaskObj?.error?.message ||
+                activeTaskObj?.statusMessage ||
+                ""
+            ).slice(0, 500)
+          : "";
+      const cachedLastErrorTaskId =
+        mergedStatus === "error"
+          ? String(existing.lastErrorTaskId || activeTaskObj?.taskId || "")
+          : "";
       const merged = {
         ...existing,
         ...dbRow,
@@ -212,10 +252,12 @@ export function createDetailLoader({
         activeTaskId: existing.activeTaskId || dbRow.activeTaskId,
         pendingPermission: existing.pendingPermission ?? dbRow.pendingPermission ?? null,
         pendingQuestion: mergedStatus === "waiting" ? existing.pendingQuestion ?? dbRow.pendingQuestion ?? null : null,
-        canStop: Boolean(
-          (mergedStatus === "running" || (mergedStatus === "waiting" && engine === "antigravity")) &&
-            (existing.canStop || dbRow.canStop || (mergedStatus === "waiting" && engine === "antigravity"))
-        ),
+        lastError: cachedLastError,
+        lastErrorTaskId: cachedLastErrorTaskId,
+        lastErrorAt: mergedStatus === "error" ? String(existing.lastErrorAt || activeTaskObj?.lastUpdatedAt || "") : "",
+        canStop: cachedStopCap.canStop,
+        stopMode: cachedStopCap.stopMode,
+        remoteStopSupported: cachedStopCap.remoteStopSupported,
         queuedCount: q.length,
         queuedItems: q,
       };
@@ -259,6 +301,7 @@ export function createDetailLoader({
       tailOnly: canTailFastPath,
       tailLimit: limit,
       allowIncremental: !forceFullParse,
+      env: agentHub?.env,
     });
     const merged = detailed && existing
       ? {
@@ -282,14 +325,17 @@ export function createDetailLoader({
     if (!merged) return { session: null, unchanged: false };
     const isPartialTail = Boolean(detailed?._partialTail);
     const tasksForDetail = getTasksGroupedBySession(agentHub).get(cleanId);
+    let resolvedCal = null;
     if (tasksForDetail?.length) {
-      const cal = resolveSessionTaskCalibration(agentHub, scheduleTaskInspectReconcile, tasksForDetail, snap.probeMap.get(engine), merged);
-      if (cal) {
-        merged.status = cal.effStatus;
-        merged.activeTaskId = cal.authTask.taskId;
-        merged.canStop = cal.canStop;
-        merged.pendingPermission = cal.pendingPermission;
-        if (cal.effStatus !== "waiting") {
+      resolvedCal = resolveSessionTaskCalibration(agentHub, scheduleTaskInspectReconcile, tasksForDetail, snap.probeMap.get(engine), merged);
+      if (resolvedCal) {
+        merged.status = resolvedCal.effStatus;
+        merged.activeTaskId = resolvedCal.authTask.taskId;
+        merged.pendingPermission = resolvedCal.pendingPermission;
+        merged.lastError = resolvedCal.effStatus === "error" ? resolvedCal.lastError || "" : "";
+        merged.lastErrorTaskId = resolvedCal.effStatus === "error" ? resolvedCal.lastErrorTaskId || "" : "";
+        merged.lastErrorAt = resolvedCal.effStatus === "error" ? resolvedCal.lastErrorAt || "" : "";
+        if (resolvedCal.effStatus !== "waiting") {
           merged.pendingQuestion = null;
         }
       }
@@ -297,13 +343,30 @@ export function createDetailLoader({
     attachReplyCapabilities([merged], snap.probeMap, snap.registered);
     merged.queuedCount = q.length;
     merged.queuedItems = q;
+    const finalStopCap = resolveSessionStopCapability({
+      engine: merged.engine || engine,
+      status: merged.status,
+      transport: resolvedCal?.authTask?.transport || merged.transport || "",
+      activeTask: resolvedCal?.authTask || null,
+      probe: snap.probeMap.get(engine),
+      hasAlivePid: Boolean(resolvedCal?.hasAlivePid),
+      isLiveAcp: Boolean(resolvedCal?.isLiveAcp),
+      queuedCount: q.length,
+    });
+    merged.canStop = finalStopCap.canStop;
+    merged.stopMode = finalStopCap.stopMode;
+    merged.remoteStopSupported = finalStopCap.remoteStopSupported;
 
     const fullTimeline = Array.isArray(merged.timeline) ? merged.timeline : [];
     const effLimit = Math.max(1, Math.min(200, Number(limit) || DEFAULT_DETAIL_PAGE_LIMIT));
     const timelineForSlim = isPartialTail ? fullTimeline.slice(-effLimit) : fullTimeline;
     const { timeline: slimTimeline, detailsByStepId } = stripTimelineStepPayloads(timelineForSlim);
-    const effMtime = Number(merged.sourceMtimeMs || fp.mtimeMs || merged.mtimeMs) || 0;
-    const effSize = Number(merged.sourceSize ?? fp.size) || 0;
+    const effMtime = fp.isSqlite
+      ? Math.max(Number(fp.mtimeMs || 0), Number(merged.sourceMtimeMs || merged.mtimeMs || 0))
+      : Number(merged.sourceMtimeMs || fp.mtimeMs || merged.mtimeMs) || 0;
+    const effSize = fp.isSqlite
+      ? Number(fp.size || 0)
+      : Number(merged.sourceSize ?? fp.size) || 0;
     const curVer = buildDetailVersion(merged, timelineForSlim.length, effMtime, effSize);
     stepDetailStore.saveSessionSteps(cleanId, curVer, detailsByStepId);
 

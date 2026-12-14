@@ -7,6 +7,11 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 import {
+  discoverOpenCodeLocations,
+} from "./embedded-runtimes.js";
+import { scanAccioWorkspaces } from "../ui/sessions/accio.js";
+import { scanFactoryWorkspaces } from "../ui/sessions/factory.js";
+import {
   isDriveOrFilesystemRoot,
   isNoiseProjectPath,
   readCodexSqliteProjects,
@@ -557,29 +562,100 @@ function readWorkBuddyProjectEntries(homeDir) {
   return entries;
 }
 
-function readOpenCodeProjectEntries(homeDir) {
+function readOpenCodeProjectEntries(homeDir, env = process.env) {
   const entries = [];
-  const sessRoot = path.join(homeDir, ".local", "share", "opencode", "storage", "session");
-  if (existsSync(sessRoot)) {
-    try {
-      for (const projSlug of readdirSync(sessRoot)) {
-        const projDir = path.join(sessRoot, projSlug);
-        if (!safeStatDir(projDir)) continue;
-        for (const f of readdirSync(projDir)) {
-          if (!f.endsWith(".json")) continue;
+  const locations = discoverOpenCodeLocations({ home: homeDir, env });
+  const sqlite = getSqliteSync();
+
+  for (const loc of locations) {
+    if (loc.hasDb && loc.dbPath && existsSync(loc.dbPath) && sqlite?.DatabaseSync) {
+      let db = null;
+      try {
+        db = new sqlite.DatabaseSync(loc.dbPath, { readOnly: true });
+        try {
+          const sRows = db
+            .prepare(
+              `SELECT s.directory, s.path, s.time_updated, s.time_created, p.worktree AS project_worktree
+               FROM session s
+               LEFT JOIN project p ON p.id = s.project_id
+               WHERE s.time_archived IS NULL OR s.time_archived = 0`
+            )
+            .all();
+          for (const row of sRows) {
+            const p = String(row.directory || row.project_worktree || row.path || "").trim();
+            if (!p || p === "/" || p === "global") continue;
+            entries.push({
+              path: p,
+              updatedAtMs: Number(row.time_updated || row.time_created || 0),
+              isSession: true,
+            });
+          }
+        } catch {
           try {
-            const data = JSON.parse(readFileSync(path.join(projDir, f), "utf8"));
-            if (data?.directory) {
+            const sRows = db
+              .prepare(
+                `SELECT directory, path, time_updated, time_created
+                 FROM session
+                 WHERE time_archived IS NULL OR time_archived = 0`
+              )
+              .all();
+            for (const row of sRows) {
+              const p = String(row.directory || row.path || "").trim();
+              if (!p || p === "/" || p === "global") continue;
               entries.push({
-                path: String(data.directory),
-                updatedAtMs: Number(data.time?.updated || data.time?.created || 0),
+                path: p,
+                updatedAtMs: Number(row.time_updated || row.time_created || 0),
                 isSession: true,
               });
             }
           } catch {}
         }
+        try {
+          const pRows = db
+            .prepare("SELECT worktree, time_updated, time_created FROM project WHERE worktree IS NOT NULL")
+            .all();
+          for (const row of pRows) {
+            const p = String(row.worktree || "").trim();
+            if (!p || p === "/" || p === "global") continue;
+            entries.push({
+              path: p,
+              updatedAtMs: Number(row.time_updated || row.time_created || 0),
+              isSession: false,
+            });
+          }
+        } catch {}
+      } catch {
+      } finally {
+        if (db) {
+          try {
+            db.close();
+          } catch {}
+        }
       }
-    } catch {}
+    }
+
+    const sessRoot = loc.storageDir ? path.join(loc.storageDir, "session") : "";
+    if (sessRoot && existsSync(sessRoot)) {
+      try {
+        for (const projSlug of readdirSync(sessRoot)) {
+          const projDir = path.join(sessRoot, projSlug);
+          if (!safeStatDir(projDir)) continue;
+          for (const f of readdirSync(projDir)) {
+            if (!f.endsWith(".json")) continue;
+            try {
+              const data = JSON.parse(readFileSync(path.join(projDir, f), "utf8"));
+              if (data?.directory) {
+                entries.push({
+                  path: String(data.directory),
+                  updatedAtMs: Number(data.time?.updated || data.time?.created || 0),
+                  isSession: true,
+                });
+              }
+            } catch {}
+          }
+        }
+      } catch {}
+    }
   }
   return entries;
 }
@@ -828,8 +904,13 @@ export function discoverAgentProjects({
       sessionCountDelta: item.isSession ? 1 : 0,
     });
   }
-  for (const item of readOpenCodeProjectEntries(homeDir)) {
-    addRecord(item.path, { engine: "opencode", source: "opencode_session", updatedAtMs: item.updatedAtMs, sessionCountDelta: 1 });
+  for (const item of readOpenCodeProjectEntries(homeDir, env)) {
+    addRecord(item.path, {
+      engine: "opencode",
+      source: "opencode_session",
+      updatedAtMs: item.updatedAtMs,
+      sessionCountDelta: item.isSession ? 1 : 0,
+    });
   }
   for (const item of readGeminiProjectEntries(homeDir)) {
     addRecord(item.path, { engine: "gemini", source: "gemini_tmp", updatedAtMs: item.updatedAtMs });
@@ -842,6 +923,16 @@ export function discoverAgentProjects({
   }
   for (const item of readIdeWorkspaceStorageEntries("Windsurf", { homeDir, env })) {
     addRecord(item.path, { engine: "windsurf", source: "windsurf_workspace", updatedAtMs: item.updatedAtMs });
+  }
+  for (const wsPath of scanAccioWorkspaces(homeDir)) {
+    addRecord(wsPath, { engine: "accio", source: "accio_workspace", updatedAtMs: 0 });
+  }
+  for (const wsPath of scanFactoryWorkspaces(homeDir)) {
+    addRecord(wsPath, { engine: "factory-droid", source: "factory_session_index", updatedAtMs: 0 });
+  }
+  const openClawDefaultWs = path.join(homeDir, ".openclaw", "workspace");
+  if (existsSync(openClawDefaultWs)) {
+    addRecord(openClawDefaultWs, { engine: "openclaw", source: "openclaw_workspace", updatedAtMs: 0 });
   }
 
   for (const regItem of readLocalMcpProjectRegistry({ registryDir, env, homeDir })) {
@@ -1747,12 +1838,17 @@ export async function createOrRegisterAgentProject({
     }
 
     if (engine === "zcode" || engine === "opencode") {
+      const opencodeLocs = engine === "opencode" ? discoverOpenCodeLocations({ home: homeDir, env }) : [];
       const existsEngineDir =
         engine === "zcode"
           ? existsSync(path.join(homeDir, ".zcode"))
-          : existsSync(path.join(homeDir, ".local", "share", "opencode")) ||
-            existsSync(path.join(homeDir, ".config", "opencode")) ||
-            Boolean(providers?.get?.("opencode")?.probe?.()?.installed);
+          : opencodeLocs.some(
+              (loc) =>
+                loc.hasDataDir ||
+                (loc.opencodeConfigDir && existsSync(loc.opencodeConfigDir)) ||
+                loc.configPaths.length > 0 ||
+                Boolean(loc.bundledBin)
+            ) || Boolean(providers?.get?.("opencode")?.probe?.()?.installed);
       if (existsEngineDir || !wantsAll) {
         recordedEngineNames.push(engine);
         registeredEngines.push({ engine, updated: true, method: "localmcp_registry" });

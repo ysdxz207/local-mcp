@@ -7,15 +7,19 @@ import { promisify } from "node:util";
 import { isPathInside } from "./config.js";
 import { probeSystemEverythingIpc, querySystemEverythingIpc } from "./everything-ipc.js";
 import {
+  DEFAULT_EVERYTHING_PUSHDOWN_SKIP_DIRS,
+  DEFAULT_SKIP_DIRS,
   enrichEntriesMetadata,
   extractStatMetadata,
   getRelativeDepth,
+  isSkippedRelativePath,
   matchesExtensions,
   matchesFileType,
   matchesTimeFilters,
   normalizeExtensions,
   normalizeFileType,
   parseNonNegativeInt,
+  resolveActiveSkipDirs,
   sortSearchEntries,
   windowsFileTimeToMs,
 } from "./search-filters.js";
@@ -100,15 +104,15 @@ function isTempPath(targetPath) {
   return false;
 }
 
-function hasHiddenOrSkippedSegment(relPath, skipDirs, isDirectory = false) {
-  const parts = relPath.split("/");
-  for (let i = 0; i < parts.length; i += 1) {
-    const seg = parts[i];
-    if (!seg) continue;
-    if (seg.startsWith(".")) return true;
-    if ((i < parts.length - 1 || isDirectory) && skipDirs.has(seg)) return true;
+function hasHiddenOrSkippedSegment(relPath, skipDirs, isDirectory = false, includeHidden = false) {
+  const parts = String(relPath || "").replaceAll("\\", "/").split("/");
+  if (!includeHidden) {
+    for (let i = 0; i < parts.length; i += 1) {
+      const seg = parts[i];
+      if (seg && seg.startsWith(".")) return true;
+    }
   }
-  return false;
+  return isSkippedRelativePath(relPath, isDirectory, skipDirs);
 }
 
 function readIniMap(iniPath) {
@@ -441,7 +445,7 @@ async function ensureEmbeddedEverythingServer({ artifactDir, allowedRoots }) {
           "-ExecutionPolicy",
           "Bypass",
           "-Command",
-          "$argList = $env:__MCP_EV_ARGS | ConvertFrom-Json; Start-Process -FilePath $env:__MCP_EV_EXE -ArgumentList $argList -WorkingDirectory $env:__MCP_EV_DIR -WindowStyle Hidden",
+          buildEverythingLaunchPsCommand(),
         ],
         {
           timeout: 6000,
@@ -471,7 +475,6 @@ async function ensureEmbeddedEverythingServer({ artifactDir, allowedRoots }) {
   return null;
 }
 
-const DEFAULT_EV_SKIP_DIRS = ["node_modules", ".git", "dist", "build", ".next", "__pycache__"];
 const EVERYTHING_BATCH_SIZE = 500;
 const MAX_EVERYTHING_SCAN = 10000;
 const MAX_EVERYTHING_PAGES = 25;
@@ -479,17 +482,23 @@ const EVERYTHING_BUDGET_MS = 4000;
 const MAX_STREAM_SCAN_LINES = 20000;
 const MAX_CONTENT_CANDIDATES = 4000;
 const MAX_SORT_CANDIDATES = 20000;
+const MAX_EVERYTHING_PUSHDOWN_EXCLUSIONS = 20;
+const MAX_EVERYTHING_PUSHDOWN_QUERY_CHARS = 800;
 
 export function analyzeEverythingPushdown(rootDir, rawPattern, options = {}) {
   const rootPrefix = rootDir.endsWith("\\") ? rootDir : `${rootDir}\\`;
   const fileType = normalizeFileType(options?.fileType);
   const extensions = normalizeExtensions(options?.extensions);
+  const skipSet = options?.skipDirs instanceof Set
+    ? options.skipDirs
+    : resolveActiveSkipDirs({ filterDirs: options?.filterDirs, excludeDirs: options?.excludeDirs });
   const rootSegs = new Set(
     String(rootDir || "")
       .split(/[\\/]+/)
       .filter(Boolean)
       .map((s) => s.toLowerCase())
   );
+  const rootPrefixLower = rootPrefix.toLowerCase();
 
   const parts = [`"${rootPrefix}"`];
   if (fileType === "file") {
@@ -497,9 +506,42 @@ export function analyzeEverythingPushdown(rootDir, rawPattern, options = {}) {
   } else if (fileType === "dir") {
     parts.push("folder:");
   }
-  for (const dir of DEFAULT_EV_SKIP_DIRS) {
-    if (!rootSegs.has(dir.toLowerCase())) {
-      parts.push(`!\\${dir}\\`);
+  if (skipSet.size > 0) {
+    const pushedLower = new Set();
+    let pushedCount = 0;
+    let queryChars = parts.join(" ").length;
+    const tryPushDir = (dir) => {
+      if (pushedCount >= MAX_EVERYTHING_PUSHDOWN_EXCLUSIONS) return;
+      const normDir = String(dir ?? "").trim().replaceAll("\\", "/").replace(/^\/+|\/+$/g, "");
+      if (!normDir || /["*?\r\n]/.test(normDir)) return;
+      const lowerKey = normDir.toLowerCase();
+      if (pushedLower.has(lowerKey)) return;
+
+      let token = "";
+      if (!normDir.includes("/")) {
+        if (rootSegs.has(lowerKey)) return;
+        token = /\s/.test(normDir) ? `!"\\${normDir}\\"` : `!\\${normDir}\\`;
+      } else {
+        const winDir = normDir.replaceAll("/", "\\");
+        if (rootPrefixLower.includes(`\\${winDir.toLowerCase()}\\`)) return;
+        const fullTarget = `${rootPrefix}${winDir}\\`;
+        token = /\s/.test(fullTarget) ? `!"${fullTarget}"` : `!${fullTarget}`;
+      }
+      if (queryChars + 1 + token.length > MAX_EVERYTHING_PUSHDOWN_QUERY_CHARS) return;
+
+      pushedLower.add(lowerKey);
+      parts.push(token);
+      queryChars += 1 + token.length;
+      pushedCount += 1;
+    };
+    for (const dir of skipSet) {
+      if (!DEFAULT_SKIP_DIRS.has(dir)) tryPushDir(dir);
+    }
+    for (const dir of DEFAULT_EVERYTHING_PUSHDOWN_SKIP_DIRS) {
+      if (skipSet.has(dir)) tryPushDir(dir);
+    }
+    for (const dir of skipSet) {
+      tryPushDir(dir);
     }
   }
 
@@ -567,6 +609,7 @@ async function createEverythingSession({
   extensions = [],
   sortBy = "name",
   sortOrder = "asc",
+  skipDirs,
   artifactDir,
   allowedRoots,
 }) {
@@ -581,7 +624,7 @@ async function createEverythingSession({
     }
   }
 
-  const pushdown = analyzeEverythingPushdown(rootDir, pattern, { fileType, extensions });
+  const pushdown = analyzeEverythingPushdown(rootDir, pattern, { fileType, extensions, skipDirs });
   const query = pushdown.query;
   const ipcDir = resolvePersistentEverythingDir(artifactDir);
 
@@ -920,6 +963,7 @@ async function searchViaMdfind({
       const { stdout } = await execFileAsync(mdfindBin, ["-onlyin", rootDir, spec.predicate], {
         maxBuffer: 16 * 1024 * 1024,
         timeout: 4000,
+        windowsHide: true,
       });
       const lines = stdout.split(/\r?\n/).filter(Boolean);
       const items = [];
@@ -967,7 +1011,7 @@ async function searchViaMdfind({
       }
       const meta = extractStatMetadata(info);
       if (!matchesFileType(meta.isDirectory, fileType)) return true;
-      if (hasHiddenOrSkippedSegment(candidateMeta.relPath, streamFilter.skipDirs, meta.isDirectory)) {
+      if (hasHiddenOrSkippedSegment(candidateMeta.relPath, streamFilter.skipDirs, meta.isDirectory, Boolean(streamFilter.includeHidden))) {
         return true;
       }
       if (!streamFilter.matchesTime(meta)) return true;
@@ -1036,6 +1080,7 @@ export async function searchViaLocate({
       const { stdout } = await execFileAsync(bin, ["-i", "-l", String(fetchLimit + 1), "--", prefix], {
         maxBuffer: 16 * 1024 * 1024,
         timeout: 4000,
+        windowsHide: true,
       });
       const allLines = stdout.split(/\r?\n/).filter(Boolean);
       const lines = allLines.slice(0, fetchLimit);
@@ -1083,7 +1128,7 @@ export async function searchViaLocate({
       }
       const meta = extractStatMetadata(info);
       if (!matchesFileType(meta.isDirectory, fileType)) return true;
-      if (hasHiddenOrSkippedSegment(candidateMeta.relPath, streamFilter.skipDirs, meta.isDirectory)) {
+      if (hasHiddenOrSkippedSegment(candidateMeta.relPath, streamFilter.skipDirs, meta.isDirectory, Boolean(streamFilter.includeHidden))) {
         return true;
       }
       if (!streamFilter.matchesTime(meta)) return true;
@@ -1142,6 +1187,8 @@ export async function fastSearchCandidateFiles({
   assertPublicPath,
   matchesFilePattern,
   skipDirs,
+  filterDirs = true,
+  excludeDirs = [],
   artifactDir = "",
   allowedRoots = [],
 }) {
@@ -1152,6 +1199,9 @@ export async function fastSearchCandidateFiles({
     return null;
   }
 
+  const activeSkipDirs = skipDirs instanceof Set
+    ? skipDirs
+    : resolveActiveSkipDirs({ filterDirs, excludeDirs });
   const safeOffset = Math.max(0, Math.trunc(Number(offset) || 0));
   const normalizedFileType = normalizeFileType(fileType);
   const normalizedExtensions = normalizeExtensions(extensions);
@@ -1177,7 +1227,7 @@ export async function fastSearchCandidateFiles({
     if (!relPath || relPath.startsWith("..")) return null;
     if (maxDepth !== null && getRelativeDepth(relPath) > maxDepth) return null;
     if (isDirectoryHint !== null && !matchesFileType(isDirectoryHint, normalizedFileType)) return null;
-    if (hasHiddenOrSkippedSegment(relPath, skipDirs, Boolean(isDirectoryHint))) return null;
+    if (hasHiddenOrSkippedSegment(relPath, activeSkipDirs, Boolean(isDirectoryHint), includeHidden)) return null;
     try {
       assertPublicPath(candidatePath);
     } catch {
@@ -1197,6 +1247,7 @@ export async function fastSearchCandidateFiles({
       extensions: normalizedExtensions,
       sortBy,
       sortOrder,
+      skipDirs: activeSkipDirs,
       artifactDir,
       allowedRoots,
     });
@@ -1353,7 +1404,8 @@ export async function fastSearchCandidateFiles({
   const targetCount = forContentScan ? MAX_CONTENT_CANDIDATES + 1 : safeOffset + maxResults + 1;
   const maxCollect = forContentScan ? MAX_CONTENT_CANDIDATES + 1 : MAX_SORT_CANDIDATES;
   const streamFilter = {
-    skipDirs,
+    skipDirs: activeSkipDirs,
+    includeHidden,
     collectAll,
     targetCount,
     maxCollect,
@@ -1412,6 +1464,29 @@ export async function fastSearchCandidateFiles({
     ),
     unreadableFiles: raw.unreadableFiles || 0,
   };
+}
+
+export function buildEverythingLaunchPsCommand() {
+  return [
+    "$raw = $env:__MCP_EV_ARGS | ConvertFrom-Json -ErrorAction Stop;",
+    "$q = New-Object 'System.Collections.Generic.Queue[object]';",
+    "if ($null -ne $raw) { $q.Enqueue($raw) };",
+    "$l = New-Object 'System.Collections.Generic.List[string]';",
+    "while ($q.Count -gt 0) {",
+    "  $x = $q.Dequeue();",
+    "  if ($null -eq $x) { continue };",
+    "  if ($x -is [string]) {",
+    "    if ($x -eq '') { $l.Add('\"\"') }",
+    "    elseif ($x -match '[\\s\"]') {",
+    "      $esc = [regex]::Replace([regex]::Replace($x, '(\\\\*)\"', '$1$1\\\"'), '(\\\\+)$', '$1$1');",
+    "      $l.Add('\"' + $esc + '\"')",
+    "    } else { $l.Add($x) }",
+    "  } elseif ($x -is [System.Collections.IEnumerable]) {",
+    "    foreach ($s in $x) { if ($null -ne $s) { $q.Enqueue($s) } }",
+    "  } else { $l.Add([string]$x) }",
+    "};",
+    "if ($l.Count -gt 0) { Start-Process -FilePath $env:__MCP_EV_EXE -ArgumentList ($l.ToArray() -join ' ') -WorkingDirectory $env:__MCP_EV_DIR -WindowStyle Hidden }",
+  ].join(" ");
 }
 
 export function warmFastSearchIndex({ artifactDir = "", allowedRoots = [] } = {}) {

@@ -24,7 +24,7 @@ test("isolated daemon starts, reports the actual server, stops and resumes", asy
   fs.mkdirSync(root);
   const cli = (...args) => execFileSync(process.execPath, ["bin/cli.js", "--lang", "en", ...args],
     { env: { ...process.env, HOME: dir, USERPROFILE: dir }, encoding: "utf8", timeout: 45000 }).trim();
-  t.after(() => { try { cli("stop"); } finally { fs.rmSync(dir, { recursive: true, force: true }); } });
+  t.after(() => { try { cli("stop"); } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } });
   const sock = net.createServer();
   await new Promise(resolve => sock.listen(0, "127.0.0.1", resolve));
   const port = sock.address().port;
@@ -151,7 +151,7 @@ test("audit and daemon files rotate at five MiB and replace the previous backup"
   assert.equal(fs.readdirSync(dir).length, 4);
 });
 
-test("all seven tunnel modes and SSH-less smart routing order", async () => {
+test("all eight tunnel modes and SSH-less smart routing order", async () => {
   const {
     TUNNEL_PROVIDERS,
     resolveAutoOrder,
@@ -167,12 +167,18 @@ test("all seven tunnel modes and SSH-less smart routing order", async () => {
     "cloudflare_quick",
     "cloudflare_auth",
     "frp_custom",
+    "tailscale_funnel",
   ]);
   for (const mode of TUNNEL_PROVIDERS) {
     assert.equal(options(["--tunnel", mode]).overrides.tunnel, mode);
   }
+  assert.deepEqual(
+    options(["--tunnel", "tailscale_funnel", "--ts-authkey", "tskey-auth-abc", "--ts-hostname", "my-mac"]).overrides,
+    { tunnel: "tailscale_funnel", tsAuthKey: "tskey-auth-abc", tsHostname: "my-mac" },
+  );
   assert.throws(() => options(["--tunnel", "invalid_tunnel"]));
   assert.deepEqual(resolveAutoOrder({}, false, false), ["cloudflare_quick"]);
+  assert.deepEqual(resolveAutoOrder({ tsEnabled: true }, false, false), ["tailscale_funnel", "cloudflare_quick"]);
   assert.deepEqual(resolveAutoOrder({}, true, false), ["localhost_run", "cloudflare_quick", "tunnl_gg"]);
   assert.deepEqual(resolveAutoOrder({}, true, true), ["localhost_run", "cloudflare_quick"]);
   assert.deepEqual(
@@ -197,6 +203,32 @@ test("all seven tunnel modes and SSH-less smart routing order", async () => {
   assert.equal("Docs: https://www.localhost.run".match(LOCALHOST_RUN_URL_RE), null);
   assert.equal("abc123.lhr.life tunneled: https://abc123.lhr.life".match(LOCALHOST_RUN_URL_RE)?.[0], "https://abc123.lhr.life");
   assert.equal("edge.abc123.lhr.life tunneled: https://edge.abc123.lhr.life".match(LOCALHOST_RUN_URL_RE)?.[0], "https://edge.abc123.lhr.life");
+});
+
+test("interactive menu configures tailscale_funnel with optional TS_AUTHKEY and hostname", async () => {
+  const { menu, translate } = await import("../src/cli/options.js");
+  const { PassThrough } = await import("node:stream");
+
+  const input1 = new PassThrough();
+  const out1 = [];
+  input1.end("2\n3\n1\n8\n\n\n1\n");
+  const skipped = await menu({}, translate("en"), input1, { write: c => out1.push(c) });
+  assert.equal(skipped.tunnel, "tailscale_funnel");
+  assert.equal(skipped.mode, "full");
+  assert.equal(skipped.daemon, true);
+  assert.equal(skipped.tsAuthKey, undefined);
+  assert.equal(skipped.tsHostname, undefined);
+  assert.match(out1.join(""), /Tailscale Funnel/);
+  assert.match(out1.join(""), /TS_AUTHKEY/);
+
+  const input2 = new PassThrough();
+  const out2 = [];
+  input2.end("2\n3\n1\n8\n0\n8\ntskey-auth-999\ndev-node\n2\n");
+  const custom = await menu({}, translate("zh"), input2, { write: c => out2.push(c) });
+  assert.equal(custom.tunnel, "tailscale_funnel");
+  assert.equal(custom.daemon, false);
+  assert.equal(custom.tsAuthKey, "tskey-auth-999");
+  assert.equal(custom.tsHostname, "dev-node");
 });
 
 test("Node >= 24 gate rejects Node < 24 and node:sqlite works cleanly across system Node and Electron", async t => {
@@ -237,7 +269,18 @@ test("Node >= 24 gate rejects Node < 24 and node:sqlite works cleanly across sys
   const req = createRequire(import.meta.url);
   let electronBin = "";
   try {
-    electronBin = req("electron");
+    // Check path.txt before require("electron") because electron@45 triggers spawnSync(install.js) download when missing
+    const electronPkgDir = path.dirname(req.resolve("electron/package.json"));
+    const pathFile = path.join(electronPkgDir, "path.txt");
+    if (process.env.ELECTRON_OVERRIDE_DIST_PATH) {
+      electronBin = path.join(
+        process.env.ELECTRON_OVERRIDE_DIST_PATH,
+        fs.existsSync(pathFile) ? fs.readFileSync(pathFile, "utf8").trim() : "electron"
+      );
+    } else if (fs.existsSync(pathFile)) {
+      const relBin = fs.readFileSync(pathFile, "utf8").trim();
+      if (relBin) electronBin = path.join(electronPkgDir, "dist", relBin);
+    }
   } catch {}
   if (electronBin && fs.existsSync(electronBin)) {
     const eDbPath = path.join(tmpDir, "electron.db");
@@ -259,4 +302,79 @@ test("Node >= 24 gate rejects Node < 24 and node:sqlite works cleanly across sys
     assert.ok(parseNodeMajor(parsed.node) >= 24, `Expected Electron Node >= 24, got ${parsed.node}`);
     assert.equal(parsed.val, parsed.node);
   }
+});
+
+test("CLI supports isolated --profile alongside default instance and falls back on port conflict without overwriting live PID", async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "localmcp-cli-multi-"));
+  const rootA = path.join(dir, "projA");
+  const rootB = path.join(dir, "projB");
+  const coordDir = path.join(dir, "coord-locks");
+  fs.mkdirSync(rootA, { recursive: true });
+  fs.mkdirSync(rootB, { recursive: true });
+
+  const env = { ...process.env, HOME: dir, USERPROFILE: dir, LOCAL_MCP_COORD_DIR: coordDir };
+  const cli = (...args) =>
+    execFileSync(process.execPath, ["bin/cli.js", "--lang", "en", ...args], {
+      env,
+      encoding: "utf8",
+      timeout: 45000,
+    }).trim();
+
+  t.after(() => {
+    try { cli("--profile", "alpha", "stop"); } catch {}
+    try { cli("stop"); } catch {}
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+
+  const sock = net.createServer();
+  await new Promise((resolve) => sock.listen(0, "127.0.0.1", resolve));
+  const sharedPort = sock.address().port;
+  await new Promise((resolve) => sock.close(resolve));
+
+  // Start default CLI on sharedPort
+  const urlDefault = cli("--daemon", "--tunnel", "local", "--read-only", "--root", rootA, "--port", String(sharedPort));
+  assert.equal(urlDefault, `http://127.0.0.1:${sharedPort}/mcp`);
+  const defaultPidBefore = JSON.parse(fs.readFileSync(path.join(dir, ".local-mcp", "cli.pid.json"), "utf8"));
+
+  // Start isolated --profile alpha explicitly requesting the ALREADY OCCUPIED sharedPort
+  const urlAlpha = cli("--profile", "alpha", "--daemon", "--tunnel", "local", "--read-only", "--root", rootB, "--port", String(sharedPort));
+  const alphaPort = Number(new URL(urlAlpha).port);
+  assert.notEqual(alphaPort, sharedPort, "Conflicting CLI profile must switch to a free port instead of failing");
+
+  // Default instance PID file and health remain completely untouched
+  const defaultPidAfter = JSON.parse(fs.readFileSync(path.join(dir, ".local-mcp", "cli.pid.json"), "utf8"));
+  assert.deepEqual(defaultPidAfter, defaultPidBefore);
+  const alphaPid = JSON.parse(fs.readFileSync(path.join(dir, ".local-mcp", "profiles", "alpha", "cli.pid.json"), "utf8"));
+  assert.equal(alphaPid.port, alphaPort);
+  assert.notEqual(alphaPid.pid, defaultPidAfter.pid);
+
+  // Separate deviceId & artifact directories
+  const hDefault = await (await fetch(`http://127.0.0.1:${sharedPort}/health`)).json();
+  const hAlpha = await (await fetch(`http://127.0.0.1:${alphaPort}/health`)).json();
+  assert.ok(hDefault.deviceId && hAlpha.deviceId && hDefault.deviceId !== hAlpha.deviceId);
+  assert.notEqual(cli("url"), cli("--profile", "alpha", "url"));
+
+  assert.equal(cli("--profile", "alpha", "stop"), "Stopped");
+  assert.match(cli("status"), /Running PID/);
+  assert.equal(cli("stop"), "Stopped");
+
+  // Long macOS TMPDIR + --profile socket paths must stay comfortably below Darwin's 104-byte sun_path limit
+  const { resolveStartSocketPath } = await import("../src/cli/runtime.js");
+  const deepMacProfileHome =
+    "/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T/localmcp-cli-multi-9Ln5ik/.local-mcp/profiles/alpha";
+  const shortMacSock = resolveStartSocketPath(deepMacProfileHome, {
+    platform: "darwin",
+    tmpdir: "/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T",
+    hasTmp: true,
+    uid: 501,
+  });
+  assert.ok(Buffer.byteLength(shortMacSock, "utf8") <= 92, `socket too long for macOS: ${shortMacSock}`);
+  const extremeTmpSock = resolveStartSocketPath(deepMacProfileHome, {
+    platform: "darwin",
+    tmpdir: "/var/folders/very-deep-runner-user-folder/0000000000000000000000000000000/T",
+    hasTmp: true,
+    uid: 501,
+  });
+  assert.ok(Buffer.byteLength(extremeTmpSock, "utf8") <= 92);
+  assert.ok(extremeTmpSock.replace(/\\/g, "/").startsWith("/tmp/lmcp-"));
 });

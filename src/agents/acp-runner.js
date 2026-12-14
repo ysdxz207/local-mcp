@@ -7,7 +7,8 @@ import {
   extractAcpContentText,
   pickPermissionOption,
 } from "./acp-client.js";
-import { detectAcpAgent } from "./acp-registry.js";
+import { detectAcpAgent, resolveAcpAgentDefinition } from "./acp-registry.js";
+import { normalizeEffortToken, resolveEngineDispatchDefaults } from "./model-catalog.js";
 import { sanitizeSensitiveText } from "./store.js";
 
 const DEFAULT_POOL_IDLE_MS = 5 * 60_000;
@@ -313,6 +314,20 @@ export class AcpTaskManager {
     return Boolean(run?.pendingPermission);
   }
 
+  isSessionBusy(sessionId) {
+    const cleanSid = String(sessionId || "").trim();
+    if (!cleanSid) return false;
+    for (const run of this.taskRuns.values()) {
+      if (
+        (run.sessionId === cleanSid || run.acpSessionId === cleanSid) &&
+        (run.status === "working" || run.status === "input_required")
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   _emitChange(payload = {}) {
     try {
       if (typeof this.hub?.emitChange === "function") {
@@ -359,11 +374,13 @@ export class AcpTaskManager {
         args: Array.isArray(overrides.acpArgs) ? overrides.acpArgs : [],
         acpCommand: `${overrides.acpCommand} ${(overrides.acpArgs || []).join(" ")}`.trim(),
         protocolVersion: 1,
+        env: overrides.env || null,
       };
     }
     const detected = detectAcpAgent(engine, {
-      env: this.env,
+      env: overrides.env ? { ...(this.env || {}), ...overrides.env } : this.env,
       home: this.homeDir,
+      executableOverride: overrides.executableOverride || "",
     });
     if (!detected.acpSupported || !detected.acpBin) {
       if (this.clientFactory !== createAcpClient) {
@@ -373,6 +390,7 @@ export class AcpTaskManager {
           args: Array.isArray(detected.acpArgs) ? detected.acpArgs : [],
           acpCommand: String(engine || "acp"),
           protocolVersion: 1,
+          env: overrides.env || null,
         };
       }
       throw new Error(`ACP binary for engine '${engine}' is not installed on this machine.`);
@@ -383,6 +401,7 @@ export class AcpTaskManager {
       args: detected.acpArgs,
       acpCommand: detected.acpCommand,
       protocolVersion: detected.protocolVersion || 1,
+      env: detected.env || overrides.env || null,
     };
   }
 
@@ -396,16 +415,38 @@ export class AcpTaskManager {
     policyMode = "default",
     acpCommand = "",
     acpArgs = [],
+    executableOverride = "",
+    env: extraEnv = null,
   } = {}) {
     const cleanSid = String(sessionId || "").trim();
-    const spec = this._resolveCommandSpec(engine, { acpCommand, acpArgs });
-    const exactKey = cleanSid ? buildPoolKey({ engine: spec.engine, cwd, sessionId: cleanSid }) : "";
+    const spec = this._resolveCommandSpec(engine, {
+      acpCommand,
+      acpArgs,
+      executableOverride,
+      env: extraEnv,
+    });
+    const envDataHome = String(extraEnv?.XDG_DATA_HOME || spec.env?.XDG_DATA_HOME || "").trim();
+    const baseExactKey = cleanSid ? buildPoolKey({ engine: spec.engine, cwd, sessionId: cleanSid }) : "";
+    const exactKey = baseExactKey && envDataHome ? `${baseExactKey}::${normalizePathKey(envDataHome)}` : baseExactKey;
+
+    const def = resolveAcpAgentDefinition(spec.engine);
+    const mergedEnv =
+      def?.env || spec.env || extraEnv
+        ? { ...(def?.env || {}), ...(this.env || {}), ...(spec.env || {}), ...(extraEnv || {}) }
+        : this.env;
 
     if (exactKey && this.clients.has(exactKey)) {
       const existing = this.clients.get(exactKey);
       if (!existing.client.closed && existing.client.initialized) {
         this._clearIdleTimer(existing);
         existing.lastUsedAt = Date.now();
+        await this._applySessionModelAndEffort(existing.client, existing.acpSessionId, {
+          engine: spec.engine,
+          model,
+          effort,
+          isNewSession: false,
+          mergedEnv,
+        });
         return { entry: existing, reused: true, spec };
       }
       this.clients.delete(exactKey);
@@ -417,6 +458,13 @@ export class AcpTaskManager {
         if (existing.engine === spec.engine && existing.acpSessionId === cleanSid && !existing.client.closed) {
           this._clearIdleTimer(existing);
           existing.lastUsedAt = Date.now();
+          await this._applySessionModelAndEffort(existing.client, existing.acpSessionId, {
+            engine: spec.engine,
+            model,
+            effort,
+            isNewSession: false,
+            mergedEnv,
+          });
           return { entry: existing, reused: true, spec };
         }
         if (existing.client.closed) {
@@ -424,12 +472,11 @@ export class AcpTaskManager {
         }
       }
     }
-
     const client = this.clientFactory({
       command: spec.bin,
       args: spec.args,
       cwd,
-      env: this.env,
+      env: mergedEnv,
       config: this.config,
       policyMode,
     });
@@ -517,9 +564,48 @@ export class AcpTaskManager {
       }
     }
 
-    const sessionState = client._sessions?.get?.(effectiveSessionId);
+    await this._applySessionModelAndEffort(client, effectiveSessionId, {
+      engine: spec.engine,
+      model,
+      effort,
+      isNewSession: !cleanSid,
+      mergedEnv,
+    });
+
+    entry.acpSessionId = effectiveSessionId;
+    entry.key = buildPoolKey({ engine: spec.engine, cwd, sessionId: effectiveSessionId });
+    this.clients.set(entry.key, entry);
+
+    return { entry, reused: false, spec };
+  }
+
+  async _applySessionModelAndEffort(client, sessionId, { engine = "", model = "", effort = "", isNewSession = false, mergedEnv = null } = {}) {
+    if (!client || !sessionId) return;
+    const sessionState = client._sessions?.get?.(sessionId);
     const configOpts = Array.isArray(sessionState?.configOptions) ? sessionState.configOptions : [];
-    const cleanModel = String(model || "").trim();
+    const envForDefaults = { ...(mergedEnv || this.env || {}), ...(this.config?.state?.defaultModelEnv || {}) };
+    const resolved = isNewSession
+      ? resolveEngineDispatchDefaults(engine, {
+          model,
+          effort,
+          homeDir: this.homeDir,
+          env: envForDefaults,
+          allowNativeFallback: true,
+        })
+      : engine === "antigravity" && (String(model || "").trim() || String(effort || "").trim())
+      ? resolveEngineDispatchDefaults("antigravity", {
+          model,
+          effort,
+          homeDir: this.homeDir,
+          env: envForDefaults,
+          allowNativeFallback: Boolean(String(effort || "").trim()),
+        })
+      : {
+          model: String(model || "").trim(),
+          effort: normalizeEffortToken(effort),
+        };
+
+    const cleanModel = String(resolved.model || "").trim();
     if (cleanModel) {
       const modelOpt = configOpts.find((o) => {
         const key = String(o?.category || o?.id || "").toLowerCase();
@@ -527,39 +613,33 @@ export class AcpTaskManager {
       });
       if (modelOpt && typeof client.setConfigOption === "function") {
         try {
-          await client.setConfigOption(effectiveSessionId, modelOpt.id, cleanModel);
+          await client.setConfigOption(sessionId, modelOpt.id, cleanModel);
         } catch (err) {
           console.warn(`[AcpManager] Failed to set model '${cleanModel}':`, err instanceof Error ? err.message : String(err));
         }
       } else if (typeof client._sendRequest === "function" && sessionState?.models) {
         try {
-          await client._sendRequest("session/set_model", { sessionId: effectiveSessionId, modelId: cleanModel });
+          await client._sendRequest("session/set_model", { sessionId, modelId: cleanModel });
         } catch (err) {
           console.warn(`[AcpManager] session/set_model '${cleanModel}' failed:`, err instanceof Error ? err.message : String(err));
         }
       }
     }
 
-    const cleanEffort = String(effort || "").trim().toLowerCase();
-    if (cleanEffort && cleanEffort !== "auto" && cleanEffort !== "default") {
+    const cleanEffort = normalizeEffortToken(resolved.effort);
+    if (cleanEffort) {
       const effOpt = configOpts.find((o) => {
         const key = String(o?.category || o?.id || "").toLowerCase();
         return key === "thought_level" || key === "reasoning_effort" || key === "effort";
       });
       if (effOpt && typeof client.setConfigOption === "function") {
         try {
-          await client.setConfigOption(effectiveSessionId, effOpt.id, cleanEffort);
+          await client.setConfigOption(sessionId, effOpt.id, cleanEffort);
         } catch (err) {
           console.warn(`[AcpManager] Failed to set effort '${cleanEffort}':`, err instanceof Error ? err.message : String(err));
         }
       }
     }
-
-    entry.acpSessionId = effectiveSessionId;
-    entry.key = buildPoolKey({ engine: spec.engine, cwd, sessionId: effectiveSessionId });
-    this.clients.set(entry.key, entry);
-
-    return { entry, reused: false, spec };
   }
 
   _buildTimelineSnapshot(run) {
@@ -669,6 +749,8 @@ export class AcpTaskManager {
     policyMode = "default",
     acpCommand = "",
     acpArgs = [],
+    executableOverride = "",
+    env = null,
   }) {
     if (!this.hub?.store) {
       throw new Error("AcpTaskManager requires an AgentHub instance.");
@@ -684,6 +766,8 @@ export class AcpTaskManager {
       policyMode,
       acpCommand,
       acpArgs,
+      executableOverride,
+      env,
     });
 
     const acpSessionId = entry.acpSessionId;
@@ -905,16 +989,23 @@ export class AcpTaskManager {
       this._emitChange({ type: "task_updated", taskId, status: "input_required", pendingPermission: pending });
 
       const currentTask = this.hub.store.getTask(taskId);
-      const notifyTarget = currentTask?.replyTo || currentTask?.fromAgent;
-      if (notifyTarget && notifyTarget !== "web-ui" && !run.permissionAlertedIds.has(pending.requestId)) {
+      if (currentTask && !run.permissionAlertedIds.has(pending.requestId)) {
         run.permissionAlertedIds.add(pending.requestId);
         try {
-          this.hub.store.enqueueMessage({
-            toAgent: notifyTarget,
-            fromAgent: currentTask.targetAgent || spec.engine,
-            taskId,
-            message: `[LocalMCP][等待授权] 任务 ${taskId} (${spec.engine}) 请求授权：${pending.title}。可执行 options: ${pending.options.map((o) => o.optionId).join(", ")}。请调用 agent_notify(task_id="${taskId}", message="allow"|"deny"|"<optionId>") 回复。`,
-          });
+          if (typeof this.hub.deliverApprovalNotification === "function") {
+            this.hub.deliverApprovalNotification(currentTask, { source: "acp", approval: pending });
+          } else {
+            const notifyTarget = currentTask?.replyTo || currentTask?.fromAgent;
+            if (notifyTarget && notifyTarget !== "web-ui") {
+              this.hub.store.enqueueMessage({
+                toAgent: notifyTarget,
+                fromAgent: currentTask.targetAgent || spec.engine,
+                taskId,
+                title: `[等待审批] ACP 任务 ${taskId}`,
+                content: `[LocalMCP][等待授权] 任务 ${taskId} (${spec.engine}) 请求授权：${pending.title}。requestId=${pending.requestId}。可执行 options: ${pending.options.map((o) => o.optionId).join(", ")}。请调用 agent_notify(task_id="${taskId}", message="allow"|"deny"|"<optionId>") 回复。`,
+              });
+            }
+          }
         } catch {}
       }
 
@@ -960,6 +1051,13 @@ export class AcpTaskManager {
 
     // Launch prompt turn asynchronously so dispatchTask returns immediately with sessionId & taskId.
     void (async () => {
+      const releaseActiveRun = () => {
+        entry.activeTaskId = "";
+        entry.onUpdate = null;
+        entry.onPermissionRequest = null;
+        entry.onClose = null;
+        this.taskRuns.delete(taskId);
+      };
       try {
         const result = await entry.client.prompt({
           sessionId: acpSessionId,
@@ -973,6 +1071,16 @@ export class AcpTaskManager {
         run.status = finalStatus;
 
         const finalText = String(result?.text || "").trim();
+        this._recordKnownSession({
+          engine: spec.engine,
+          sessionId: effectiveTaskSessionId,
+          cwd: resolvedCwd,
+          preview: (finalText || String(prompt || "")).slice(0, 140),
+          status: "idle",
+        });
+        this._persistTimelineNow(run);
+        releaseActiveRun();
+
         this.hub.store.updateTask(taskId, {
           status: finalStatus,
           stopReason,
@@ -991,15 +1099,6 @@ export class AcpTaskManager {
               : `ACP turn completed (${stopReason})`,
         });
 
-        this._recordKnownSession({
-          engine: spec.engine,
-          sessionId: effectiveTaskSessionId,
-          cwd: resolvedCwd,
-          preview: (finalText || String(prompt || "")).slice(0, 140),
-          status: "idle",
-        });
-
-        this._persistTimelineNow(run);
         this._emitChange({ type: "task_updated", taskId, status: finalStatus });
 
         const latest = this.hub.store.getTask(taskId);
@@ -1020,13 +1119,6 @@ export class AcpTaskManager {
             `\n[error] ${msg}${tail ? `\n${tail}` : ""}\n`
           );
         }
-        this.hub.store.updateTask(taskId, {
-          status: finalStatus,
-          statusMessage: isCancel ? "ACP task cancelled." : msg,
-          ...(finalStatus === "failed"
-            ? { error: { code: err?.code ?? ACP_ERROR_CODES.INTERNAL_ERROR, message: msg } }
-            : {}),
-        });
         this._recordKnownSession({
           engine: spec.engine,
           sessionId: effectiveTaskSessionId,
@@ -1034,6 +1126,15 @@ export class AcpTaskManager {
           status: finalStatus === "failed" ? "error" : "idle",
         });
         this._persistTimelineNow(run);
+        releaseActiveRun();
+
+        this.hub.store.updateTask(taskId, {
+          status: finalStatus,
+          statusMessage: isCancel ? "ACP task cancelled." : msg,
+          ...(finalStatus === "failed"
+            ? { error: { code: err?.code ?? ACP_ERROR_CODES.INTERNAL_ERROR, message: msg } }
+            : {}),
+        });
         this._emitChange({ type: "task_updated", taskId, status: finalStatus });
 
         const latest = this.hub.store.getTask(taskId);
@@ -1041,11 +1142,7 @@ export class AcpTaskManager {
           this.hub.store.setAgentStatus(latest.targetAgent, "idle");
         }
       } finally {
-        entry.activeTaskId = "";
-        entry.onUpdate = null;
-        entry.onPermissionRequest = null;
-        entry.onClose = null;
-        this.taskRuns.delete(taskId);
+        releaseActiveRun();
         if (!entry.client.closed && !this.closing) {
           this._scheduleIdleEviction(entry.key);
         }
@@ -1206,6 +1303,8 @@ export function createAcpProvider({ def, env = process.env, homeDir = os.homedir
       cwd,
       sessionId = "",
       modeId = "",
+      model = "",
+      effort = "",
       policyMode = "default",
       acpCommand = "",
       acpArgs = [],
@@ -1220,6 +1319,8 @@ export function createAcpProvider({ def, env = process.env, homeDir = os.homedir
         cwd,
         sessionId,
         modeId,
+        model,
+        effort,
         policyMode,
         acpCommand,
         acpArgs,

@@ -8,6 +8,12 @@ import {
   inspectOpenCodeAuth,
 } from "../availability.js";
 import { pushViaCua } from "../cua-push.js";
+import {
+  buildOpenCodeLocationEnv,
+  discoverOpenCodeLocations,
+} from "../embedded-runtimes.js";
+import { resolveEngineDispatchDefaults } from "../model-catalog.js";
+import { findOpenCodeSessionContext } from "../../ui/sessions/opencode.js";
 import { sanitizeSensitiveText } from "../store.js";
 import {
   PLATFORM,
@@ -23,6 +29,7 @@ import {
   formatCuaDispatchResult,
   spawnAsyncCli,
 } from "./cli-runner.js";
+import { createOpenCodeRpcRuntime } from "./opencode-rpc.js";
 
 export function parseOpenCodeLine(line, state) {
   try {
@@ -47,6 +54,10 @@ export function createOpenCodeAdapter({
   spawnCli: spawnCliOverride,
   serverUrls: serverUrlsOverride,
   probeServer: probeServerOverride,
+  manageServer: manageServerOption,
+  sse: sseOption,
+  spawnServer,
+  onApprovalRequired,
   cuaClient,
   checkQuarantine,
   env: envOverride,
@@ -58,6 +69,7 @@ export function createOpenCodeAdapter({
   const resolveOpenCodeBin = createBinResolver({
     findBinOverride,
     names: ["opencode"],
+    engine: "opencode",
     extraCandidates: () => [
       path.join(effectiveHome, ".opencode", "bin", PLATFORM === "win32" ? "opencode.exe" : "opencode"),
       ...(PLATFORM === "darwin" ? ["/Applications/OpenCode.app/Contents/Resources/bin/opencode"] : []),
@@ -66,8 +78,33 @@ export function createOpenCodeAdapter({
     home: effectiveHome,
   });
   const findBin = () => resolveOpenCodeBin().path;
+  const resolveHostLocationEnv = (binRes) => {
+    if (!binRes || binRes.source !== "host_bundled" || !binRes.hostId) return {};
+    const locs = discoverOpenCodeLocations({ platform: PLATFORM, home: effectiveHome, env: effectiveEnv });
+    const matched = locs.find((l) => l.hostId === binRes.hostId) || locs.find((l) => l.kind === "host_bundled");
+    return matched ? buildOpenCodeLocationEnv(matched, effectiveEnv) : {};
+  };
   const runFetch = typeof fetchOverride === "function" ? fetchOverride : fetch;
   const runSpawnCli = typeof spawnCliOverride === "function" ? spawnCliOverride : spawnAsyncCli;
+  const hasMockTransport = Boolean(
+    typeof probeServerOverride === "function" ||
+      typeof fetchOverride === "function" ||
+      typeof spawnCliOverride === "function"
+  );
+  const rpcRuntime = createOpenCodeRpcRuntime({
+    env: effectiveEnv,
+    homeDir: effectiveHome,
+    fetchImpl: runFetch,
+    spawnServer,
+    onApprovalRequired,
+  });
+  const shouldUseRpcStream = ({ activeUrl = "", profile = "" } = {}) => {
+    if (profile === "rpc" || sseOption === true || manageServerOption === true || typeof spawnServer === "function") {
+      return true;
+    }
+    if (hasMockTransport || typeof findBinOverride === "function" || manageServerOption === false) return false;
+    return Boolean(activeUrl);
+  };
 
   const candidateUrls = () => {
     if (Array.isArray(serverUrlsOverride)) return serverUrlsOverride.filter(Boolean);
@@ -115,9 +152,18 @@ export function createOpenCodeAdapter({
     return "";
   };
 
+  const baseInspector = createCliProcessInspector("OpenCode process");
+  const baseCanceller = createCliProcessCanceller({ remoteStopFromPid: false });
+
   return {
     name: "opencode",
     supportsPush: true,
+    setApprovalHandler(fn) {
+      rpcRuntime.setApprovalHandler(fn);
+    },
+    async respondToPermission(opts) {
+      return await rpcRuntime.respondToPermission(opts);
+    },
     async refreshProbe(opts = {}) {
       await Promise.all([probeServerUrl({ force: true }), winState.refresh(opts)]);
     },
@@ -128,15 +174,53 @@ export function createOpenCodeAdapter({
         typeof findBinOverride === "function"
           ? ""
           : findBundledAppExecutable("opencode", { home: effectiveHome, env: effectiveEnv });
-      const dataDir = path.join(effectiveHome, ".local", "share", "opencode");
+      const locations =
+        typeof findBinOverride === "function"
+          ? []
+          : discoverOpenCodeLocations({ platform: PLATFORM, home: effectiveHome, env: effectiveEnv });
+      const defaultDataDir = path.join(effectiveHome, ".local", "share", "opencode");
+      const dataDirs = Array.from(
+        new Set(
+          locations
+            .filter((l) => l.hasDataDir || l.hasDb || l.hasLegacyStorage)
+            .map((l) => l.opencodeDataDir)
+            .filter(Boolean)
+        )
+      );
+      if (dataDirs.length === 0 && existsSync(defaultDataDir)) {
+        dataDirs.push(defaultDataDir);
+      }
+      const embeddedHostsMap = new Map();
+      if (binRes.source === "host_bundled" && binRes.hostId) {
+        embeddedHostsMap.set(binRes.hostId, {
+          hostId: binRes.hostId,
+          hostLabel: binRes.hostLabel || binRes.hostId,
+          executable: bin,
+        });
+      }
+      for (const loc of locations) {
+        if (loc.kind !== "host_bundled" || !loc.hostId) continue;
+        const prev = embeddedHostsMap.get(loc.hostId) || {
+          hostId: loc.hostId,
+          hostLabel: loc.hostLabel || loc.hostId,
+        };
+        if (loc.bundledBin && !prev.executable) prev.executable = loc.bundledBin;
+        if (loc.hasDataDir || loc.hasDb) prev.dataDir = loc.opencodeDataDir;
+        prev.hasDb = Boolean(loc.hasDb);
+        embeddedHostsMap.set(loc.hostId, prev);
+      }
+      const embeddedHosts = Array.from(embeddedHostsMap.values());
+
       const envUrl = String(effectiveEnv.OPENCODE_SERVER_URL || effectiveEnv.OPENCODE_URL || "").trim().replace(/\/+$/, "");
-      const activeUrl = cachedServerUrl || (cachedServerAt === 0 ? envUrl : "");
+      const managedUrl = rpcRuntime.getManagedUrl();
+      const activeUrl = managedUrl || cachedServerUrl || (cachedServerAt === 0 ? envUrl : "");
       const win = winState.get();
       const windowDetected = Boolean(win.detected);
-      const opencodeAuth = !activeUrl && bin ? inspectOpenCodeAuth({ home: effectiveHome, env: effectiveEnv }) : undefined;
+      const opencodeAuth = !activeUrl && bin ? inspectOpenCodeAuth({ home: effectiveHome, env: effectiveEnv, platform: PLATFORM }) : undefined;
       const cliReady = Boolean(bin && opencodeAuth?.loggedIn);
       const desktopInstalled = Boolean(desktopExe || activeUrl || windowDetected);
       const desktopRunning = Boolean(activeUrl || windowDetected);
+      const sseSupported = Boolean(sseOption === true || manageServerOption === true || typeof spawnServer === "function" || (!hasMockTransport && (activeUrl || cliReady)));
       const transport = activeUrl
         ? "opencode_http"
         : cliReady
@@ -147,6 +231,21 @@ export function createOpenCodeAdapter({
         ? "opencode_cli"
         : "none";
       const available = Boolean(activeUrl || cliReady || windowDetected || bin);
+      const primaryHostLabel = binRes.source === "host_bundled" ? binRes.hostLabel || "" : "";
+      const primaryHostId = binRes.source === "host_bundled" ? binRes.hostId || "" : "";
+      const detail = activeUrl
+        ? `OpenCode server active at ${activeUrl}`
+        : transport === "cua_ui"
+        ? "OpenCode Desktop window ready (CUA UI)"
+        : bin
+        ? binRes.source === "host_bundled" && binRes.hostLabel
+          ? `OpenCode CLI detected (${binRes.hostLabel} bundled: ${path.basename(bin)})`
+          : embeddedHosts.length > 0
+            ? `OpenCode CLI detected (${path.basename(bin)}; + ${embeddedHosts.map((h) => h.hostLabel).join(", ")})`
+            : `OpenCode CLI detected (${path.basename(bin)})`
+        : desktopExe
+        ? "OpenCode Desktop installed (open window or install opencode CLI)"
+        : "OpenCode not installed";
       const baseProbe = {
         engine: "opencode",
         available,
@@ -158,46 +257,96 @@ export function createOpenCodeAdapter({
         desktopRunning,
         supportsPush: available,
         foregroundPush: desktopRunning,
-        queueSupported: Boolean(activeUrl),
+        queueSupported: Boolean(activeUrl || (cliReady && sseSupported)),
+        sseSupported,
         bundledBin: Boolean(bin || desktopExe),
+        ...(primaryHostId ? { hostId: primaryHostId } : {}),
+        ...(primaryHostLabel ? { hostLabel: primaryHostLabel } : {}),
+        ...(embeddedHosts.length > 0 ? { embeddedHosts } : {}),
+        ...(dataDirs.length > 0 ? { dataDirs } : {}),
         windowDetected,
         transport,
         foregroundHint: activeUrl
           ? `Live foreground push via OpenCode HTTP server (${activeUrl})`
           : cliReady
-          ? "Background execution via opencode run (start opencode serve/web for live foreground push)"
+          ? "Persistent SSE serve + prompt_async (or opencode run fallback)"
           : windowDetected
           ? "OpenCode Desktop window open (CUA foreground push ready)"
           : desktopInstalled
           ? "Open OpenCode Desktop app (or install/login opencode-ai CLI)"
           : "OpenCode not installed",
         executable: bin || desktopExe || activeUrl || "",
-        dataDir: existsSync(dataDir) ? dataDir : "",
-        detail: activeUrl
-          ? `OpenCode server active at ${activeUrl}`
-          : transport === "cua_ui"
-          ? "OpenCode Desktop window ready (CUA UI)"
-          : bin
-          ? `OpenCode CLI detected (${path.basename(bin)})`
-          : desktopExe
-          ? "OpenCode Desktop installed (open window or install opencode CLI)"
-          : "OpenCode not installed",
+        dataDir: dataDirs[0] || (existsSync(defaultDataDir) ? defaultDataDir : ""),
+        detail,
       };
       const availability = evaluateEngineAvailability(baseProbe, {
         onPath: binRes.onPath,
         cliEntry: bin,
         home: effectiveHome,
         env: effectiveEnv,
+        platform: PLATFORM,
         opencodeAuth,
       });
       return applyAvailabilityToProbe(baseProbe, availability);
     },
-    async dispatch({ prompt, cwd, model = "", title = "", foreground = false, taskId, store }) {
+    resolveSessionContext(sessionId) {
+      return findOpenCodeSessionContext(effectiveHome, sessionId, { env: effectiveEnv, platform: PLATFORM });
+    },
+    resolveSessionCwd(sessionId) {
+      return findOpenCodeSessionContext(effectiveHome, sessionId, { env: effectiveEnv, platform: PLATFORM })?.cwd || "";
+    },
+    async dispatch({ prompt, cwd, model = "", effort = "", title = "", profile = "", foreground = false, taskId, store, bin: binOverride = "", env: envOverride = null }) {
       const targetCwd = resolveCwdPath(cwd);
-      const activeUrl = await probeServerUrl();
+      const binRes = resolveOpenCodeBin();
+      const targetBin = binOverride || binRes.path;
+      const hostEnvOverrides = envOverride ? { ...envOverride } : resolveHostLocationEnv(binRes);
+      const hasEnvOverrides = Object.keys(hostEnvOverrides).length > 0;
+      const effectiveRunEnv = hasEnvOverrides ? { ...effectiveEnv, ...hostEnvOverrides } : effectiveEnv;
+      const { model: effectiveModel } = resolveEngineDispatchDefaults("opencode", {
+        model,
+        effort,
+        homeDir: effectiveHome,
+        env: effectiveRunEnv,
+        allowNativeFallback: true,
+      });
+
+      let activeUrl = rpcRuntime.getManagedUrl(hasEnvOverrides ? hostEnvOverrides : null) || (hasEnvOverrides ? "" : await probeServerUrl());
+      if (!foreground && !activeUrl && targetBin && (manageServerOption === true || profile === "rpc" || typeof spawnServer === "function" || (!hasMockTransport && typeof findBinOverride !== "function" && manageServerOption !== false))) {
+        try {
+          activeUrl = await rpcRuntime.ensureServer({
+            bin: targetBin,
+            cwd: targetCwd || effectiveHome,
+            env: hasEnvOverrides ? hostEnvOverrides : null,
+          });
+          if (!hasEnvOverrides) {
+            cachedServerUrl = activeUrl;
+            cachedServerAt = Date.now();
+          }
+        } catch {
+          activeUrl = "";
+        }
+      }
+      if (!foreground && activeUrl && shouldUseRpcStream({ activeUrl, profile })) {
+        try {
+          return await rpcRuntime.dispatchPrompt({
+            baseUrl: activeUrl,
+            prompt,
+            title,
+            cwd: targetCwd,
+            model: effectiveModel,
+            taskId,
+            store,
+            bin: targetBin,
+          });
+        } catch (err) {
+          if (manageServerOption === true || sseOption === true || profile === "rpc") {
+            throw err;
+          }
+        }
+      }
       const ocModelObj =
-        model && model.includes("/")
-          ? { providerID: model.split("/")[0], modelID: model.split("/").slice(1).join("/") }
+        effectiveModel && effectiveModel.includes("/")
+          ? { providerID: effectiveModel.split("/")[0], modelID: effectiveModel.split("/").slice(1).join("/") }
           : undefined;
       if (!foreground && activeUrl) {
         try {
@@ -245,20 +394,27 @@ export function createOpenCodeAdapter({
         }
       }
 
-      const bin = findBin();
-      if (foreground || !bin) {
+      if (foreground || !targetBin) {
         await winState.refresh();
         if (winState.get().detected) {
           const cuaRes = await pushViaCua({ engine: "opencode", message: prompt, title, cwd: targetCwd, newSession: true, cuaClient });
           return formatCuaDispatchResult(cuaRes);
         }
-        if (!bin) throw new Error("OpenCode server is offline and opencode CLI is not installed.");
+        if (!targetBin) throw new Error("OpenCode server is offline and opencode CLI is not installed.");
       }
-      await guardMacAppQuarantine({ engine: "opencode", bin, checkQuarantine, allowCuaFallback: false });
+      await guardMacAppQuarantine({ engine: "opencode", bin: targetBin, checkQuarantine, allowCuaFallback: false });
       const args = ["run", "--format", "json"];
-      if (model) args.push("-m", model);
+      if (effectiveModel) args.push("-m", effectiveModel);
       args.push(prompt);
-      const child = runSpawnCli({ bin, args, cwd: targetCwd || cwd, taskId, store, parseLine: parseOpenCodeLine });
+      const child = runSpawnCli({
+        bin: targetBin,
+        args,
+        cwd: targetCwd || cwd,
+        ...(hasEnvOverrides ? { env: effectiveRunEnv } : {}),
+        taskId,
+        store,
+        parseLine: parseOpenCodeLine,
+      });
       return {
         pid: child.pid || null,
         status: "working",
@@ -268,9 +424,58 @@ export function createOpenCodeAdapter({
         foregroundVisible: false,
       };
     },
-    async pushMessage({ targetId, message, cwd, model = "", taskId, store }) {
+    async pushMessage({ targetId, message, cwd, model = "", profile = "", taskId, store, bin: binOverride = "", env: envOverride = null }) {
       const targetCwd = resolveCwdPath(cwd);
-      const activeUrl = await probeServerUrl();
+      const sessCtx =
+        !envOverride && targetId
+          ? findOpenCodeSessionContext(effectiveHome, targetId, { env: effectiveEnv, platform: PLATFORM })
+          : null;
+      const binRes = resolveOpenCodeBin();
+      const targetBin = binOverride || sessCtx?.bin || binRes.path;
+      const hostEnvOverrides = envOverride
+        ? { ...envOverride }
+        : sessCtx?.env && Object.keys(sessCtx.env).length > 0
+          ? { ...sessCtx.env }
+          : !sessCtx
+            ? resolveHostLocationEnv(binRes)
+            : {};
+      const hasEnvOverrides = Object.keys(hostEnvOverrides).length > 0;
+      const effectiveRunEnv = hasEnvOverrides ? { ...effectiveEnv, ...hostEnvOverrides } : effectiveEnv;
+
+      let activeUrl = rpcRuntime.getManagedUrl(hasEnvOverrides ? hostEnvOverrides : null) || (hasEnvOverrides ? "" : await probeServerUrl());
+      if (!activeUrl && targetBin && targetId && (manageServerOption === true || profile === "rpc" || typeof spawnServer === "function" || (!hasMockTransport && typeof findBinOverride !== "function" && manageServerOption !== false))) {
+        try {
+          activeUrl = await rpcRuntime.ensureServer({
+            bin: targetBin,
+            cwd: targetCwd || sessCtx?.cwd || effectiveHome,
+            env: hasEnvOverrides ? hostEnvOverrides : null,
+          });
+          if (!hasEnvOverrides) {
+            cachedServerUrl = activeUrl;
+            cachedServerAt = Date.now();
+          }
+        } catch {
+          activeUrl = "";
+        }
+      }
+      if (activeUrl && targetId && shouldUseRpcStream({ activeUrl, profile })) {
+        try {
+          return await rpcRuntime.dispatchPrompt({
+            baseUrl: activeUrl,
+            sessionId: targetId,
+            prompt: message,
+            cwd: targetCwd,
+            model,
+            taskId,
+            store,
+            bin: targetBin,
+          });
+        } catch (err) {
+          if (manageServerOption === true || sseOption === true || profile === "rpc") {
+            throw err;
+          }
+        }
+      }
       const ocModelObj =
         model && model.includes("/")
           ? { providerID: model.split("/")[0], modelID: model.split("/").slice(1).join("/") }
@@ -303,6 +508,7 @@ export function createOpenCodeAdapter({
               delivered: true,
               transport: "opencode_http",
               foregroundVisible: true,
+              remoteStopSupported: false,
               output: text || `Delivered to OpenCode session ${targetId}`,
             };
           }
@@ -311,17 +517,16 @@ export function createOpenCodeAdapter({
         }
       }
 
-      const bin = findBin();
-      if (!bin || !targetId) {
+      if (!targetBin || !targetId) {
         await winState.refresh();
         if (winState.get().detected) {
           return await pushViaCua({ engine: "opencode", message, cwd: targetCwd, cuaClient });
         }
-        if (!bin) throw new Error("OpenCode server is offline and opencode CLI is not installed.");
+        if (!targetBin) throw new Error("OpenCode server is offline and opencode CLI is not installed.");
       }
       const guard = await guardMacAppQuarantine({
         engine: "opencode",
-        bin,
+        bin: targetBin,
         checkQuarantine,
         winState,
         cuaClient,
@@ -332,7 +537,15 @@ export function createOpenCodeAdapter({
       const args = ["run", "--session", targetId, "--format", "json"];
       if (model) args.push("-m", model);
       args.push(message);
-      const child = runSpawnCli({ bin, args, cwd, taskId, store, parseLine: parseOpenCodeLine });
+      const child = runSpawnCli({
+        bin: targetBin,
+        args,
+        cwd,
+        ...(hasEnvOverrides ? { env: effectiveRunEnv } : {}),
+        taskId,
+        store,
+        parseLine: parseOpenCodeLine,
+      });
       return {
         delivered: true,
         transport: "opencode_cli",
@@ -340,7 +553,20 @@ export function createOpenCodeAdapter({
         pid: child.pid || null,
       };
     },
-    inspect: createCliProcessInspector("OpenCode process"),
-    cancel: createCliProcessCanceller({ remoteStopFromPid: false }),
+    async inspect(task) {
+      if (task?.transport === "opencode_http" && task?.remoteStopSupported) {
+        return null;
+      }
+      return await baseInspector(task);
+    },
+    async cancel(task, reason) {
+      if (task?.transport === "opencode_http" && task?.remoteStopSupported) {
+        return await rpcRuntime.abortTurn(task, reason);
+      }
+      return await baseCanceller(task, reason);
+    },
+    async close() {
+      await rpcRuntime.close();
+    },
   };
 }

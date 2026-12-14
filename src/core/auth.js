@@ -7,6 +7,7 @@ import {
   extractCredentialFromInput,
   renderAuthPageHtml,
 } from "./auth-page.js";
+import { extractRequestOrigin } from "./remote-links.js";
 
 export { extractCredentialFromInput };
 
@@ -38,11 +39,191 @@ async function readRequestBody(req, maxBytes = 65536) {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-export function createAuthService({ config }) {
+export const UI_SESSION_TTL_SECONDS = 30 * 24 * 3600;
+export const UI_SESSION_TTL_MS = UI_SESSION_TTL_SECONDS * 1000;
+export const UI_SESSION_RENEW_INTERVAL_MS = 24 * 60 * 60 * 1000;
+export const UI_SESSION_TOKEN_PREFIX = "lmcp_ui_v3.";
+export const TRUSTED_MOBILE_ORIGINS = Object.freeze([
+  "https://appassets.androidplatform.net",
+  "http://appassets.androidplatform.net",
+]);
+
+export function isTrustedMobileOrigin(rawOrigin) {
+  const normalized = String(rawOrigin || "").trim().replace(/\/+$/, "").toLowerCase();
+  if (!normalized) return false;
+  return TRUSTED_MOBILE_ORIGINS.includes(normalized);
+}
+
+export function signUiSessionToken({
+  secretKey = "",
+  peerToken = "",
+  peerDeviceId = "",
+  permission = "",
+  nowMs = Date.now(),
+  ttlMs = UI_SESSION_TTL_MS,
+} = {}) {
+  const iat = Math.floor(Number(nowMs));
+  const ttl = Math.max(1000, Math.floor(Number(ttlMs) || UI_SESSION_TTL_MS));
+  if (!Number.isFinite(iat)) return null;
+  const exp = iat + ttl;
+  const cleanPeerToken = String(peerToken || "").trim();
+  let payload;
+  let hmacKey;
+  if (cleanPeerToken) {
+    const pid = String(peerDeviceId || "").trim();
+    const perm = String(permission || "readonly").trim() || "readonly";
+    payload = { v: 3, iat, exp, k: "peer", pid, perm };
+    hmacKey = `lmcp-ui-session-v3:peer:${pid}:${cleanPeerToken}`;
+  } else {
+    const sk = String(secretKey || "");
+    if (!sk) return null;
+    payload = { v: 3, iat, exp, k: "sk" };
+    hmacKey = `lmcp-ui-session-v3:sk:${sk}`;
+  }
+  const payloadB64 = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+  const body = `${UI_SESSION_TOKEN_PREFIX}${payloadB64}`;
+  const sig = createHmac("sha256", hmacKey).update(body).digest("base64url");
+  return {
+    token: `${body}.${sig}`,
+    issuedAt: iat,
+    expiresAt: exp,
+    ttlSeconds: Math.floor(ttl / 1000),
+    kind: cleanPeerToken ? "peer" : "owner",
+  };
+}
+
+export function verifyUiSessionToken(
+  rawToken,
+  {
+    secretKey = "",
+    peerToken = "",
+    resolvePeerCredential = null,
+    nowMs = Date.now(),
+    ttlMs = UI_SESSION_TTL_MS,
+    renewIntervalMs = UI_SESSION_RENEW_INTERVAL_MS,
+  } = {}
+) {
+  const raw = String(rawToken || "").trim();
+  const now = Number(nowMs);
+  if (!raw || !Number.isFinite(now)) return null;
+  const ttl = Math.max(1000, Number(ttlMs) || UI_SESSION_TTL_MS);
+  const renewInterval = Math.max(0, Number(renewIntervalMs) || UI_SESSION_RENEW_INTERVAL_MS);
+
+  if (raw.startsWith(UI_SESSION_TOKEN_PREFIX)) {
+    const rest = raw.slice(UI_SESSION_TOKEN_PREFIX.length);
+    const dotIdx = rest.indexOf(".");
+    if (dotIdx <= 0 || rest.indexOf(".", dotIdx + 1) !== -1) return null;
+    const payloadB64 = rest.slice(0, dotIdx);
+    const sig = rest.slice(dotIdx + 1);
+    if (!payloadB64 || !sig) return null;
+    let payload;
+    try {
+      payload = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8"));
+    } catch {
+      return null;
+    }
+    if (!payload || payload.v !== 3) return null;
+    const iat = Number(payload.iat);
+    const exp = Number(payload.exp);
+    if (!Number.isFinite(iat) || !Number.isFinite(exp) || iat <= 0 || exp <= iat || exp <= now) {
+      return null;
+    }
+    const body = `${UI_SESSION_TOKEN_PREFIX}${payloadB64}`;
+    const elapsedMs = Math.max(0, now - iat);
+    const remainingMs = exp - now;
+    const needsRenewal = elapsedMs >= renewInterval || remainingMs <= ttl - renewInterval;
+
+    if (payload.k === "peer") {
+      const pid = String(payload.pid || "").trim();
+      let cred = null;
+      if (typeof resolvePeerCredential === "function") {
+        cred = resolvePeerCredential(pid);
+      } else if (peerToken) {
+        cred = { peerToken, deviceId: pid, permission: payload.perm || "readonly" };
+      }
+      const activePeerToken = String(cred?.peerToken || cred?.token || "").trim();
+      if (!activePeerToken) return null;
+      const expected = createHmac("sha256", `lmcp-ui-session-v3:peer:${pid}:${activePeerToken}`)
+        .update(body)
+        .digest("base64url");
+      if (!safeEqual(sig, expected)) return null;
+      return {
+        valid: true,
+        version: 3,
+        isLegacy: false,
+        kind: "peer",
+        peerDeviceId: pid || String(cred?.deviceId || ""),
+        peerAlias: String(cred?.alias || ""),
+        permission: String(cred?.permission || payload.perm || "readonly"),
+        peerToken: activePeerToken,
+        issuedAt: iat,
+        expiresAt: exp,
+        elapsedMs,
+        remainingMs,
+        needsRenewal,
+      };
+    }
+
+    if (payload.k === "sk" || !payload.k) {
+      const sk = String(secretKey || "");
+      if (!sk) return null;
+      const expected = createHmac("sha256", `lmcp-ui-session-v3:sk:${sk}`)
+        .update(body)
+        .digest("base64url");
+      if (!safeEqual(sig, expected)) return null;
+      return {
+        valid: true,
+        version: 3,
+        isLegacy: false,
+        kind: "owner",
+        issuedAt: iat,
+        expiresAt: exp,
+        elapsedMs,
+        remainingMs,
+        needsRenewal,
+      };
+    }
+
+    return null;
+  }
+
+  // Backward compatibility for legacy v2 tokens (`<expMs>.<sig>`): always trigger upgrade to v3 + SameSite=Lax.
+  const sk = String(secretKey || "");
+  if (!sk) return null;
+  const dotIdx = raw.indexOf(".");
+  if (dotIdx <= 0 || raw.indexOf(".", dotIdx + 1) !== -1) return null;
+  const expStr = raw.slice(0, dotIdx);
+  const sig = raw.slice(dotIdx + 1);
+  if (!expStr || !sig) return null;
+  const exp = Number(expStr);
+  if (!Number.isFinite(exp) || exp <= now) return null;
+  const expected = createHmac("sha256", `lmcp-ui-session-v2:${sk}`)
+    .update(expStr)
+    .digest("base64url");
+  if (!safeEqual(sig, expected)) return null;
+  const remainingMs = exp - now;
+  const issuedAt = exp - ttl;
+  return {
+    valid: true,
+    version: 2,
+    isLegacy: true,
+    kind: "owner",
+    issuedAt,
+    expiresAt: exp,
+    elapsedMs: Math.max(0, now - issuedAt),
+    remainingMs,
+    needsRenewal: true,
+  };
+}
+
+export function createAuthService({ config, now = () => Date.now() }) {
   const oauthClients = new Map();
   const oauthCodes = new Map();
+  const consumedCodes = new Map();
   const oauthTokens = new Map();
   const mcpSessions = new Map();
+  const MAX_OAUTH_CLIENTS = 128;
+  const MAX_USED_CODES = 512;
   const MAX_MCP_SESSIONS = 512;
   const MCP_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -54,11 +235,13 @@ export function createAuthService({ config }) {
 
   config?.onSecretRotated?.(() => {
     oauthCodes.clear();
+    consumedCodes.clear();
     oauthTokens.clear();
     mcpSessions.clear();
-    const sessionsPath = getSessionsStorePath();
-    if (sessionsPath) {
-      try { fs.rmSync(sessionsPath, { force: true }); } catch {}
+    for (const p of [getSessionsStorePath(), getUsedCodesStorePath()]) {
+      if (p) {
+        try { fs.rmSync(p, { force: true }); } catch {}
+      }
     }
   });
 
@@ -67,34 +250,87 @@ export function createAuthService({ config }) {
     return dir ? path.join(dir, "oauth-clients.json") : "";
   }
 
-  function loadPersistedClients() {
-    const storePath = getClientsStorePath();
-    if (!storePath || !fs.existsSync(storePath)) return;
-    try {
-      const parsed = JSON.parse(fs.readFileSync(storePath, "utf8"));
-      if (Array.isArray(parsed?.clients)) {
-        for (const item of parsed.clients) {
-          if (item?.clientId && Array.isArray(item.redirectUris)) {
-            oauthClients.set(String(item.clientId), {
-              clientId: String(item.clientId),
-              clientName: String(item.clientName || "MCP Client"),
-              redirectUris: item.redirectUris.map(String),
-            });
-          }
-        }
-      }
-    } catch {}
+  function getUsedCodesStorePath() {
+    const dir = config?.state?.artifactDir;
+    return dir ? path.join(dir, "oauth-used-codes.json") : "";
   }
 
-  function savePersistedClients() {
+  function writeJsonAtomic(storePath, data) {
+    if (!storePath) return;
+    fs.mkdirSync(path.dirname(storePath), { recursive: true });
+    const tmp = `${storePath}.${randomBytes(4).toString("hex")}.tmp`;
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", "utf8");
+      fs.renameSync(tmp, storePath);
+    } catch (err) {
+      try { fs.rmSync(tmp, { force: true }); } catch {}
+      throw err;
+    }
+  }
+
+  function normalizeClientRecord(item) {
+    const clientId = String(item?.clientId || "").trim();
+    if (!clientId || !Array.isArray(item?.redirectUris)) return null;
+    const redirectUris = Array.from(
+      new Set(item.redirectUris.map((uri) => String(uri ?? "")).filter((uri) => uri.length > 0))
+    );
+    if (redirectUris.length === 0) return null;
+    return {
+      clientId,
+      clientName: String(item.clientName || "MCP Client"),
+      redirectUris,
+    };
+  }
+
+  function readClientsFromDisk(storePath) {
+    if (!storePath || !fs.existsSync(storePath)) return [];
+    try {
+      const parsed = JSON.parse(fs.readFileSync(storePath, "utf8"));
+      if (!Array.isArray(parsed?.clients)) return [];
+      const out = [];
+      for (const item of parsed.clients) {
+        const normalized = normalizeClientRecord(item);
+        if (normalized) out.push(normalized);
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  function loadPersistedClients() {
+    const diskClients = readClientsFromDisk(getClientsStorePath());
+    for (const item of diskClients) {
+      oauthClients.set(item.clientId, item);
+    }
+  }
+
+  function savePersistedClients(touchClientId = "") {
     const storePath = getClientsStorePath();
     if (!storePath) return;
     try {
-      fs.mkdirSync(path.dirname(storePath), { recursive: true });
-      const all = Array.from(oauthClients.values()).slice(-64);
-      const tmp = `${storePath}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify({ clients: all }, null, 2) + "\n", "utf8");
-      fs.renameSync(tmp, storePath);
+      const merged = new Map();
+      for (const item of readClientsFromDisk(storePath)) {
+        merged.set(item.clientId, item);
+      }
+      for (const [cid, item] of oauthClients.entries()) {
+        const normalized = normalizeClientRecord(item);
+        if (normalized) {
+          merged.delete(cid);
+          merged.set(cid, normalized);
+        }
+      }
+      if (touchClientId && merged.has(touchClientId)) {
+        const touched = merged.get(touchClientId);
+        merged.delete(touchClientId);
+        merged.set(touchClientId, touched);
+      }
+      const all = Array.from(merged.values()).slice(-MAX_OAUTH_CLIENTS);
+      oauthClients.clear();
+      for (const item of all) {
+        oauthClients.set(item.clientId, item);
+      }
+      writeJsonAtomic(storePath, { clients: all });
     } catch {}
   }
 
@@ -103,46 +339,112 @@ export function createAuthService({ config }) {
     return dir ? path.join(dir, "mcp-sessions.json") : "";
   }
 
-  function loadPersistedMcpSessions() {
-    const storePath = getSessionsStorePath();
-    if (!storePath || !fs.existsSync(storePath)) return;
-    const now = Date.now();
+  function readMcpSessionsFromDisk(storePath, now = Date.now()) {
+    if (!storePath || !fs.existsSync(storePath)) return [];
     try {
       const parsed = JSON.parse(fs.readFileSync(storePath, "utf8"));
       if (parsed?.authFingerprint && parsed.authFingerprint !== getAuthFingerprint()) {
-        return;
+        return [];
       }
-      if (Array.isArray(parsed?.sessions)) {
-        for (const item of parsed.sessions) {
-          if (item?.sessionId && Number(item.expiresAt) > now) {
-            mcpSessions.set(String(item.sessionId), {
-              sessionId: String(item.sessionId),
-              clientName: String(item.clientName || "").slice(0, 80),
-              clientVersion: String(item.clientVersion || "").slice(0, 40),
-              clientSessionId: String(item.clientSessionId || "").slice(0, 120),
-              createdAt: Number(item.createdAt) || now,
-              lastSeenAt: Number(item.lastSeenAt) || now,
-              expiresAt: Number(item.expiresAt),
-            });
-          }
+      if (!Array.isArray(parsed?.sessions)) return [];
+      const out = [];
+      for (const item of parsed.sessions) {
+        if (item?.sessionId && Number(item.expiresAt) > now) {
+          out.push({
+            sessionId: String(item.sessionId),
+            clientName: String(item.clientName || "").slice(0, 80),
+            clientVersion: String(item.clientVersion || "").slice(0, 40),
+            clientSessionId: String(item.clientSessionId || "").slice(0, 120),
+            createdAt: Number(item.createdAt) || now,
+            lastSeenAt: Number(item.lastSeenAt) || now,
+            expiresAt: Number(item.expiresAt),
+          });
         }
       }
-    } catch {}
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  function loadPersistedMcpSessions() {
+    const now = Date.now();
+    for (const item of readMcpSessionsFromDisk(getSessionsStorePath(), now)) {
+      const existing = mcpSessions.get(item.sessionId);
+      if (!existing || item.lastSeenAt > existing.lastSeenAt) {
+        mcpSessions.set(item.sessionId, item);
+      }
+    }
   }
 
   function savePersistedMcpSessions() {
     const storePath = getSessionsStorePath();
     if (!storePath) return;
+    const now = Date.now();
     try {
-      fs.mkdirSync(path.dirname(storePath), { recursive: true });
-      const all = Array.from(mcpSessions.values()).slice(-MAX_MCP_SESSIONS);
-      const tmp = `${storePath}.${randomBytes(4).toString("hex")}.tmp`;
-      fs.writeFileSync(
-        tmp,
-        JSON.stringify({ authFingerprint: getAuthFingerprint(), sessions: all }, null, 2) + "\n",
-        "utf8"
-      );
-      fs.renameSync(tmp, storePath);
+      const merged = new Map();
+      for (const item of readMcpSessionsFromDisk(storePath, now)) {
+        merged.set(item.sessionId, item);
+      }
+      for (const [sid, entry] of mcpSessions.entries()) {
+        if (entry && entry.expiresAt > now) {
+          merged.delete(sid);
+          merged.set(sid, entry);
+        }
+      }
+      const all = Array.from(merged.values()).slice(-MAX_MCP_SESSIONS);
+      writeJsonAtomic(storePath, { authFingerprint: getAuthFingerprint(), sessions: all });
+    } catch {}
+  }
+
+  function readUsedCodesFromDisk(storePath, now = Date.now()) {
+    if (!storePath || !fs.existsSync(storePath)) return [];
+    try {
+      const parsed = JSON.parse(fs.readFileSync(storePath, "utf8"));
+      if (parsed?.authFingerprint && parsed.authFingerprint !== getAuthFingerprint()) {
+        return [];
+      }
+      if (!Array.isArray(parsed?.used)) return [];
+      return parsed.used
+        .filter((item) => item?.id && Number(item.exp) > now)
+        .map((item) => ({ id: String(item.id), exp: Number(item.exp) }));
+    } catch {
+      return [];
+    }
+  }
+
+  function isCodeConsumed(codeHash) {
+    const now = Date.now();
+    for (const [id, exp] of consumedCodes) {
+      if (exp <= now) consumedCodes.delete(id);
+    }
+    const memExp = consumedCodes.get(codeHash);
+    if (memExp && memExp > now) return true;
+    for (const item of readUsedCodesFromDisk(getUsedCodesStorePath(), now)) {
+      consumedCodes.set(item.id, item.exp);
+    }
+    const syncedExp = consumedCodes.get(codeHash);
+    return Boolean(syncedExp && syncedExp > now);
+  }
+
+  function markCodeConsumed(codeHash, expiresAt) {
+    const now = Date.now();
+    const exp = Math.max(now + 1000, Number(expiresAt) || now + 5 * 60 * 1000);
+    consumedCodes.set(codeHash, exp);
+    const storePath = getUsedCodesStorePath();
+    if (!storePath) return;
+    try {
+      const merged = new Map();
+      for (const item of readUsedCodesFromDisk(storePath, now)) {
+        merged.set(item.id, item.exp);
+      }
+      for (const [id, e] of consumedCodes.entries()) {
+        if (e > now) merged.set(id, e);
+      }
+      const used = Array.from(merged.entries())
+        .slice(-MAX_USED_CODES)
+        .map(([id, e]) => ({ id, exp: e }));
+      writeJsonAtomic(storePath, { authFingerprint: getAuthFingerprint(), used });
     } catch {}
   }
 
@@ -154,6 +456,59 @@ export function createAuthService({ config }) {
     if (!base) return "";
     const pin = String(config?.state?.controlPin || "");
     return createHash("sha256").update(`localmcp-oauth-${kind}:${base}\0${pin}`).digest();
+  }
+
+  function signStatelessOAuthCode({ clientId, redirectUri, codeChallenge, codeChallengeMethod, scope, expiresAt }) {
+    const key = getTokenSigningKey("code");
+    if (!key) return "";
+    const payload = Buffer.from(
+      JSON.stringify({
+        k: "ac",
+        c: String(clientId || ""),
+        r: String(redirectUri || ""),
+        h: String(codeChallenge || ""),
+        m: String(codeChallengeMethod || "S256"),
+        s: String(scope || "local.read local.control"),
+        e: Number(expiresAt),
+        af: getAuthFingerprint().slice(0, 16),
+        n: randomBytes(8).toString("base64url"),
+      }),
+      "utf8"
+    ).toString("base64url");
+    const sig = createHmac("sha256", key).update(payload).digest("base64url");
+    return `lmcp_ac_${payload}.${sig}`;
+  }
+
+  function verifyStatelessOAuthCode(code) {
+    const prefix = "lmcp_ac_";
+    if (typeof code !== "string" || !code.startsWith(prefix)) return null;
+    const key = getTokenSigningKey("code");
+    if (!key) return null;
+    const body = code.slice(prefix.length);
+    const dotIdx = body.indexOf(".");
+    if (dotIdx <= 0) return null;
+    const payloadB64 = body.slice(0, dotIdx);
+    const providedSig = body.slice(dotIdx + 1);
+    const expectedSig = createHmac("sha256", key).update(payloadB64).digest("base64url");
+    if (!safeEqual(providedSig, expectedSig)) return null;
+    try {
+      const decoded = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8"));
+      if (decoded?.k !== "ac") return null;
+      if (decoded?.af !== getAuthFingerprint().slice(0, 16)) return null;
+      const expiresAt = Number(decoded?.e || 0);
+      if (!expiresAt || expiresAt <= Date.now()) return null;
+      return {
+        clientId: String(decoded.c || ""),
+        redirectUri: String(decoded.r || ""),
+        codeChallenge: String(decoded.h || ""),
+        codeChallengeMethod: String(decoded.m || "S256"),
+        scope: String(decoded.s || ""),
+        expiresAt,
+        authFingerprint: getAuthFingerprint(),
+      };
+    } catch {
+      return null;
+    }
   }
 
   function signStatelessOAuthToken(kind, { clientId, scope, expiresAt }) {
@@ -300,7 +655,11 @@ export function createAuthService({ config }) {
   function lookupMcpSession(sessionId) {
     const sid = String(sessionId || "").trim();
     if (!sid) return null;
-    const entry = mcpSessions.get(sid);
+    let entry = mcpSessions.get(sid);
+    if (!entry) {
+      loadPersistedMcpSessions();
+      entry = mcpSessions.get(sid);
+    }
     if (!entry) return null;
     const now = Date.now();
     if (entry.expiresAt <= now) {
@@ -348,6 +707,9 @@ export function createAuthService({ config }) {
     const queryClient = String(params?.get("client") || params?.get("agent") || "").trim().slice(0, 80);
     const querySession = String(params?.get("session") || "").trim().slice(0, 120);
     const oauthClientId = baseAuth?.kind === "oauth" ? String(baseAuth.clientId || "").trim() : "";
+    if (oauthClientId && !oauthClients.has(oauthClientId)) {
+      loadPersistedClients();
+    }
     const oauthClientName = oauthClientId ? String(oauthClients.get(oauthClientId)?.clientName || oauthClientId) : "";
     const userAgent = String(headers["user-agent"] || "").trim();
     const compactUa = userAgent ? userAgent.split(/\s+/)[0].slice(0, 60) : "";
@@ -427,6 +789,7 @@ export function createAuthService({ config }) {
     }
     return {
       ...baseAuth,
+      requestOrigin: extractRequestOrigin(req, config.state.port),
       caller: resolveCaller(req, url, baseAuth),
     };
   }
@@ -502,11 +865,15 @@ export function createAuthService({ config }) {
   async function handleRegister(req, res) {
     try {
       const body = JSON.parse((await readRequestBody(req)) || "{}");
-      const redirectUris = Array.isArray(body.redirect_uris) ? body.redirect_uris.map(String) : [];
-      if (redirectUris.length === 0) {
-        sendJson(res, 400, { error: "invalid_client_metadata", error_description: "redirect_uris is required." });
+      const rawRedirectUris = Array.isArray(body.redirect_uris) ? body.redirect_uris : [];
+      if (rawRedirectUris.length === 0 || rawRedirectUris.some((uri) => typeof uri !== "string" || !uri || uri.trim() !== uri)) {
+        sendJson(res, 400, {
+          error: rawRedirectUris.length === 0 ? "invalid_client_metadata" : "invalid_redirect_uri",
+          error_description: "redirect_uris is required.",
+        });
         return;
       }
+      const redirectUris = Array.from(new Set(rawRedirectUris));
       if (redirectUris.some(uri => {
         try {
           const url = new URL(uri);
@@ -523,7 +890,7 @@ export function createAuthService({ config }) {
         clientName: String(body.client_name || "MCP Client"),
         redirectUris,
       });
-      savePersistedClients();
+      savePersistedClients(clientId);
       sendJson(res, 201, {
         client_id: clientId,
         client_name: String(body.client_name || "MCP Client"),
@@ -547,12 +914,12 @@ export function createAuthService({ config }) {
     const providedPin = extractCredentialFromInput(submitted.get("pin") || "");
     const explicitLang = submitted.get("lang") || url?.searchParams?.get("lang") || "";
 
-    let client = oauthClients.get(clientId);
-    if (!client) {
+    let client = clientId ? oauthClients.get(clientId) : null;
+    if (!client || !redirectUri || !client.redirectUris.includes(redirectUri)) {
       loadPersistedClients();
-      client = oauthClients.get(clientId);
+      client = clientId ? oauthClients.get(clientId) : null;
     }
-    if (!client || !client.redirectUris.includes(redirectUri)) {
+    if (!client || !redirectUri || !client.redirectUris.includes(redirectUri)) {
       sendJson(res, 400, { error: "invalid_client", error_description: "Unknown client_id or redirect_uri." });
       return;
     }
@@ -601,16 +968,27 @@ export function createAuthService({ config }) {
         res.writeHead(403, { "content-type": "text/html; charset=utf-8" }).end(errHtml);
         return;
       }
-      const code = randomToken(24);
-      oauthCodes.set(code, {
+      const expiresAt = Date.now() + 5 * 60 * 1000;
+      const statelessCode = signStatelessOAuthCode({
         clientId,
         redirectUri,
         codeChallenge,
         codeChallengeMethod,
         scope,
-        expiresAt: Date.now() + 5 * 60 * 1000,
-        authFingerprint: getAuthFingerprint(),
+        expiresAt,
       });
+      const code = statelessCode || randomToken(24);
+      if (!statelessCode) {
+        oauthCodes.set(code, {
+          clientId,
+          redirectUri,
+          codeChallenge,
+          codeChallengeMethod,
+          scope,
+          expiresAt,
+          authFingerprint: getAuthFingerprint(),
+        });
+      }
       const dest = new URL(redirectUri);
       dest.searchParams.set("code", code);
       dest.searchParams.set("iss", publicOrigin(req));
@@ -690,8 +1068,19 @@ export function createAuthService({ config }) {
       const redirectUri = String(params.get("redirect_uri") || "");
       const codeVerifier = String(params.get("code_verifier") || "");
 
-      const record = oauthCodes.get(code);
-      oauthCodes.delete(code);
+      let record = oauthCodes.get(code) || null;
+      if (record) {
+        oauthCodes.delete(code);
+      } else if (code.startsWith("lmcp_ac_")) {
+        const verifiedCode = verifyStatelessOAuthCode(code);
+        if (verifiedCode) {
+          const codeHash = createHash("sha256").update(code).digest("hex").slice(0, 24);
+          if (!isCodeConsumed(codeHash)) {
+            markCodeConsumed(codeHash, verifiedCode.expiresAt);
+            record = verifiedCode;
+          }
+        }
+      }
       if (!record || record.expiresAt <= Date.now() || record.authFingerprint !== getAuthFingerprint()) {
         sendJson(res, 400, { error: "invalid_grant", error_description: "Code expired or invalid." });
         return;
@@ -741,7 +1130,21 @@ export function createAuthService({ config }) {
     hasCrossSiteWebOrigin,
     isTrustedDirectLoopback,
     extractSecretKey,
+    extractBearerToken,
     hasValidSecretKey,
+    isTrustedMobileOrigin,
+    signUiSessionToken: (opts = {}) =>
+      signUiSessionToken({
+        secretKey: config.state.secretKey,
+        nowMs: now(),
+        ...opts,
+      }),
+    verifyUiSessionToken: (rawToken, opts = {}) =>
+      verifyUiSessionToken(rawToken, {
+        secretKey: config.state.secretKey,
+        nowMs: now(),
+        ...opts,
+      }),
     registerMcpSession,
     lookupMcpSession,
     resolveCaller,

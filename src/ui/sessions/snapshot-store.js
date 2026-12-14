@@ -1,19 +1,32 @@
+import { scanAgentEcosystem } from "../../agents/ecosystem-discovery.js";
 import { discoverAgentProjects } from "../../agents/projects.js";
 import { sanitizeSensitiveText } from "../../agents/store.js";
 import { buildSessionCollaborationContext } from "../collab-nodes.js";
 import { annotateSessionsWithProjects } from "../session-index.js";
+import { scanAccioSessions } from "./accio.js";
 import { scanAntigravitySessions } from "./antigravity.js";
 import { scanClaudeSessions } from "./claude.js";
 import { scanCodexSessions } from "./codex.js";
 import {
   attachReplyCapabilities,
   getTasksGroupedBySession,
+  isFallbackSessionTitle,
   mergeCollabSummaries,
+  resolveSessionStopCapability,
   resolveSessionTaskCalibration,
 } from "./controller-helpers.js";
 import { scanDshSessions } from "./dsh.js";
+import {
+  scanClawShellAndDesktopSessions,
+  scanCoPawSessions,
+  scanMoonClawSessions,
+  scanQoderSessions,
+} from "./ecosystem.js";
+import { scanFactorySessions } from "./factory.js";
 import { scanGeminiSessions } from "./gemini.js";
+import { scanHermesSessions } from "./hermes.js";
 import { ACTIVE_MTIME_WINDOW_MS, DAY_MS, MAX_SESSIONS_PER_ENGINE, summarizeTitle } from "./io-cache.js";
+import { scanOpenClawSessions } from "./openclaw.js";
 import { scanOpenCodeSessions } from "./opencode.js";
 import { scanWorkBuddySessions } from "./workbuddy.js";
 import { scanZCodeSessions } from "./zcode.js";
@@ -56,6 +69,34 @@ export function createSnapshotStore({
     return projects;
   }
 
+  function isActiveTaskStatus(status) {
+    return status === "running" || status === "waiting";
+  }
+
+  function hasSessionDiskBacking(s) {
+    return Boolean(
+      s &&
+        (s.sourcePath ||
+          s.rolloutPath ||
+          s._dshMeta?.zstdFile ||
+          s.transport === "acp" ||
+          s.source === "codex_sqlite" ||
+          s.source === "workbuddy_sqlite" ||
+          Number(s.totalTurns || 0) > 0)
+    );
+  }
+
+  function pruneEmptyVirtualShells(byKey) {
+    const prunedIds = [];
+    for (const [id, session] of byKey.entries()) {
+      if (!hasSessionDiskBacking(session) && !isActiveTaskStatus(session?.status)) {
+        byKey.delete(id);
+        prunedIds.push(id);
+      }
+    }
+    return prunedIds;
+  }
+
   function applyTasksOverlay(byKey, probeMap) {
     const grouped = getTasksGroupedBySession(agentHub);
     const touched = [];
@@ -72,17 +113,22 @@ export function createSnapshotStore({
         nowMs
       );
       if (!auth) continue;
-      const { authTask, effStatus, canStop, pendingPermission, taskUpdatedMs } = auth;
+      const { authTask, effStatus, canStop, stopMode, remoteStopSupported, pendingPermission, taskUpdatedMs, lastError, lastErrorTaskId, lastErrorAt } = auth;
 
       if (existing) {
         existing.activeTaskId = authTask.taskId;
         if (authTask.transport) existing.transport = authTask.transport;
         existing.status = effStatus;
         existing.pendingPermission = pendingPermission;
+        existing.lastError = effStatus === "error" ? lastError : "";
+        existing.lastErrorTaskId = effStatus === "error" ? lastErrorTaskId : "";
+        existing.lastErrorAt = effStatus === "error" ? lastErrorAt : "";
         if (effStatus !== "waiting") {
           existing.pendingQuestion = null;
         }
         existing.canStop = canStop;
+        existing.stopMode = stopMode;
+        existing.remoteStopSupported = remoteStopSupported;
         if (
           (effStatus === "running" || effStatus === "waiting" || (authTask.status === "completed" && taskUpdatedMs > (existing.mtimeMs || 0))) &&
           taskUpdatedMs > (existing.mtimeMs || 0)
@@ -91,8 +137,15 @@ export function createSnapshotStore({
           existing.updatedAt = new Date(taskUpdatedMs).toISOString();
         }
         if (!existing.cwd && authTask.cwd) existing.cwd = authTask.cwd;
+        if (
+          authTask.title &&
+          !authTask.title.startsWith("Task ") &&
+          (!existing.title || isFallbackSessionTitle(existing.title))
+        ) {
+          existing.title = authTask.title;
+        }
         touched.push(existing);
-      } else {
+      } else if (isActiveTaskStatus(effStatus) || authTask.transport === "acp") {
         const ts = taskUpdatedMs || Date.now();
         const outPreview = sanitizeSensitiveText(authTask.result?.summary || authTask.statusMessage || "").slice(0, 140);
         const probeForEngine = probeMap.get(authTask.engine);
@@ -114,11 +167,16 @@ export function createSnapshotStore({
           mtimeMs: ts,
           preview: outPreview,
           pendingPermission,
+          lastError: effStatus === "error" ? lastError : "",
+          lastErrorTaskId: effStatus === "error" ? lastErrorTaskId : "",
+          lastErrorAt: effStatus === "error" ? lastErrorAt : "",
           canReply: Boolean(
             sid &&
               (probeForEngine?.available || probeForEngine?.acpSupported || authTask.transport === "acp")
           ),
           canStop,
+          stopMode,
+          remoteStopSupported,
         };
         byKey.set(key, item);
         touched.push(item);
@@ -126,25 +184,39 @@ export function createSnapshotStore({
     }
 
     for (const [id, session] of byKey.entries()) {
-      session.queuedCount = (followUpQueues.get(id) || []).length;
+      const qCount = (followUpQueues.get(id) || []).length;
+      session.queuedCount = qCount;
       if (!grouped.has(id)) {
         if (session.status === "running" || session.status === "waiting") {
           const ageMs = nowMs - (Number(session.sourceMtimeMs || session.mtimeMs || 0) || 0);
           const maxWin = session.engine === "workbuddy" ? 15 * 60_000 : session.status === "waiting" ? DAY_MS : ACTIVE_MTIME_WINDOW_MS;
           if (ageMs >= maxWin || session._logTerminalDone) {
             session.status = "ready";
-            session.canStop = false;
             session.pendingPermission = null;
             session.pendingQuestion = null;
+            session.lastError = "";
+            session.lastErrorTaskId = "";
+            session.lastErrorAt = "";
             touched.push(session);
-          } else if (
-            (session.status === "running" && (session.engine === "antigravity" || session.engine === "dsh")) ||
-            (session.status === "waiting" && session.engine === "antigravity")
-          ) {
-            session.canStop = true;
           }
-        } else if (session.canStop) {
-          session.canStop = false;
+        }
+        const stopCap = resolveSessionStopCapability({
+          engine: session.engine,
+          status: session.status,
+          transport: session.transport || "",
+          activeTask: null,
+          probe: probeMap.get(session.engine),
+          hasAlivePid: false,
+          isLiveAcp: Boolean(session.transport === "acp" && agentHub.acpManager?.hasSession?.(session.sessionId)),
+          queuedCount: qCount,
+        });
+        session.canStop = stopCap.canStop;
+        session.stopMode = stopCap.stopMode;
+        session.remoteStopSupported = stopCap.remoteStopSupported;
+      } else if (qCount > 0 && !session.canStop) {
+        session.canStop = true;
+        if (!session.stopMode || session.stopMode === "unsupported") {
+          session.stopMode = "queue_only";
         }
       }
     }
@@ -184,11 +256,28 @@ export function createSnapshotStore({
       ["codex", disabledSet.has("codex") ? [] : scanCodexSessions(homeDir, "")],
       ["claude", disabledSet.has("claude") ? [] : scanClaudeSessions(homeDir, "")],
       ["dsh", disabledSet.has("dsh") ? [] : scanDshSessions(homeDir, "")],
-      ["opencode", disabledSet.has("opencode") ? [] : scanOpenCodeSessions(homeDir, "")],
+      ["opencode", disabledSet.has("opencode") ? [] : scanOpenCodeSessions(homeDir, "", { env: agentHub?.env })],
       ["zcode", disabledSet.has("zcode") ? [] : scanZCodeSessions(homeDir, "")],
       ["workbuddy", disabledSet.has("workbuddy") ? [] : scanWorkBuddySessions(homeDir)],
       ["gemini", disabledSet.has("gemini") ? [] : scanGeminiSessions(homeDir)],
+      ["accio", disabledSet.has("accio") ? [] : scanAccioSessions(homeDir, "")],
+      ["factory-droid", disabledSet.has("factory-droid") ? [] : scanFactorySessions(homeDir, "")],
+      ["hermes", disabledSet.has("hermes") ? [] : scanHermesSessions(homeDir, "")],
+      ["openclaw", disabledSet.has("openclaw") ? [] : scanOpenClawSessions(homeDir, "", { env: agentHub?.env })],
+      ["moonclaw", disabledSet.has("moonclaw") ? [] : scanMoonClawSessions(homeDir, "", { env: agentHub?.env })],
+      ["qoder", disabledSet.has("qoder") ? [] : scanQoderSessions(homeDir, "")],
+      ["copaw", disabledSet.has("copaw") ? [] : scanCoPawSessions(homeDir, "")],
     ];
+    const coveredBucketEngines = new Set(engineBuckets.map(([eng]) => eng));
+    try {
+      const ecoScan = scanAgentEcosystem({ home: homeDir, env: agentHub?.env });
+      for (const ag of ecoScan.agents) {
+        if (coveredBucketEngines.has(ag.engine) || disabledSet.has(ag.engine)) continue;
+        coveredBucketEngines.add(ag.engine);
+        const list = scanClawShellAndDesktopSessions(homeDir, ag.engine, { env: agentHub?.env });
+        if (list.length > 0) engineBuckets.push([ag.engine, list]);
+      }
+    } catch {}
     const truncatedEngines = engineBuckets
       .filter(([, list]) => list.length >= MAX_SESSIONS_PER_ENGINE)
       .map(([eng]) => eng);
@@ -208,9 +297,11 @@ export function createSnapshotStore({
     }
 
     applyTasksOverlay(byKey, probeMap);
+    pruneEmptyVirtualShells(byKey);
 
     const sortedList = Array.from(byKey.values())
       .filter((s) => !disabledSet.has(String(s.engine || "").toLowerCase()))
+      .filter((s) => hasSessionDiskBacking(s) || isActiveTaskStatus(s.status))
       .sort((a, b) => {
         if (a.status === "running" && b.status !== "running") return -1;
         if (b.status === "running" && a.status !== "running") return 1;
@@ -248,7 +339,7 @@ export function createSnapshotStore({
         }
       }
       snapshotCache = {
-        at: now,
+        at: Date.now(),
         disabledSig,
         disabledSet,
         probes,
@@ -264,7 +355,7 @@ export function createSnapshotStore({
     }
 
     snapshotCache = {
-      at: now,
+      at: Date.now(),
       disabledSig,
       disabledSet,
       probes,
@@ -322,22 +413,52 @@ export function createSnapshotStore({
 
       attachReplyCapabilities(cachedRows, probeMap, registered);
       const byKey = new Map();
+      const staleCachedIds = [];
       for (const s of cachedRows) {
-        if (s?.id && !byKey.has(s.id)) byKey.set(s.id, s);
+        if (!s?.id || byKey.has(s.id)) continue;
+        if (!hasSessionDiskBacking(s) && !isActiveTaskStatus(s.status)) {
+          staleCachedIds.push(s.id);
+          continue;
+        }
+        byKey.set(s.id, s);
+      }
+      const knownAcpList = (agentHub.acpManager?.listKnownSessions?.() || []).filter(
+        (s) => !disabledSet.has(String(s.engine || "").toLowerCase())
+      );
+      if (knownAcpList.length > 0) {
+        attachReplyCapabilities(knownAcpList, probeMap, registered);
+        for (const ks of knownAcpList) {
+          if (!ks?.id) continue;
+          const ksStatus = ks.status === "running" || ks.status === "waiting" ? ks.status : "ready";
+          const cur = byKey.get(ks.id);
+          if (cur) {
+            cur.status = ksStatus;
+            cur.transport = ks.transport || cur.transport;
+            cur.acpSupported = true;
+            if (ksStatus !== "waiting") cur.pendingPermission = null;
+          } else {
+            byKey.set(ks.id, { ...ks, status: ksStatus });
+          }
+        }
       }
       const touchedTasks = applyTasksOverlay(byKey, probeMap);
+      const prunedOverlayIds = pruneEmptyVirtualShells(byKey);
+      const allPrunedIds = [...staleCachedIds, ...prunedOverlayIds];
       const sortedList = Array.from(byKey.values()).sort((a, b) => {
         if (a.status === "running" && b.status !== "running") return -1;
         if (b.status === "running" && a.status !== "running") return 1;
         return (b.mtimeMs || 0) - (a.mtimeMs || 0);
       });
       const collabCtx = applyCollabSummariesToList(sortedList, registered);
+      if (allPrunedIds.length > 0) {
+        uiDb.deleteSessions?.(allPrunedIds);
+      }
       if (touchedTasks.length > 0) {
         const projectsForTouched = getCachedProjects(cachedRows);
         uiDb.upsertSessions(annotateSessionsWithProjects(touchedTasks, projectsForTouched), { pruneIds: false });
       }
       snapshotCache = {
-        at: now,
+        at: Date.now(),
         disabledSig,
         disabledSet,
         probes,

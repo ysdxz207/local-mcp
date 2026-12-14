@@ -30,8 +30,10 @@ import {
 } from "./providers/dsh.js";
 import { createGeminiCliAdapter } from "./providers/gemini.js";
 import { createOpenCodeAdapter } from "./providers/opencode.js";
+import { createPiAdapter } from "./providers/pi.js";
 import { createWorkBuddyAdapter } from "./providers/workbuddy.js";
 import { createZCodeAdapter } from "./providers/zcode.js";
+import { createEcosystemAppAdapter, registerEcosystemProviders } from "./providers/ecosystem.js";
 
 export {
   isPidAlive,
@@ -52,12 +54,14 @@ export {
   createClaudeAdapter,
   createGeminiCliAdapter,
   createOpenCodeAdapter,
+  createPiAdapter,
   readDshBrowserSessionSecret,
   mintDshAuthCookie,
   createDshAdapter,
   createWorkBuddyAdapter,
   createZCodeAdapter,
   createDesktopIdeAdapter,
+  createEcosystemAppAdapter,
   discoveryProvider,
 };
 
@@ -69,6 +73,7 @@ export function createDefaultProviders(options = {}) {
     createClaudeAdapter(options),
     createGeminiCliAdapter(options),
     createOpenCodeAdapter(options),
+    createPiAdapter(options),
     createDshAdapter(options),
     createWorkBuddyAdapter(options),
     createZCodeAdapter(options),
@@ -96,21 +101,11 @@ export function createDefaultProviders(options = {}) {
   const map = new Map(list.map((p) => [p.name, p]));
   const acpEnv = options.env || process.env;
   const acpManager = options.acpManager || null;
-  for (const def of ACP_AGENT_CATALOG) {
-    if (map.has(def.engine)) continue;
-    const isBuiltInCore = def.engine === "kimi" || def.engine === "qwen-code";
-    const detected = isBuiltInCore ? null : detectAcpAgent(def, { env: acpEnv, home });
-    if (isBuiltInCore || detected?.acpSupported) {
-      map.set(
-        def.engine,
-        createAcpProvider({
-          def,
-          env: acpEnv,
-          homeDir: home,
-          acpManager,
-        })
-      );
-    }
-  }
+  registerEcosystemProviders(map, {
+    env: acpEnv,
+    homeDir: home,
+    acpManager,
+    cuaClient: options.cuaClient,
+  });
   return map;
 }

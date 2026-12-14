@@ -11,13 +11,18 @@ const {
   buildUnifiedUpdateState,
   compareSemver,
   consumeAgentUpdateNotice,
+  consumeAmbientPulseNotice,
+  consumeJustUpdatedNotice,
   consumeJustUpdatedReceipt,
   extractReleaseDigest,
+  flushUiEngagement,
   formatOneLineUpdateNotice,
   isAutoUpdateEnabledForPolicy,
   normalizeUpdatePolicy,
   parseNotesFromReleaseBody,
   readUpdatePreferences,
+  recordMcpToolCallEngagement,
+  recordUiActivity,
   writeUpdatePreferences,
 } = updateState;
 
@@ -267,7 +272,66 @@ export function consumeJustUpdatedForMcp({ config } = {}) {
   return consumeJustUpdatedReceipt({
     artifactDir: String(state.artifactDir || ""),
     currentVersion: String(state.version || ""),
+    uiLanguage: String(state.uiLanguage || "auto"),
   });
+}
+
+export function consumeJustUpdatedNoticeForMcp({ config } = {}) {
+  const state = config?.state || {};
+  return consumeJustUpdatedNotice({
+    artifactDir: String(state.artifactDir || ""),
+    currentVersion: String(state.version || ""),
+    uiLanguage: String(state.uiLanguage || "auto"),
+  });
+}
+
+export function consumeAmbientPulseNoticeForMcp({ config, agentHub = null, workbenchUrl = "", nowMs = Date.now() } = {}) {
+  const state = config?.state || {};
+  return consumeAmbientPulseNotice({
+    artifactDir: String(state.artifactDir || ""),
+    currentVersion: String(state.version || ""),
+    uiLanguage: String(state.uiLanguage || "auto"),
+    agentHub,
+    workbenchUrl,
+    nowMs,
+  });
+}
+
+export function recordUiActivityForMcp({ config, consumeJustUpdated = true, nowMs = Date.now() } = {}) {
+  const state = config?.state || {};
+  return recordUiActivity({
+    artifactDir: String(state.artifactDir || ""),
+    currentVersion: String(state.version || ""),
+    consumeJustUpdated,
+    nowMs,
+  });
+}
+
+export function recordMcpToolCallForMcp({ config, nowMs = Date.now() } = {}) {
+  const state = config?.state || {};
+  return recordMcpToolCallEngagement({
+    artifactDir: String(state.artifactDir || ""),
+    nowMs,
+  });
+}
+
+export function flushUiEngagementForMcp({ config } = {}) {
+  const state = config?.state || {};
+  return flushUiEngagement({
+    artifactDir: String(state.artifactDir || ""),
+  });
+}
+
+/**
+ * Record an MCP call and pick at most one non-nag notice (just_updated > available/ready release > 7d ambient pulse).
+ */
+export function consumeMcpResultNotice({ config, agentHub = null, workbenchUrl = "", nowMs = Date.now() } = {}) {
+  recordMcpToolCallForMcp({ config, nowMs });
+  return (
+    consumeJustUpdatedNoticeForMcp({ config }) ||
+    consumeAgentUpdateNoticeForMcp({ config, agentHub }) ||
+    consumeAmbientPulseNoticeForMcp({ config, agentHub, workbenchUrl, nowMs })
+  );
 }
 
 /**
@@ -525,7 +589,7 @@ export async function invokeSelfUpdate(
       const requestId = randomUUID();
       const timer = setTimeout(() => {
         process.off("message", onMessage);
-        reject(new Error(`Desktop supervisor self_update timed out after ${timeoutMs}ms.`));
+        reject(new Error(`Desktop supervisor localmcp_info timed out after ${timeoutMs}ms.`));
       }, timeoutMs);
 
       function onMessage(msg) {
@@ -567,7 +631,7 @@ export async function invokeSelfUpdate(
     if (resolvedAction === "reload" && supervisorRes?.reloading) {
       recordReloadNotificationMarker(artifactDir);
       try {
-        onToolsChanged?.({ reason: "self_update_reload" });
+        onToolsChanged?.({ reason: "localmcp_info_reload" });
       } catch {}
     }
 

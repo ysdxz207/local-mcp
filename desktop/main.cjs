@@ -25,6 +25,7 @@ const {
   setDeviceIconPreset,
   importCustomDeviceIcon,
 } = require("./device-icon.cjs");
+const { buildMacAppMenuKey, buildMacAppMenuTemplate } = require("./mac-menu.cjs");
 
 function isSafeExternalUrl(rawUrl) {
   const trimmed = String(rawUrl || "").trim();
@@ -56,9 +57,11 @@ function isSafeExternalUrl(rawUrl) {
 }
 const { pathToFileURL } = require("node:url");
 const {
+  applyPreparedFullUpdateLocked,
   cleanupLegacyHotUpdateArtifacts,
   cleanupLegacyNsisUserInstall,
   cleanupLegacyProgramFilesInstall,
+  cleanupStaleLkgArtifacts,
   compareSemver,
   consumePostUpdateMarker,
   consumeReconnectMarker,
@@ -71,11 +74,13 @@ const {
   launchMacDmgMoveToApplications,
   launchMacSilentInstaller,
   launchMacUninstallScript,
+  launchWindowsFastUpdater,
   launchWindowsPortableUpdater,
   launchWindowsSilentInstaller,
   launchWindowsUninstallScript,
   markBootHealthy,
   recordBootAttempt,
+  evaluateBootCrashCircuit,
   recordUpdateApplyFailure,
   recordUpdateApplySuccess,
   resolveMacAppBundlePath,
@@ -100,6 +105,13 @@ const {
   countActiveAgentTasks,
   normalizeUpdatePolicy,
 } = require("../src/core/update-state.cjs");
+const {
+  allocateAutoInstanceSlot,
+  detectCtrlLaunchModifier,
+  parseDesktopMultiInstanceArgs,
+  releaseInstanceLockFile,
+  writeInstanceLockFile,
+} = require("../src/core/instance-coordination.cjs");
 
 const APP_DISPLAY_NAME = "本地智控";
 const APP_WINDOW_TITLE = "本地智控 · LocalMCP";
@@ -113,12 +125,41 @@ const IS_HOT_RELAUNCH = process.argv.includes("--hot-relaunch");
 const IS_RECONNECT_ONCE = process.argv.includes("--reconnect-once");
 const IS_SHOW_WINDOW = process.argv.includes("--show-window");
 
+function parseUserDataDirArg(argv = process.argv) {
+  const list = Array.isArray(argv) ? argv : [];
+  for (let i = 0; i < list.length; i += 1) {
+    const arg = String(list[i] || "");
+    if (arg.startsWith("--user-data-dir=")) {
+      return arg.slice("--user-data-dir=".length).trim();
+    }
+    if (arg === "--user-data-dir" && i + 1 < list.length) {
+      return String(list[i + 1] || "").trim();
+    }
+  }
+  return "";
+}
+
+function resolveBootHealthyDelayMs(env = process.env) {
+  const raw = Number(env?.LOCAL_MCP_BOOT_HEALTHY_MS);
+  if (Number.isFinite(raw) && raw >= 200 && raw <= 60_000) {
+    return Math.round(raw);
+  }
+  return 15_000;
+}
+
 // Fix userData to a pure-ASCII, space-free directory (%APPDATA%\local-mcp / ~/Library/Application Support/local-mcp),
 // and isolate --smoke-test into a disposable temp folder so smoke runs never collide with a live desktop instance.
 app.setName(APP_DISPLAY_NAME);
 const DEFAULT_USER_DATA_DIR = path.join(app.getPath("appData"), "local-mcp");
+const MULTI_INSTANCE_ARGS = parseDesktopMultiInstanceArgs(process.argv, process.env);
+const CLI_USER_DATA_DIR = parseUserDataDirArg(process.argv);
 let SMOKE_EPHEMERAL_DIR = "";
 let FIXED_USER_DATA_DIR = DEFAULT_USER_DATA_DIR;
+let FIXED_DATA_DIR_OVERRIDE = "";
+let FIXED_INSTANCE_ID = "";
+let FIXED_INSTANCE_LABEL = "";
+let HAS_INSTANCE_SLOT_LOCK = false;
+
 if (IS_SMOKE_TEST) {
   const customSmokeDir = String(process.env.LOCAL_MCP_SMOKE_DATA_DIR || "").trim();
   if (customSmokeDir) {
@@ -128,6 +169,44 @@ if (IS_SMOKE_TEST) {
     SMOKE_EPHEMERAL_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "localmcp-smoke-"));
     FIXED_USER_DATA_DIR = SMOKE_EPHEMERAL_DIR;
   }
+} else if (MULTI_INSTANCE_ARGS.explicitMulti) {
+  const profilesRoot = IS_PORTABLE_MODE
+    ? path.join(EXE_DIR, "data-profiles")
+    : path.join(app.getPath("appData"), "local-mcp-profiles");
+  if (MULTI_INSTANCE_ARGS.profileSlug) {
+    const slug = IS_DEV_REPO ? `dev-${MULTI_INSTANCE_ARGS.profileSlug}` : MULTI_INSTANCE_ARGS.profileSlug;
+    FIXED_USER_DATA_DIR = path.join(profilesRoot, slug);
+    FIXED_DATA_DIR_OVERRIDE = FIXED_USER_DATA_DIR;
+    FIXED_INSTANCE_ID = `desktop:${slug}`;
+    FIXED_INSTANCE_LABEL = slug;
+    fs.mkdirSync(FIXED_USER_DATA_DIR, { recursive: true });
+    writeInstanceLockFile({ dataDir: FIXED_USER_DATA_DIR, instanceId: FIXED_INSTANCE_ID, mode: "desktop" });
+    HAS_INSTANCE_SLOT_LOCK = true;
+  } else if (MULTI_INSTANCE_ARGS.wantsNewInstance) {
+    const slot = allocateAutoInstanceSlot({
+      baseProfilesDir: profilesRoot,
+      prefix: IS_DEV_REPO ? "dev-instance-" : "instance-",
+      scopePrefix: "desktop",
+    });
+    FIXED_USER_DATA_DIR = slot.dataDir;
+    FIXED_DATA_DIR_OVERRIDE = slot.dataDir;
+    FIXED_INSTANCE_ID = slot.instanceId;
+    FIXED_INSTANCE_LABEL = slot.slotName;
+    HAS_INSTANCE_SLOT_LOCK = true;
+  }
+} else if (String(process.env.LOCAL_MCP_DATA_DIR || "").trim()) {
+  const customDataDir = path.resolve(String(process.env.LOCAL_MCP_DATA_DIR).trim());
+  FIXED_USER_DATA_DIR = customDataDir;
+  FIXED_DATA_DIR_OVERRIDE = customDataDir;
+  fs.mkdirSync(FIXED_USER_DATA_DIR, { recursive: true });
+} else if (CLI_USER_DATA_DIR) {
+  const customCliDataDir = path.resolve(CLI_USER_DATA_DIR);
+  FIXED_USER_DATA_DIR = customCliDataDir;
+  FIXED_DATA_DIR_OVERRIDE = customCliDataDir;
+  fs.mkdirSync(FIXED_USER_DATA_DIR, { recursive: true });
+} else if (IS_PORTABLE_MODE) {
+  FIXED_USER_DATA_DIR = path.join(EXE_DIR, "data");
+  fs.mkdirSync(FIXED_USER_DATA_DIR, { recursive: true });
 }
 app.setPath("userData", FIXED_USER_DATA_DIR);
 const STARTUP_PERF = applyChromiumStartupSwitches(app, {
@@ -141,7 +220,7 @@ if (process.platform === "win32") {
 
 function resolveRuntimePaths() {
   let migrationResult = null;
-  if (!IS_PORTABLE_MODE && !IS_DEV_REPO && !IS_SMOKE_TEST) {
+  if (!IS_PORTABLE_MODE && !IS_DEV_REPO && !IS_SMOKE_TEST && !FIXED_DATA_DIR_OVERRIDE) {
     try {
       migrationResult = migrateLegacyUserData({
         appDataDir: app.getPath("appData"),
@@ -154,6 +233,8 @@ function resolveRuntimePaths() {
 
   const dataDir = IS_SMOKE_TEST
     ? FIXED_USER_DATA_DIR
+    : FIXED_DATA_DIR_OVERRIDE
+    ? FIXED_DATA_DIR_OVERRIDE
     : IS_PORTABLE_MODE
     ? path.join(EXE_DIR, "data")
     : IS_DEV_REPO
@@ -207,15 +288,35 @@ process.on("unhandledRejection", (reason) => {
   handleStartupFatalError("unhandledRejection", msg);
 });
 
-let gotSingleInstanceLock = IS_SMOKE_TEST ? true : app.requestSingleInstanceLock();
+let gotSingleInstanceLock = IS_SMOKE_TEST
+  ? true
+  : app.requestSingleInstanceLock({
+      multiInstanceIntent: Boolean(MULTI_INSTANCE_ARGS.explicitMulti),
+    });
 if (!gotSingleInstanceLock && IS_HOT_RELAUNCH) {
   const waitBuf = new Int32Array(new SharedArrayBuffer(4));
   for (let i = 0; i < 60 && !gotSingleInstanceLock; i += 1) {
     Atomics.wait(waitBuf, 0, 0, 200);
-    gotSingleInstanceLock = app.requestSingleInstanceLock();
+    gotSingleInstanceLock = app.requestSingleInstanceLock({
+      multiInstanceIntent: Boolean(MULTI_INSTANCE_ARGS.explicitMulti),
+    });
   }
 }
 if (!gotSingleInstanceLock) {
+  if (
+    !IS_SMOKE_TEST &&
+    !IS_HOT_RELAUNCH &&
+    !MULTI_INSTANCE_ARGS.explicitMulti &&
+    detectCtrlLaunchModifier({ platform: process.platform, argv: process.argv, env: process.env })
+  ) {
+    const cleanArgs = process.argv
+      .slice(1)
+      .filter((a) => a !== "--silent" && a !== "--hot-relaunch");
+    delete process.env.LOCAL_MCP_HOT_OVERRIDE_ACTIVE;
+    delete process.env.LOCAL_MCP_BUNDLED_APP_DIR;
+    app.relaunch({ args: [...cleanArgs, "--new-instance", "--show-window"] });
+    app.exit(0);
+  }
   app.quit();
 }
 
@@ -224,6 +325,9 @@ class McpDesktopApplication {
     this.win = null;
     this.tray = null;
     this.quitting = false;
+    this.quittingFromFatal = false;
+    this.bootHealthyEligible = false;
+    this.bootHealthyMarked = false;
     this.disposedDone = false;
     this.startedAtMs = Date.now();
     this.initialUpdatePollTimer = null;
@@ -231,6 +335,8 @@ class McpDesktopApplication {
     this.idleUpdateTimer = null;
     this.overrideRendererIndex = "";
     this.lastTrayLevel = "";
+    this.lastMacAppMenuKey = "";
+    this._applyingUpdate = false;
     this.rendererWatcher = null;
     this.uiCopyMod = null;
     this.cfAuthOverlayWin = null;
@@ -257,6 +363,8 @@ class McpDesktopApplication {
       binDir: paths.binDir,
       isBundled: paths.isBundled,
       mode: paths.mode,
+      instanceId: FIXED_INSTANCE_ID,
+      isIsolatedInstance: Boolean(FIXED_INSTANCE_ID || FIXED_DATA_DIR_OVERRIDE),
     });
     this.runtime.setPerformanceContext(STARTUP_PERF.hardwareProfile);
     activeRuntimeForErrors = this.runtime;
@@ -322,6 +430,26 @@ class McpDesktopApplication {
     });
     this.runtime?.setPerformanceContext?.(profile);
     return profile;
+  }
+
+  isMainWindowVisibleForeground() {
+    const win = this.win;
+    return Boolean(win && !win.isDestroyed() && win.isVisible() && !win.isMinimized());
+  }
+
+  sendInAppToast(message, { isError = false, durationMs = 0 } = {}) {
+    const msg = String(message || "").trim();
+    if (!msg || !this.isMainWindowVisibleForeground()) return false;
+    try {
+      this.win.webContents.send("mcp-desktop:toast", {
+        message: msg,
+        isError: Boolean(isError),
+        ...(Number(durationMs) > 0 ? { durationMs: Number(durationMs) } : {}),
+      });
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   emitWindowActivity(patch = {}) {
@@ -462,7 +590,9 @@ class McpDesktopApplication {
         if (preferred) process.env.LOCAL_MCP_SYSTEM_LOCALE = String(preferred).trim();
       } catch {}
     }
-    Menu.setApplicationMenu(null);
+    if (process.platform !== "darwin") {
+      Menu.setApplicationMenu(null);
+    }
     this.refreshHardwareProfile();
     app.on("child-process-gone", (_event, details) => {
       if (this.quitting || !details || details.type !== "GPU") return;
@@ -482,12 +612,26 @@ class McpDesktopApplication {
     try {
       this.uiCopyMod = await import("../src/ui/copy.js");
     } catch {}
+    this.rebuildMacAppMenu(this.runtime.getSnapshot());
     this.registerIpcHandlers();
     this.bindRuntimeEvents();
     if (!IS_SMOKE_TEST) {
-      recordBootAttempt(this.runtimePaths.dataDir, this.runtime.appVersion, {
+      const bootAttempt = recordBootAttempt(this.runtimePaths.dataDir, this.runtime.appVersion, {
         isHotRelaunch: IS_HOT_RELAUNCH,
       });
+      if (bootAttempt.circuitTripped) {
+        const circuitRes = evaluateBootCrashCircuit({
+          dataDir: this.runtimePaths.dataDir,
+          version: this.runtime.appVersion,
+          consecutiveCrashes: bootAttempt.consecutiveCrashes,
+          execPath: process.execPath,
+          mode: this.runtimePaths.mode,
+        });
+        this.runtime.writeAppLog(
+          "warn",
+          `Boot crash circuit tripped after ${bootAttempt.consecutiveCrashes} consecutive crashes (lkg=${circuitRes.lkgCandidate || "none"})`
+        );
+      }
     }
     const postUpdate = consumePostUpdateMarker(this.runtimePaths.dataDir);
     const forceVisible =
@@ -518,14 +662,23 @@ class McpDesktopApplication {
     await this.runtime.initialize();
     this.updateTray(this.runtime.getSnapshot());
     if (!IS_SMOKE_TEST) {
+      this.bootHealthyEligible = true;
+      const healthyDelayMs = resolveBootHealthyDelayMs(process.env);
       const healthyTimer = setTimeout(() => {
         if (!this.quitting) {
+          this.bootHealthyMarked = true;
           markBootHealthy(this.runtimePaths.dataDir, this.runtime.appVersion);
           recordUpdateApplySuccess(this.runtimePaths.dataDir, this.runtime.appVersion);
+          try {
+            cleanupStaleLkgArtifacts({
+              execPath: process.execPath,
+              mode: this.runtimePaths.mode,
+            });
+          } catch {}
         }
-      }, 15_000);
+      }, healthyDelayMs);
       healthyTimer.unref?.();
-      if (this.runtimePaths.mode === "installed") {
+      if (this.runtimePaths.mode === "installed" && !FIXED_DATA_DIR_OVERRIDE) {
         if (this.runtime.settings.launchAtStartup) {
           this.applyAutoLaunchSetting(true, this.runtime.settings.silentStartup);
         }
@@ -583,6 +736,7 @@ class McpDesktopApplication {
           this.showSystemNotice({
             title: String(notice.completedTitle || "").replace(/\{ver\}/g, ver),
             body: String(notice.completedBody || "").replace(/\{ver\}/g, ver),
+            skipInAppWhenAlreadyStateNotified: true,
             onClick: () => this.showMainWindow(),
           });
         } else {
@@ -921,7 +1075,7 @@ class McpDesktopApplication {
     }
 
     const win = new BrowserWindow({
-      title: APP_WINDOW_TITLE,
+      title: FIXED_INSTANCE_LABEL ? `${APP_WINDOW_TITLE} [${FIXED_INSTANCE_LABEL}]` : APP_WINDOW_TITLE,
       icon: this.appIcon,
       width: initBounds?.width || 880,
       height: initBounds?.height || 560,
@@ -1063,6 +1217,9 @@ class McpDesktopApplication {
           maximized: win.isMaximized(),
           dragging: false,
         });
+        if (!IS_SMOKE_TEST && win.isVisible()) {
+          this.runtime?.recordUiOpened?.();
+        }
       } else if (process.platform === "darwin" && silent) {
         app.dock?.hide();
       }
@@ -1118,6 +1275,9 @@ class McpDesktopApplication {
     win.on("focus", () => {
       this.emitWindowActivity({ focused: true, visible: true });
       this.runtime?.syncSettingsFromDiskIfChanged?.({ emit: true });
+      if (!IS_SMOKE_TEST && win.isVisible()) {
+        this.runtime?.recordUiOpened?.();
+      }
     });
 
     win.on("blur", () => {
@@ -1128,6 +1288,9 @@ class McpDesktopApplication {
       this.emitWindowActivity({ visible: true, maximized: win.isMaximized() });
       this.syncAdaptiveZoom(win);
       this.runtime?.syncSettingsFromDiskIfChanged?.({ emit: true });
+      if (!IS_SMOKE_TEST && win.isVisible()) {
+        this.runtime?.recordUiOpened?.();
+      }
     });
 
     win.on("hide", () => {
@@ -1233,7 +1396,7 @@ class McpDesktopApplication {
       `- CLI One-Line Repair Command:`,
       `  ${cliRepairCmd}`,
       "",
-      "建议动作：如果 LocalMCP MCP 工具仍在线可先调用 self_update；否则在终端执行上述单行修复命令覆盖安装最新版，或根据下方堆栈定位源码问题。",
+      "建议动作：如果 LocalMCP MCP 工具仍在线可先调用 localmcp_info；否则在终端执行上述单行修复命令覆盖安装最新版，或根据下方堆栈定位源码问题。",
       "",
       report,
     ].join("\n");
@@ -1388,8 +1551,17 @@ async function doOpenDir(){
     this.rebuildTrayMenu(snap);
   }
 
-  showSystemNotice({ title, body, silent = false, onClick = null } = {}) {
+  showSystemNotice({ title, body, silent = false, onClick = null, isError = false, durationMs = 0, skipInAppWhenAlreadyStateNotified = false } = {}) {
     if (IS_SMOKE_TEST || !title) return;
+    if (this.isMainWindowVisibleForeground()) {
+      if (skipInAppWhenAlreadyStateNotified) {
+        return;
+      }
+      const combined = body ? `${String(title).trim()} · ${String(body).trim()}` : String(title).trim();
+      if (this.sendInAppToast(combined, { isError, durationMs })) {
+        return;
+      }
+    }
     try {
       if (Notification?.isSupported?.()) {
         const n = new Notification({
@@ -1432,14 +1604,68 @@ async function doOpenDir(){
     return null;
   }
 
+  rebuildMacAppMenu(snapshot = this.runtime.getSnapshot(), copy = this.getTrayCopy(snapshot)) {
+    if (process.platform !== "darwin") return;
+    const key = buildMacAppMenuKey(snapshot, copy, process.platform);
+    if (!key || key === this.lastMacAppMenuKey) return;
+    const template = buildMacAppMenuTemplate({
+      platform: process.platform,
+      snapshot,
+      copy,
+      defaultAppName: APP_DISPLAY_NAME,
+      handlers: {
+        onShowWindow: () => this.showMainWindow(),
+        onToggleConnection: () => {
+          const curPhase = this.runtime.getSnapshot()?.phase;
+          if (curPhase === "connected") {
+            void this.runtime.stopSession();
+          } else {
+            this.showMainWindow();
+            void this.runtime.startSession();
+          }
+        },
+        onCopyUrl: async () => {
+          const full = this.runtime.getConnectorUrl({ masked: false });
+          if (!full) return;
+          if (!(await this.confirmSecretCopyIfNeeded())) return;
+          clipboard.writeText(full);
+        },
+        onOpenCockpit: () => {
+          const uiUrl = this.runtime.getWebUiUrl({ masked: false });
+          if (uiUrl) shell.openExternal(uiUrl);
+        },
+        onResetZoom: () => {
+          if (this.win && !this.win.isDestroyed()) {
+            this.syncAdaptiveZoom(this.win);
+          }
+        },
+        onReloadWindow: () => {
+          if (this.win && !this.win.isDestroyed()) {
+            this.win.webContents.reloadIgnoringCache();
+          } else {
+            this.showMainWindow();
+          }
+        },
+        onQuit: () => {
+          this.quitting = true;
+          app.quit();
+        },
+      },
+    });
+    if (!template) return;
+    Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+    this.lastMacAppMenuKey = key;
+  }
+
   updateTray(snapshot) {
+    const copy = this.getTrayCopy(snapshot);
+    this.rebuildMacAppMenu(snapshot, copy);
     if (!this.tray) return;
     const level = snapshot.trayLevel || "stopped";
     if (level !== this.lastTrayLevel) {
       this.tray.setImage(this.trayIcons[level] || this.trayIcons.stopped);
       this.lastTrayLevel = level;
     }
-    const copy = this.getTrayCopy(snapshot);
     const t = copy?.desktop?.tray || {
       idle: "未连接",
       connecting: "正在建立隧道",
@@ -1448,11 +1674,12 @@ async function doOpenDir(){
       error: "连接未成功",
     };
     const appTitle = copy?.brand?.name || APP_DISPLAY_NAME;
+    const trayPrefix = FIXED_INSTANCE_LABEL ? `${appTitle} [${FIXED_INSTANCE_LABEL}]` : appTitle;
     const trayPhase =
       snapshot.phase === "connected" && (snapshot.tunnelWatchdog?.consecutiveFailures || 0) >= 2
         ? "connecting"
         : snapshot.phase;
-    this.tray.setToolTip(`${appTitle} - ${t[trayPhase] || t.idle}`);
+    this.tray.setToolTip(`${trayPrefix} - ${t[trayPhase] || t.idle}`);
     this.rebuildTrayMenu(snapshot, copy);
   }
 
@@ -1476,7 +1703,10 @@ async function doOpenDir(){
       close: "关闭",
     };
     const curProv = snap.activeProvider || snap.settings?.tunnelProvider || "";
-    const isFixed = curProv === "cloudflare_auth" || curProv === "frp_custom";
+    const isFixed =
+      curProv === "cloudflare_auth" ||
+      curProv === "frp_custom" ||
+      curProv === "tailscale_funnel";
     const opts = {
       type: "warning",
       buttons: [cs.confirmBtn, cs.close],
@@ -1598,21 +1828,51 @@ async function doOpenDir(){
     this.runtime.on("request-full-apply", (prep) => {
       const wasVisible = Boolean(this.win && !this.win.isDestroyed() && this.win.isVisible());
       void this.launchPreparedFullUpdate({ prep, forceSilent: !wasVisible }).catch((err) => {
-        this.runtime.writeAppLog("error", `MCP self_update full-apply failed: ${err?.message || err}`);
+        this.runtime.writeAppLog("error", `MCP localmcp_info full-apply failed: ${err?.message || err}`);
       });
     });
-    this.runtime.on("local-port-changed", ({ previousPort, nextPort } = {}) => {
+    this.runtime.on("local-port-changed", ({ previousPort, nextPort, ownerKind } = {}) => {
       if (IS_SMOKE_TEST || this.quitting || !previousPort || !nextPort) return;
       try {
         const copy = this.getTrayCopy(this.runtime.getSnapshot());
-        const tpl = copy?.desktop?.localPortChangedNotice || {
-          title: "本地端口已自动切换",
-          body: "原本地端口 {previousPort} 已被其他程序占用，已自动切换至 {nextPort}；若在本地 AI 客户端配置过固定本地地址，请同步更新。",
-        };
+        const tpl =
+          ownerKind === "localmcp-instance"
+            ? copy?.desktop?.localPortChangedInstanceNotice ||
+              copy?.desktop?.localPortChangedNotice || {
+                title: "本地端口已为当前实例重新分配",
+                body: "端口 {previousPort} 正被另一活跃 LocalMCP 实例占用，已自动分配空闲端口 {nextPort}，互不干扰。",
+              }
+            : copy?.desktop?.localPortChangedNotice || {
+                title: "本地端口已自动切换",
+                body: "原本地端口 {previousPort} 已被其他程序占用，已自动切换至 {nextPort}；若在本地 AI 客户端配置过固定本地地址，请同步更新。",
+              };
         const title = String(tpl.title || "");
         const body = String(tpl.body || "")
           .replace(/\{previousPort\}/g, String(previousPort))
           .replace(/\{nextPort\}/g, String(nextPort));
+        if (this.sendInAppToast(body ? `${title} · ${body}` : title, { isError: false, durationMs: 4200 })) {
+          return;
+        }
+        if (Notification?.isSupported?.()) {
+          new Notification({ title, body }).show();
+        } else if (process.platform === "win32" && typeof this.tray?.displayBalloon === "function") {
+          this.tray.displayBalloon({
+            iconType: "warning",
+            title,
+            content: body,
+          });
+        }
+      } catch {}
+    });
+    this.runtime.on("tunnel-conflict-downgrade", (notice = {}) => {
+      if (IS_SMOKE_TEST || this.quitting || !notice?.message) return;
+      try {
+        const copy = this.getTrayCopy(this.runtime.getSnapshot());
+        const title = String(copy?.desktop?.tunnelConflictNotice?.title || "固定隧道冲突，已安全降级");
+        const body = String(notice.message || "");
+        if (this.sendInAppToast(body ? `${title} · ${body}` : title, { isError: true, durationMs: 4500 })) {
+          return;
+        }
         if (Notification?.isSupported?.()) {
           new Notification({ title, body }).show();
         } else if (process.platform === "win32" && typeof this.tray?.displayBalloon === "function") {
@@ -1720,126 +1980,251 @@ async function doOpenDir(){
   }
 
   async launchPreparedFullUpdate({ prep = null, forceSilent = false } = {}) {
-    const prepared = prep || (await this.runtime.downloadAndPrepareUpdate());
-    if (prepared?.cancelled) {
-      return { ok: false, cancelled: true };
-    }
-    const targetVersion = String(
-      prepared?.version || this.runtime.updateInfo?.latestVersion || ""
-    ).trim();
-    if (!prepared?.installerPath || !fs.existsSync(prepared.installerPath)) {
-      throw new Error("未找到已校验的安装包文件");
-    }
-    const baseName = path.basename(prepared.installerPath);
-    const expectedSha = await this.runtime.resolveExpectedSha256(baseName, this.runtime.updateInfo);
-    const actualSha = await this.runtime.computeFileSha256(prepared.installerPath);
-    if (!expectedSha || !/^[0-9a-f]{64}$/i.test(expectedSha) || actualSha !== expectedSha) {
-      throw new Error("安装包二次 SHA-256 校验未通过，已中止应用更新");
-    }
-
-    const relaunchArgs = ["--hot-relaunch", forceSilent ? "--silent" : "--show-window"];
-    const markConnected = this.runtime.phase === "connected";
-    if (markConnected) {
-      relaunchArgs.push("--reconnect-once");
-    }
-    const prepareMarkers = () => {
-      if (markConnected) {
-        writeReconnectMarker(this.runtimePaths.dataDir);
+    return await applyPreparedFullUpdateLocked(this, async (markUpdaterLaunched) => {
+      const prepared = prep || (await this.runtime.downloadAndPrepareUpdate());
+      if (prepared?.cancelled) {
+        return { ok: false, cancelled: true };
       }
-      writePostUpdateMarker(this.runtimePaths.dataDir, {
-        targetVersion,
-        previousVersion: this.runtime.appVersion || "",
-        summary: this.runtime.updateInfo?.summary || "",
-        highlights: Array.isArray(this.runtime.updateInfo?.highlights) ? this.runtime.updateInfo.highlights : [],
-        releaseUrl: this.runtime.updateInfo?.releaseUrl || this.runtime.updateInfo?.releasePage || "",
-        showWindow: !forceSilent,
-      });
-    };
-    const notifyUpdateStart = () => {
-      if (!targetVersion) return;
-      const copy = this.getTrayCopy(this.runtime.getSnapshot());
-      const notice = copy?.desktop?.updateSystemNotice || {
-        startingTitle: "正在后台静默更新至 v{ver}",
-        startingBody: "安装约需 30–60 秒，完成后将自动重启。",
+      const targetVersion = String(
+        prepared?.version || this.runtime.updateInfo?.latestVersion || ""
+      ).trim();
+      if (!prepared?.installerPath || !fs.existsSync(prepared.installerPath)) {
+        throw new Error("未找到已校验的安装包文件");
+      }
+      const baseName = path.basename(prepared.installerPath);
+      const expectedSha = await this.runtime.resolveExpectedSha256(baseName, this.runtime.updateInfo);
+      const actualSha = await this.runtime.computeFileSha256(prepared.installerPath);
+      if (!expectedSha || !/^[0-9a-f]{64}$/i.test(expectedSha) || actualSha !== expectedSha) {
+        throw new Error("安装包二次 SHA-256 校验未通过，已中止应用更新");
+      }
+
+      const isHotDelta =
+        prepared?.updateMode === "hot" ||
+        this.runtime.updateInfo?.updateMode === "hot" ||
+        baseName.toLowerCase().endsWith("-app.zip");
+      const relaunchArgs = ["--hot-relaunch", forceSilent ? "--silent" : "--show-window"];
+      const markConnected = this.runtime.phase === "connected";
+      if (markConnected) {
+        relaunchArgs.push("--reconnect-once");
+      }
+      if (MULTI_INSTANCE_ARGS.profileSlug) {
+        relaunchArgs.push(`--profile=${MULTI_INSTANCE_ARGS.profileSlug}`);
+      } else if (HAS_INSTANCE_SLOT_LOCK && FIXED_INSTANCE_LABEL) {
+        relaunchArgs.push(`--profile=${FIXED_INSTANCE_LABEL}`);
+      }
+      const snap = this.runtime.getSnapshot();
+      const copy = this.getTrayCopy(snap);
+      const cutoverTemplate = copy?.desktop?.about?.cutoverMiniWindowTitle || "LocalMCP · Launching v{ver}...";
+      const overlayText = String(cutoverTemplate).replace(/\{ver\}/g, targetVersion || this.runtime.appVersion || "");
+      const themeMode = this.isEffectiveDark() ? "dark" : "light";
+      const quitDelayMs = forceSilent ? 350 : 500;
+
+      const prepareMarkers = () => {
+        if (!forceSilent) {
+          this.runtime.updateInfo = {
+            ...this.runtime.updateInfo,
+            applying: true,
+            applyingVersion: targetVersion || this.runtime.updateInfo.latestVersion || "",
+          };
+          this.runtime.emitState();
+        }
+        if (markConnected) {
+          writeReconnectMarker(this.runtimePaths.dataDir);
+        }
+        writePostUpdateMarker(this.runtimePaths.dataDir, {
+          targetVersion,
+          previousVersion: this.runtime.appVersion || "",
+          summary: this.runtime.updateInfo?.summary || "",
+          highlights: Array.isArray(this.runtime.updateInfo?.highlights) ? this.runtime.updateInfo.highlights : [],
+          releaseUrl: this.runtime.updateInfo?.releaseUrl || this.runtime.updateInfo?.releasePage || "",
+          showWindow: !forceSilent,
+        });
       };
-      this.showSystemNotice({
-        title: String(notice.startingTitle || "").replace(/\{ver\}/g, targetVersion),
-        body: String(notice.startingBody || "").replace(/\{ver\}/g, targetVersion),
-        silent: true,
-      });
-    };
-
-    if (
-      process.platform === "win32" &&
-      (prepared.ext === ".exe" || prepared.ext === ".msi") &&
-      this.runtimePaths.mode === "installed"
-    ) {
-      prepareMarkers();
-      notifyUpdateStart();
-      launchWindowsSilentInstaller({
-        installerPath: prepared.installerPath,
-        currentPid: process.pid,
-        relaunchArgs,
-        targetVersion,
-        dataDir: this.runtimePaths.dataDir,
-      });
-      setTimeout(() => {
-        this.quitting = true;
-        app.quit();
-      }, 350);
-      return { ok: true, launchedInstaller: true, silent: true, installerPath: prepared.installerPath };
-    }
-
-    if (
-      process.platform === "win32" &&
-      prepared.ext === ".zip" &&
-      this.runtimePaths.mode === "portable"
-    ) {
-      prepareMarkers();
-      notifyUpdateStart();
-      launchWindowsPortableUpdater({
-        zipPath: prepared.installerPath,
-        currentPid: process.pid,
-        installDir: EXE_DIR,
-        relaunchArgs,
-        targetVersion,
-      });
-      setTimeout(() => {
-        this.quitting = true;
-        app.quit();
-      }, 350);
-      return {
-        ok: true,
-        launchedInstaller: true,
-        silent: true,
-        portable: true,
-        installerPath: prepared.installerPath,
+      const notifyUpdateStart = () => {
+        if (!targetVersion) return;
+        const notice = copy?.desktop?.updateSystemNotice || {
+          startingTitle: "正在后台静默更新至 v{ver}",
+          startingBody: "正在进行快速原子切换并自动重启（约 2 秒）。",
+        };
+        this.showSystemNotice({
+          title: String(notice.startingTitle || "").replace(/\{ver\}/g, targetVersion),
+          body: String(notice.startingBody || "").replace(/\{ver\}/g, targetVersion),
+          silent: true,
+        });
       };
-    }
 
-    if (process.platform === "darwin" && prepared.ext === ".zip") {
-      const appBundlePath = resolveMacAppBundlePath(process.execPath);
-      if (appBundlePath) {
+      if (process.platform === "win32" && prepared.ext === ".zip") {
+        const swapMode = isHotDelta
+          ? "app_delta"
+          : this.runtimePaths.mode === "portable"
+          ? "portable_zip"
+          : "installed_zip";
+        let stagedRoot = "";
+        if (isHotDelta) {
+          stagedRoot = String(
+            prepared.stagedAppDirPath || this.runtime.updateInfo?.stagedAppDirPath || ""
+          ).trim();
+          if (!this.runtime.isValidStagedAppDir?.(stagedRoot)) {
+            stagedRoot = await this.runtime
+              .ensureAppDeltaPrestaged?.({
+                zipPath: prepared.installerPath,
+                version: targetVersion,
+                sha256: actualSha,
+              })
+              .catch(() => "");
+          }
+        } else {
+          stagedRoot = String(
+            prepared.stagedWinDirPath || this.runtime.updateInfo?.stagedWinDirPath || ""
+          ).trim();
+          if (!this.runtime.isValidWinStagedDir?.(stagedRoot) && this.runtime.enableWinPrestage) {
+            const winStaged = await this.runtime
+              .ensureWinPrestagedDir?.({
+                zipPath: prepared.installerPath,
+                version: targetVersion,
+                sha256: actualSha,
+              })
+              .catch(() => null);
+            stagedRoot = winStaged?.stagedRoot || "";
+          }
+        }
         prepareMarkers();
-        notifyUpdateStart();
-        launchMacSilentInstaller({
+        if (forceSilent) notifyUpdateStart();
+        markUpdaterLaunched();
+        launchWindowsFastUpdater({
+          swapMode,
           zipPath: prepared.installerPath,
+          stagedRoot,
+          installDir: EXE_DIR,
           currentPid: process.pid,
-          appBundlePath,
           relaunchArgs,
           targetVersion,
           dataDir: this.runtimePaths.dataDir,
+          forceSilent,
+          overlayText,
+          theme: themeMode,
         });
         setTimeout(() => {
           this.quitting = true;
           app.quit();
-        }, 350);
-        return { ok: true, launchedInstaller: true, silent: true, installerPath: prepared.installerPath };
+        }, quitDelayMs);
+        return {
+          ok: true,
+          launchedInstaller: true,
+          silent: Boolean(forceSilent),
+          fastSwap: true,
+          swapMode,
+          ...(isHotDelta ? { hotApplied: true } : {}),
+          ...(this.runtimePaths.mode === "portable" ? { portable: true } : {}),
+          installerPath: prepared.installerPath,
+        };
       }
-    }
 
-    await shell.openPath(prepared.installerPath);
-    return { ok: true, launchedInstaller: false, installerPath: prepared.installerPath };
+      if (
+        process.platform === "win32" &&
+        (prepared.ext === ".exe" || prepared.ext === ".msi") &&
+        this.runtimePaths.mode === "installed"
+      ) {
+        prepareMarkers();
+        if (forceSilent) notifyUpdateStart();
+        markUpdaterLaunched();
+        launchWindowsSilentInstaller({
+          installerPath: prepared.installerPath,
+          currentPid: process.pid,
+          relaunchArgs,
+          targetVersion,
+          dataDir: this.runtimePaths.dataDir,
+          forceSilent,
+        });
+        setTimeout(() => {
+          this.quitting = true;
+          app.quit();
+        }, quitDelayMs);
+        return {
+          ok: true,
+          launchedInstaller: true,
+          silent: Boolean(forceSilent),
+          installerPath: prepared.installerPath,
+        };
+      }
+
+      if (process.platform === "darwin" && prepared.ext === ".zip") {
+        const appBundlePath = resolveMacAppBundlePath(process.execPath);
+        if (appBundlePath) {
+          let stagedAppPath = "";
+          let stagedAppDir = "";
+          if (isHotDelta) {
+            stagedAppDir = String(
+              prepared.stagedAppDirPath || this.runtime.updateInfo?.stagedAppDirPath || ""
+            ).trim();
+            if (!this.runtime.isValidStagedAppDir?.(stagedAppDir)) {
+              stagedAppDir = await this.runtime
+                .ensureAppDeltaPrestaged?.({
+                  zipPath: prepared.installerPath,
+                  version: targetVersion,
+                  sha256: actualSha,
+                })
+                .catch(() => "");
+            }
+          } else {
+            stagedAppPath = String(
+              prepared.stagedAppBundlePath ||
+                this.runtime.updateInfo?.stagedAppBundlePath ||
+                this.runtime.getVerifiedStagedAppBundlePath?.(prepared.installerPath) ||
+                ""
+            ).trim();
+            if (!this.runtime.isValidMacStagedBundle?.(stagedAppPath)) {
+              stagedAppPath = await this.runtime
+                .ensureMacPrestagedApp?.({
+                  zipPath: prepared.installerPath,
+                  version: targetVersion,
+                  sha256: actualSha,
+                })
+                .catch((err) => {
+                  const msg = err?.message || String(err);
+                  this.runtime.writeAppLog?.("warn", `On-demand macOS pre-staging fallback triggered: ${msg}`);
+                  if (/mac_invalid_bundle_or_symlink|mac_pre_swap_smoke_failed|mac_zip_slip/.test(msg)) {
+                    throw err;
+                  }
+                  return "";
+                });
+            }
+          }
+          prepareMarkers();
+          if (forceSilent) notifyUpdateStart();
+          markUpdaterLaunched();
+          launchMacSilentInstaller({
+            zipPath: prepared.installerPath,
+            stagedAppPath,
+            stagedAppDir,
+            updateMode: isHotDelta ? "app_delta" : "full",
+            currentPid: process.pid,
+            appBundlePath,
+            relaunchArgs,
+            targetVersion,
+            dataDir: this.runtimePaths.dataDir,
+            overlayText,
+            theme: themeMode,
+          });
+          setTimeout(() => {
+            this.quitting = true;
+            app.quit();
+          }, quitDelayMs);
+          return {
+            ok: true,
+            launchedInstaller: true,
+            silent: Boolean(forceSilent),
+            ...(isHotDelta ? { hotApplied: true } : {}),
+            installerPath: prepared.installerPath,
+            stagedAppPath,
+            stagedAppDir,
+          };
+        }
+      }
+
+      await shell.openPath(prepared.installerPath);
+      return { ok: true, launchedInstaller: false, installerPath: prepared.installerPath };
+    });
   }
 
   clearAutoUpdateTimers() {
@@ -1961,24 +2346,36 @@ async function doOpenDir(){
   async performAppRelaunch({ relaunchArgs = [] } = {}) {
     this.quitting = true;
     this.disposedDone = true;
+    if (!IS_SMOKE_TEST && this.bootHealthyEligible && !this.bootHealthyMarked && !this.quittingFromFatal) {
+      this.bootHealthyMarked = true;
+      markBootHealthy(this.runtimePaths.dataDir, this.runtime.appVersion);
+    }
     this.clearAutoUpdateTimers();
     this.rendererWatcher?.close?.();
     await this.runtime.dispose().catch(() => {});
     try { app.releaseSingleInstanceLock(); } catch {}
-    delete process.env.LOCAL_MCP_HOT_OVERRIDE_ACTIVE;
-    delete process.env.LOCAL_MCP_BUNDLED_APP_DIR;
     if (process.platform === "darwin" && this.runtimePaths.mode === "installed") {
       const appBundlePath = resolveMacAppBundlePath(process.execPath);
       if (appBundlePath) {
+        const snap = this.runtime.getSnapshot();
+        const copy = this.getTrayCopy(snap);
+        const overlayText = String(copy?.desktop?.about?.cutoverMiniWindowTitle || "LocalMCP · Launching v{ver}...")
+          .replace(/\{ver\}/g, this.runtime.appVersion || "");
+        delete process.env.LOCAL_MCP_HOT_OVERRIDE_ACTIVE;
+        delete process.env.LOCAL_MCP_BUNDLED_APP_DIR;
         launchMacAppRelaunch({
           currentPid: process.pid,
           appBundlePath,
           relaunchArgs,
+          overlayText,
+          theme: this.isEffectiveDark() ? "dark" : "light",
         });
         app.exit(0);
         return;
       }
     }
+    delete process.env.LOCAL_MCP_HOT_OVERRIDE_ACTIVE;
+    delete process.env.LOCAL_MCP_BUNDLED_APP_DIR;
     app.relaunch({ args: relaunchArgs });
     app.exit(0);
   }
@@ -2022,6 +2419,16 @@ async function doOpenDir(){
           }
           return { ok: false };
         }
+        case "getTailscaleFunnelStatus":
+          return this.runtime.getTailscaleFunnelStatus();
+        case "installTailscaleFunnel":
+          return await this.runtime.installTailscaleFunnelExtension(payload || {});
+        case "removeTailscaleFunnel":
+          return await this.runtime.removeTailscaleFunnelExtension(payload || {});
+        case "recheckTailscaleFunnel":
+          return this.runtime.recheckTailscaleFunnel();
+        case "cancelTailscaleFunnelSetup":
+          return await this.runtime.stopSession();
         case "copyConnectorUrl": {
           const full = this.runtime.getConnectorUrl({ masked: false });
           if (!full) throw new Error("当前尚未建立连接");
@@ -2342,7 +2749,10 @@ async function doOpenDir(){
           return { ...res, snapshot: this.runtime.getSnapshot() };
         }
         case "installUpdate": {
-          const prep = await this.runtime.downloadAndPrepareUpdate({ force: Boolean(payload?.force) });
+          const prep = await this.runtime.downloadAndPrepareUpdate({
+            force: Boolean(payload?.force),
+            forceFull: Boolean(payload?.forceFull),
+          });
           if (prep?.cancelled) {
             return { ok: false, cancelled: true };
           }
@@ -2428,7 +2838,11 @@ if (gotSingleInstanceLock) {
     event.preventDefault();
   });
 
-  app.on("second-instance", () => {
+  app.on("second-instance", (_event, argv, _cwd, additionalData) => {
+    if (additionalData?.multiInstanceIntent) return;
+    if (Array.isArray(argv) && (argv.includes("--new-instance") || argv.includes("--multi-instance") || argv.includes("--ctrl-multi"))) {
+      return;
+    }
     desktopApp?.showMainWindow();
   });
 
@@ -2446,6 +2860,10 @@ if (gotSingleInstanceLock) {
       event.preventDefault();
       desktopApp.quitting = true;
       desktopApp.disposedDone = true;
+      if (!IS_SMOKE_TEST && desktopApp.bootHealthyEligible && !desktopApp.bootHealthyMarked && !desktopApp.quittingFromFatal) {
+        desktopApp.bootHealthyMarked = true;
+        markBootHealthy(desktopApp.runtimePaths.dataDir, desktopApp.runtime.appVersion);
+      }
       desktopApp.cancelTrayMemoryReclaim?.();
       desktopApp.cleanupPowerMonitorEvents?.();
       clearTimeout(desktopApp.gpuHealthyTimer);
@@ -2454,6 +2872,9 @@ if (gotSingleInstanceLock) {
       desktopApp.closeCfAuthOverlay?.();
       desktopApp.rendererWatcher?.close?.();
       void desktopApp.runtime.dispose().finally(() => {
+        if (HAS_INSTANCE_SLOT_LOCK && FIXED_DATA_DIR_OVERRIDE) {
+          releaseInstanceLockFile({ dataDir: FIXED_DATA_DIR_OVERRIDE });
+        }
         app.exit(0);
       });
     }
