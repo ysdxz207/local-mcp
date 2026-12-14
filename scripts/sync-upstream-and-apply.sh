@@ -98,7 +98,7 @@ fi
 echo "[sync] 运行 OpenViking 冒烟验证..."
 node --input-type=module -e '
 import { createRuntimeConfig } from "./src/core/config.js";
-import { createOpenVikingTools } from "./src/tools/openviking.js";
+import { createOpenVikingTools, resolveOpenVikingSpace, resolveOpenVikingApiKey } from "./src/tools/openviking.js";
 
 const config = createRuntimeConfig({ cwd: process.cwd(), env: { ...process.env, ALLOW_WRITES: "1" } });
 const auth = { requireReadAuth() {}, requireCapability() {} };
@@ -106,8 +106,12 @@ const tools = new Map(createOpenVikingTools({ config, auth }).map(t => [t.name, 
 for (const name of ["ov_find", "ov_search", "ov_read", "ov_list", "ov_remember"]) {
   if (!tools.has(name)) throw new Error("Missing tool: " + name);
 }
-if (config.state.openVikingAccount !== "webcodex" || config.state.openVikingUser !== "ysdmh") {
-  throw new Error("Space lock mismatch: " + config.state.openVikingAccount + "/" + config.state.openVikingUser);
+const space = resolveOpenVikingSpace(config.state);
+if (space.account !== "default" || space.user !== "ysdmh") {
+  throw new Error("Space lock mismatch: " + space.account + "/" + space.user);
+}
+if (!resolveOpenVikingApiKey(config.state)) {
+  throw new Error("Missing OpenViking API key from ovcli.conf");
 }
 let blocked = false;
 try {
@@ -116,7 +120,7 @@ try {
   blocked = true;
 }
 if (!blocked) throw new Error("Cross-space guard failed");
-console.log("[sync] OpenViking 5 个工具与 webcodex/ysdmh 空间锁定校验通过");
+console.log("[sync] OpenViking 5 个工具与 default/ysdmh 空间锁定校验通过");
 '
 
 # 5. 替换本地应用
