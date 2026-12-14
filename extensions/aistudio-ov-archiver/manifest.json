@@ -1,0 +1,35 @@
+{
+  "manifest_version": 3,
+  "name": "AI Studio -> OpenViking Archiver",
+  "version": "1.0.0",
+  "description": "自动采集 Google AI Studio 对话并推送到 LocalMCP 归档至 OpenViking（webcodex/ysdmh）。",
+  "permissions": [
+    "storage",
+    "alarms"
+  ],
+  "host_permissions": [
+    "https://aistudio.google.com/*",
+    "https://mcp.ysdmh.com/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://aistudio.google.com/*"
+      ],
+      "js": [
+        "sanitizer.js",
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_title": "AI Studio -> OpenViking",
+    "default_popup": "popup/popup.html"
+  }
+}

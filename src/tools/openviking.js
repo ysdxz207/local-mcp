@@ -1,10 +1,31 @@
 import { existsSync, readFileSync } from "node:fs";
 import { CONTROL_SECURITY_SCHEMES, okResult, toolMeta } from "../core/protocol.js";
 
-const DEFAULT_OV_CONF_PATH =
-  "/Users/ysdmh/workspace/douyin-ego-agent/accounts/miaoyuyu/openviking/ov.conf";
+const DEFAULT_OVCLI_CONF_PATH = "/Users/ysdmh/.openviking/ovcli.conf";
 
-let cachedConfKey = { path: "", key: "" };
+let cachedOvCli = { path: "", mtimeCheckAt: 0, key: "", account: "default", user: "ysdmh", url: "" };
+
+function loadOvCliConf(state) {
+  const confPath = String(state?.openVikingConfPath || DEFAULT_OVCLI_CONF_PATH).trim();
+  const now = Date.now();
+  if (cachedOvCli.path === confPath && cachedOvCli.key && now - cachedOvCli.mtimeCheckAt < 5000) {
+    return cachedOvCli;
+  }
+  if (confPath && existsSync(confPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(confPath, "utf8"));
+      const key = String(parsed?.api_key || parsed?.user_key || "").trim();
+      const account = String(parsed?.account || "default").trim() || "default";
+      const user = String(parsed?.user || "ysdmh").trim() || "ysdmh";
+      const url = String(parsed?.url || "").trim();
+      if (key) {
+        cachedOvCli = { path: confPath, mtimeCheckAt: now, key, account, user, url };
+        return cachedOvCli;
+      }
+    } catch {}
+  }
+  return cachedOvCli;
+}
 
 export function normalizeOpenVikingMcpUrl(rawUrl) {
   const trimmed = String(rawUrl || "").trim();
@@ -13,24 +34,117 @@ export function normalizeOpenVikingMcpUrl(rawUrl) {
   return cleaned.endsWith("/mcp") ? cleaned : `${cleaned}/mcp`;
 }
 
+export function normalizeOpenVikingBaseUrl(rawUrl) {
+  const mcpUrl = normalizeOpenVikingMcpUrl(rawUrl);
+  return mcpUrl.replace(/\/mcp$/i, "");
+}
+
+export function resolveOpenVikingSpace(state) {
+  const cli = loadOvCliConf(state);
+  const account = String(cli.account || state?.openVikingAccount || "default").trim() || "default";
+  const user = String(cli.user || state?.openVikingUser || "ysdmh").trim() || "ysdmh";
+  return { account, user, locked: state?.openVikingLockSpace !== false };
+}
+
+export async function callOpenVikingRest(config, method, apiPath, body = undefined, { timeoutMs } = {}) {
+  const state = config.state;
+  const baseUrl = normalizeOpenVikingBaseUrl(state.openVikingUrl);
+  const { account, user } = resolveOpenVikingSpace(state);
+  const apiKey = resolveOpenVikingApiKey(state);
+  const effectiveTimeout = Math.min(
+    Math.max(Number(timeoutMs || state.openVikingTimeoutMs || 25000), 1000),
+    120000
+  );
+  const headers = {
+    "content-type": "application/json",
+    "x-openviking-account": account,
+    "x-openviking-user": user,
+  };
+  if (apiKey) {
+    headers["x-api-key"] = apiKey;
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), effectiveTimeout);
+  try {
+    const res = await fetch(`${baseUrl}${apiPath}`, {
+      method,
+      headers,
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      signal: controller.signal,
+    });
+    const rawText = await res.text();
+    let data = null;
+    try {
+      data = rawText ? JSON.parse(rawText) : {};
+    } catch {}
+    return { ok: res.ok, status: res.status, data, text: rawText };
+  } catch (err) {
+    const msg = err?.name === "AbortError"
+      ? `OpenViking REST timed out after ${effectiveTimeout}ms (${apiPath})`
+      : `OpenViking REST error (${apiPath}): ${err?.message || String(err)}`;
+    return { ok: false, status: 0, data: null, text: msg, error: msg };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function checkOpenVikingHealth(config) {
+  const res = await callOpenVikingRest(config, "GET", "/health", undefined, { timeoutMs: 3000 });
+  return { ok: Boolean(res.ok), status: res.status, error: res.ok ? "" : (res.error || res.text.slice(0, 200)) };
+}
+
+export async function ensureOpenVikingDir(config, uri, createdDirs = null) {
+  assertLockedSpaceUri(uri, config.state);
+  const cache = createdDirs instanceof Set ? createdDirs : new Set();
+  if (cache.has(uri)) return;
+  const parts = String(uri).replace(/^viking:\/\//i, "").replace(/^\/+|\/+$/g, "").split("/").filter(Boolean);
+  let cur = "viking:/";
+  for (const part of parts) {
+    cur = `${cur}/${part}`;
+    if (cur === "viking://resources" || cur === "viking://user" || cur === "viking://agent") {
+      cache.add(cur);
+      continue;
+    }
+    if (!cache.has(cur)) {
+      await callOpenVikingRest(config, "POST", "/api/v1/fs/mkdir", { uri: cur }, { timeoutMs: 10000 });
+      cache.add(cur);
+    }
+  }
+}
+
+export async function writeOpenVikingResource(
+  config,
+  uri,
+  content,
+  { createdDirs = null, processingMode = "semantic_and_vectors" } = {}
+) {
+  assertLockedSpaceUri(uri, config.state);
+  const parent = String(uri).replace(/\/[^/]+$/, "");
+  if (parent && parent.startsWith("viking://")) {
+    await ensureOpenVikingDir(config, parent, createdDirs);
+  }
+  const res = await callOpenVikingRest(
+    config,
+    "POST",
+    "/api/v1/content/write",
+    {
+      uri,
+      content: String(content ?? ""),
+      mode: "replace",
+      processing_mode: processingMode,
+    },
+    { timeoutMs: 25000 }
+  );
+  if (!res.ok) {
+    throw new Error(`OpenViking write failed (${res.status}) for ${uri}: ${(res.error || res.text || "").slice(0, 300)}`);
+  }
+  return { ok: true, uri, status: res.status, data: res.data };
+}
+
 export function resolveOpenVikingApiKey(state) {
   const direct = String(state?.openVikingApiKey || "").trim();
   if (direct) return direct;
-
-  const confPath = String(state?.openVikingConfPath || DEFAULT_OV_CONF_PATH).trim();
-  if (!confPath || !existsSync(confPath)) return "";
-  if (cachedConfKey.path === confPath && cachedConfKey.key) {
-    return cachedConfKey.key;
-  }
-  try {
-    const parsed = JSON.parse(readFileSync(confPath, "utf8"));
-    const key = String(parsed?.server?.root_api_key || "").trim();
-    if (key) {
-      cachedConfKey = { path: confPath, key };
-      return key;
-    }
-  } catch {}
-  return "";
+  return loadOvCliConf(state).key || "";
 }
 
 export function assertLockedSpaceUri(rawUri, state) {
@@ -42,8 +156,7 @@ export function assertLockedSpaceUri(rawUri, state) {
   }
   if (state?.openVikingLockSpace === false) return;
 
-  const lockedAccount = String(state?.openVikingAccount || "webcodex").trim() || "webcodex";
-  const lockedUser = String(state?.openVikingUser || "ysdmh").trim() || "ysdmh";
+  const { account: lockedAccount, user: lockedUser } = resolveOpenVikingSpace(state);
 
   // Block explicit cross-user URIs such as viking://user/<other>/...
   const userMatch = uri.match(/^viking:\/\/user\/([^/?#]+)/i);
@@ -100,8 +213,7 @@ function parseSseJsonRpc(bodyText) {
 export async function callOpenVikingMcpTool(config, remoteToolName, toolArgs = {}) {
   const state = config.state;
   const endpoint = normalizeOpenVikingMcpUrl(state.openVikingUrl);
-  const account = String(state.openVikingAccount || "webcodex").trim() || "webcodex";
-  const user = String(state.openVikingUser || "ysdmh").trim() || "ysdmh";
+  const { account, user } = resolveOpenVikingSpace(state);
   const apiKey = resolveOpenVikingApiKey(state);
   const timeoutMs = Math.min(Math.max(Number(state.openVikingTimeoutMs || 30000), 1000), 120000);
 
@@ -204,8 +316,7 @@ function stripUndefined(obj) {
 
 export function createOpenVikingTools({ config, auth }) {
   const spaceLabel = () => {
-    const account = String(config.state.openVikingAccount || "webcodex").trim() || "webcodex";
-    const user = String(config.state.openVikingUser || "ysdmh").trim() || "ysdmh";
+    const { account, user } = resolveOpenVikingSpace(config.state);
     return `${account}/${user}`;
   };
 

@@ -275,7 +275,7 @@ export function createRuntimeConfig({ cwd = process.cwd(), env = process.env, co
     openVikingUrl: String(env.OPENVIKING_URL ?? "http://127.0.0.1:1933/mcp").trim() || "http://127.0.0.1:1933/mcp",
     openVikingApiKey: String(env.OPENVIKING_API_KEY ?? "").trim(),
     openVikingConfPath: expandHome(String(env.OPENVIKING_CONF_PATH ?? "").trim()),
-    openVikingAccount: String(env.OPENVIKING_ACCOUNT ?? "webcodex").trim() || "webcodex",
+    openVikingAccount: String(env.OPENVIKING_ACCOUNT ?? "default").trim() || "default",
     openVikingUser: String(env.OPENVIKING_USER ?? "ysdmh").trim() || "ysdmh",
     openVikingLockSpace: (env.OPENVIKING_LOCK_SPACE ?? "1") !== "0",
     openVikingTimeoutMs: Number(env.OPENVIKING_TIMEOUT_MS ?? 30000),
@@ -328,7 +328,7 @@ export function createRuntimeConfig({ cwd = process.cwd(), env = process.env, co
       state.openVikingUrl = String(pick("OPENVIKING_URL") ?? "http://127.0.0.1:1933/mcp").trim() || "http://127.0.0.1:1933/mcp";
       state.openVikingApiKey = String(pick("OPENVIKING_API_KEY") ?? "").trim();
       state.openVikingConfPath = expandHome(String(pick("OPENVIKING_CONF_PATH") ?? "").trim());
-      state.openVikingAccount = String(pick("OPENVIKING_ACCOUNT") ?? "webcodex").trim() || "webcodex";
+      state.openVikingAccount = String(pick("OPENVIKING_ACCOUNT") ?? "default").trim() || "default";
       state.openVikingUser = String(pick("OPENVIKING_USER") ?? "ysdmh").trim() || "ysdmh";
       state.openVikingLockSpace = (pick("OPENVIKING_LOCK_SPACE") ?? "1") !== "0";
       state.openVikingTimeoutMs = Number(pick("OPENVIKING_TIMEOUT_MS") ?? 30000);

@@ -11,6 +11,7 @@ import { invalidateDiscoveryCache } from "./core/context-discovery.js";
 import { warmFastSearchIndex } from "./core/fast-search.js";
 import { FAVICON_ROUTE_PATHS, handleFaviconRequest } from "./core/favicon.js";
 import { renderNotFoundPageHtml } from "./core/not-found-page.js";
+import { createOpenVikingArchiver } from "./core/ov-archiver.js";
 import { createPortProxy } from "./core/port-proxy.js";
 import { corsHeaders, handleClassicStatelessRpc, handleModernRpc, readRpcBody, sendJson } from "./core/protocol.js";
 import { consumePendingReloadNotification } from "./core/updater-client.js";
@@ -31,6 +32,7 @@ const agentHub = createAgentHub({
 });
 
 const portProxy = createPortProxy({ config });
+const ovArchiver = createOpenVikingArchiver({ config });
 const mcpSseClients = new Set();
 
 function writeSseNotification(res, method, params = undefined) {
@@ -76,6 +78,7 @@ const registry = createToolRegistry({
   audit,
   agentHub,
   portProxy,
+  ovArchiver,
   onToolsChanged: () => broadcastToolsListChanged(),
 });
 const uiRouter = createUiRouter({ config, auth, audit, agentHub });
@@ -278,7 +281,14 @@ async function route(req, res) {
       return sendNotFoundJson(res);
     }
   } else {
-    if (auth.isDirectLoopback(req) && String(req.headers["sec-fetch-site"] || "").trim().toLowerCase() === "cross-site") {
+    const isOvIngestExt =
+      url.pathname.startsWith("/api/ov-ingest/") &&
+      /^chrome-extension:\/\//i.test(String(req.headers.origin || "").trim());
+    if (
+      !isOvIngestExt &&
+      auth.isDirectLoopback(req) &&
+      String(req.headers["sec-fetch-site"] || "").trim().toLowerCase() === "cross-site"
+    ) {
       return sendJson(res, 403, { error: "Invalid origin" });
     }
     if (req.headers.origin !== undefined) {
@@ -334,9 +344,70 @@ async function route(req, res) {
 
   if (
     req.method === "OPTIONS" &&
-    (url.pathname.startsWith(mcpPath) || url.pathname.startsWith("/oauth/") || url.pathname.startsWith("/.well-known/"))
+    (url.pathname.startsWith(mcpPath) ||
+      url.pathname.startsWith("/oauth/") ||
+      url.pathname.startsWith("/.well-known/") ||
+      url.pathname.startsWith("/api/ov-ingest/"))
   ) {
     res.writeHead(204, corsHeaders()).end();
+    return;
+  }
+
+  if (url.pathname.startsWith("/api/ov-ingest/")) {
+    const authContext = auth.authenticateRequest(req, url);
+    if (authContext.kind === "anonymous") {
+      sendJson(res, 401, { ok: false, error: "Authorization required (valid secret-key or OAuth Bearer token)." });
+      return;
+    }
+    if (req.method === "GET" && url.pathname === "/api/ov-ingest/status") {
+      const checkHealth = url.searchParams.get("health") !== "0";
+      const status = await ovArchiver.getStatus({ checkHealth });
+      sendJson(res, 200, status);
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/api/ov-ingest/turns") {
+      let body;
+      try {
+        body = await readRpcBody(req);
+      } catch (err) {
+        sendJson(res, err instanceof RangeError ? 413 : 400, { ok: false, error: "Invalid JSON body" });
+        return;
+      }
+      const result = ovArchiver.ingestWebTurns(body);
+      if (!result.ok) {
+        sendJson(res, 400, result);
+        return;
+      }
+      if (body?.flush === true) {
+        const flushRes = await ovArchiver.flushPending();
+        sendJson(res, 200, { ...result, flush: flushRes });
+        return;
+      }
+      sendJson(res, 200, result);
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/api/ov-ingest/extract") {
+      let body;
+      try {
+        body = await readRpcBody(req);
+      } catch (err) {
+        sendJson(res, err instanceof RangeError ? 413 : 400, { ok: false, error: "Invalid JSON body" });
+        return;
+      }
+      try {
+        const result = await ovArchiver.extractSessionNow(body || {});
+        sendJson(res, result.ok ? 200 : 400, result);
+      } catch (err) {
+        sendJson(res, 500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/api/ov-ingest/flush") {
+      const flushRes = await ovArchiver.flushPending();
+      sendJson(res, flushRes.ok ? 200 : 502, flushRes);
+      return;
+    }
+    sendNotFoundJson(res);
     return;
   }
 
@@ -563,6 +634,7 @@ const shutdown = () => {
     try { client.res.end(); } catch {}
   }
   mcpSseClients.clear();
+  ovArchiver.close();
   portProxy.dispose();
   uiRouter.close();
   void agentHub.close?.().catch(() => {});

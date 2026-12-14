@@ -51,7 +51,7 @@ function stripControlPinFromSchema(schema) {
   return { ...schema, properties: restProps };
 }
 
-export function createToolRegistry({ config, auth, audit, agentHub, portProxy, onToolsChanged }) {
+export function createToolRegistry({ config, auth, audit, agentHub, portProxy, ovArchiver, onToolsChanged }) {
   let getToolMetaImpl = () => ({ toolCount: 0, toolsHash: "" });
   const systemTools = createSystemTools({
     config,
@@ -237,6 +237,16 @@ export function createToolRegistry({ config, auth, audit, agentHub, portProxy, o
         durationMs: Date.now() - started,
         ...(callerId ? { caller: callerId } : {}),
       });
+      try {
+        const errText = result?.isError ? String(result?.content?.[0]?.text || "") : "";
+        ovArchiver?.recordToolActivity?.({
+          tool: toolName,
+          args,
+          ok: !result?.isError,
+          errorSummary: errText,
+          callerId,
+        });
+      } catch {}
       return result;
     } catch (error) {
       await audit.record({
@@ -246,6 +256,15 @@ export function createToolRegistry({ config, auth, audit, agentHub, portProxy, o
         durationMs: Date.now() - started,
         ...(callerId ? { caller: callerId } : {}),
       });
+      try {
+        ovArchiver?.recordToolActivity?.({
+          tool: toolName,
+          args,
+          ok: false,
+          errorSummary: error instanceof Error ? error.message : String(error),
+          callerId,
+        });
+      } catch {}
       return errorResult(error);
     }
   }
