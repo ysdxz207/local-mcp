@@ -3,9 +3,11 @@
 const { EventEmitter } = require("node:events");
 const { spawn, execFile } = require("node:child_process");
 const crypto = require("node:crypto");
+const dns = require("node:dns").promises;
 const fs = require("node:fs");
 const fsp = require("node:fs/promises");
 const http = require("node:http");
+const https = require("node:https");
 const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
@@ -73,29 +75,73 @@ const {
 } = require("./tunnel-subdomain.cjs");
 const {
   DEFAULT_RELEASE_URL,
+  DEFAULT_UPDATE_CHANNEL,
   DEFAULT_UPDATE_POLICY,
   buildUnifiedUpdateState,
   countActiveAgentTasks,
   extractReleaseDigest,
   flushUiEngagement,
   isAutoUpdateEnabledForPolicy,
+  isPreviewVersion,
   loadBundledVersionMeta,
   maxSemver,
+  normalizeUpdateChannel,
   normalizeUpdatePolicy,
   readUpdatePreferences,
   recordUiActivity,
   writeUpdatePreferences,
 } = require("../src/core/update-state.cjs");
 
+const {
+  buildProxyTunnelEnv,
+  createCloudflareEdgeProxyRelay,
+  createProxyAwareFetch,
+  detectSystemProxy,
+} = require("../src/core/system-proxy.cjs");
+const {
+  buildReleaseDownloadCandidates,
+  rankReleaseDownloadCandidates,
+} = require("../src/core/release-mirror.cjs");
+const {
+  MAX_DOWNLOAD_CONCURRENCY,
+  MAX_REDIRECT_HOPS,
+  DEFAULT_DOWNLOAD_CONCURRENCY,
+  DEFAULT_RANGE_THRESHOLD_BYTES,
+  DEFAULT_MAX_DOWNLOAD_DURATION_MS,
+  DEFAULT_RETRY_BASE_DELAY_MS,
+  DEFAULT_RETRY_MAX_DELAY_MS,
+  DEFAULT_RETRY_JITTER_RATIO,
+  hasUnsafeUrlPath,
+  normalizeUpdateMirrorUrls,
+  normalizeDownloadConcurrency,
+  normalizeRangeThresholdBytes,
+  normalizeMaxDownloadDurationMs,
+  normalizeBandwidthLimitBytesPerSec,
+  buildMirrorCandidateUrls,
+  parseManifestMirrors,
+  isTrustedUpdateUrl,
+  downloadUpdatePackage,
+  serializeDownloadError,
+  sanitizeDownloadErrorUrl,
+} = require("../src/core/update-download.cjs");
+
 const execFileAsync = promisify(execFile);
 const CLOUDFLARE_TUNNEL_PROTOCOL = "auto";
 const CLOUDFLARE_AUTO_PROBE_TIMEOUT_MS = 7000;
 const CLOUDFLARE_PROTOCOL_PREF_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const CLOUDFLARE_PROXY_PREF_TTL_MS = 24 * 60 * 60 * 1000;
 
 const UPDATE_SOURCES = [
+  "https://dl.localmcp.net/version.json",
   "https://api.github.com/repos/ssesweb/local-mcp/releases/latest",
   "https://raw.githubusercontent.com/ssesweb/local-mcp/main/version.json",
   "https://cdn.jsdelivr.net/gh/ssesweb/local-mcp@main/version.json",
+];
+
+const PREVIEW_UPDATE_SOURCES = [
+  "https://dl.localmcp.net/releases/download/preview/preview-version.json",
+  "https://github.com/ssesweb/local-mcp/releases/download/preview/preview-version.json",
+  "https://api.github.com/repos/ssesweb/local-mcp/releases/tags/preview",
 ];
 
 const COMMUNITY_QQ_GROUP = "801123215";
@@ -160,6 +206,44 @@ function hasActiveTunInterface(interfaces = os.networkInterfaces()) {
   return false;
 }
 
+const NON_LAN_INTERFACE_RE =
+  /vethernet|wsl|hyper-v|default switch|docker|podman|br-|virbr|veth|vmnet|vmware|virtualbox|vbox|wintun|clash|mihomo|sing-box|nekobox|flclash|tun\d*|tap\d*|utun|tailscale|zerotier|loopback|isatap|teredo|npcap/i;
+const PHYSICAL_LAN_INTERFACE_RE =
+  /^(?:wi-?fi|wlan|ethernet|en\d+|eth\d+|以太网|无线|本地连接)/i;
+
+function pickPreferredLanIpv4(interfaces = os.networkInterfaces()) {
+  const candidates = [];
+  for (const [ifaceName, entries] of Object.entries(interfaces || {})) {
+    if (!Array.isArray(entries) || entries.length === 0) continue;
+    const name = String(ifaceName || "").trim();
+    if (!name || NON_LAN_INTERFACE_RE.test(name)) continue;
+    const physicalBoost = PHYSICAL_LAN_INTERFACE_RE.test(name) ? 0 : 1;
+    for (const entry of entries) {
+      if (!entry || entry.internal) continue;
+      const fam = entry.family === 4 || entry.family === "IPv4" ? "IPv4" : "";
+      if (fam !== "IPv4") continue;
+      const ip = String(entry.address || "").trim();
+      const parts = ip.split(".").map(Number);
+      if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) continue;
+      const [a, b, c] = parts;
+      if (a === 0 || a === 127 || a >= 224) continue;
+      if (a === 169 && b === 254) continue;
+      if (a === 198 && (b === 18 || b === 19)) continue;
+      if (a === 100 && b >= 64 && b <= 127) continue;
+      if (a === 192 && b === 168 && c === 56) continue;
+      let subnetRank = -1;
+      if (a === 192 && b === 168) subnetRank = 0;
+      else if (a === 10) subnetRank = 1;
+      else if (a === 172 && b >= 16 && b <= 31) subnetRank = 2;
+      if (subnetRank < 0) continue;
+      candidates.push({ ip, iface: name, score: subnetRank * 10 + physicalBoost });
+    }
+  }
+  if (candidates.length === 0) return null;
+  candidates.sort((left, right) => left.score - right.score);
+  return { ip: candidates[0].ip, iface: candidates[0].iface };
+}
+
 function buildCleanTunnelEnv(baseEnv = process.env) {
   const env = { ...baseEnv };
   for (const key of [
@@ -204,6 +288,33 @@ function isCloudflareControlPlaneOrNonProtocolError(err, msg) {
   if (err?.cfTunnelRegistered) return true;
   return /429|限流|cert|凭证|绑定域名|未填写|授权登录|取消授权|already exists|no such host|tunnel list|tunnel create|tunnel route|tunnel not found|tunnel.*deleted|does not exist|unauthorized|invalid tunnel|provided tunnel token|failed to parse credentials|cloudflare api|api error|rate limit/i.test(
     String(msg || "")
+  );
+}
+
+function isCloudflareRateLimitError(msg) {
+  return /\b429\b|限流|rate limit/i.test(String(msg || ""));
+}
+
+function isCloudflareProxyFallbackEligibleError(err, msg) {
+  if (!err && !msg) return false;
+  if (err?.isTunnelLeaseConflict) return false;
+  if (err?.cfTunnelRegistered) return false;
+  const text = String(msg || err?.message || "");
+  if (isCloudflareRateLimitError(text)) return false;
+  if (
+    /绑定域名|未填写|授权登录|取消授权|缺少或无效的隧道凭证|already exists|unauthorized|invalid tunnel|provided tunnel token|failed to parse credentials|tunnel not found|tunnel.*deleted|does not exist|cert\.pem|error\s*(?:code\s*[=:]\s*)?1003\b/i.test(
+      text
+    )
+  ) {
+    return false;
+  }
+  return Boolean(
+    err?.cfRetryable ||
+      err?.cfTimeout ||
+      err?.cfQuicFailure ||
+      /超时|timeout|no such host|ENOTFOUND|EAI_AGAIN|ECONN|ETIMEDOUT|EOF|fetch failed|暂未就绪|quic|udp|dial|提前退出|退出 \(code=|列表失败|创建 Cloudflare 命名隧道失败/i.test(
+        text
+      )
   );
 }
 
@@ -260,20 +371,16 @@ function parseCloudflaredMetricsOrigin(line) {
 }
 
 function compareSemver(a, b) {
-  const pa = String(a || "0.0.0")
-    .replace(/^v/i, "")
-    .split(".")
-    .map((n) => parseInt(n, 10) || 0);
-  const pb = String(b || "0.0.0")
-    .replace(/^v/i, "")
-    .split(".")
-    .map((n) => parseInt(n, 10) || 0);
-  for (let i = 0; i < 3; i += 1) {
-    if ((pa[i] || 0) !== (pb[i] || 0)) {
-      return (pa[i] || 0) > (pb[i] || 0) ? 1 : -1;
-    }
+  return compareSemverStrict(a, b);
+}
+
+function extractPreviewSemverFromRelease(data) {
+  const candidates = [String(data?.name || ""), String(data?.body || "")];
+  for (const text of candidates) {
+    const m = text.match(/\bv?(\d+\.\d+\.\d+-(?:preview|alpha|beta|rc)[0-9a-zA-Z.-]*)\b/i);
+    if (m && m[1]) return m[1].trim();
   }
-  return 0;
+  return "";
 }
 
 function parseReleaseMarkdownNotes(rawBody) {
@@ -292,6 +399,11 @@ function parseReleaseMarkdownNotes(rawBody) {
       continue;
     }
     if (inFence || line.startsWith("|") || line.startsWith(">")) continue;
+    if (/^(?:###|<summary[^>]*>(?:<b>)?)\s*(繁體中文|繁体中文|Traditional Chinese)/i.test(line)) {
+      currentLang = "zh-Hant";
+      notesI18n["zh-Hant"] = notesI18n["zh-Hant"] || [];
+      continue;
+    }
     if (/^(?:###|<summary[^>]*>(?:<b>)?)\s*(简体中文|中文)/i.test(line)) {
       currentLang = "zh";
       notesI18n.zh = notesI18n.zh || [];
@@ -305,6 +417,31 @@ function parseReleaseMarkdownNotes(rawBody) {
     if (/^(?:###|<summary[^>]*>(?:<b>)?)\s*(日本語|Japanese)/i.test(line)) {
       currentLang = "ja";
       notesI18n.ja = notesI18n.ja || [];
+      continue;
+    }
+    if (/^(?:###|<summary[^>]*>(?:<b>)?)\s*(Español|Spanish)/i.test(line)) {
+      currentLang = "es";
+      notesI18n.es = notesI18n.es || [];
+      continue;
+    }
+    if (/^(?:###|<summary[^>]*>(?:<b>)?)\s*(한국어|Korean)/i.test(line)) {
+      currentLang = "ko";
+      notesI18n.ko = notesI18n.ko || [];
+      continue;
+    }
+    if (/^(?:###|<summary[^>]*>(?:<b>)?)\s*(Français|French)/i.test(line)) {
+      currentLang = "fr";
+      notesI18n.fr = notesI18n.fr || [];
+      continue;
+    }
+    if (/^(?:###|<summary[^>]*>(?:<b>)?)\s*(Deutsch|German)/i.test(line)) {
+      currentLang = "de";
+      notesI18n.de = notesI18n.de || [];
+      continue;
+    }
+    if (/^(?:###|<summary[^>]*>(?:<b>)?)\s*(Português|Portuguese)/i.test(line)) {
+      currentLang = "pt";
+      notesI18n.pt = notesI18n.pt || [];
       continue;
     }
     if (/^<\/details>/i.test(line) || /^#{1,3}\s+/.test(line)) {
@@ -365,10 +502,14 @@ function adoptDownloadedCloudflareCert({
   }
 }
 
+const srcTreeHashCache = new Map();
+const MAX_SRC_TREE_HASH_CACHE = 32;
+
 function computeSrcCodeHash(rootDir) {
   const srcDir = path.join(String(rootDir || ""), "src");
   if (!fs.existsSync(srcDir)) return "";
   const relFiles = [];
+  const statParts = [];
   const walk = (dirPath, prefix = "") => {
     let entries = [];
     try {
@@ -388,11 +529,22 @@ function computeSrcCodeHash(rootDir) {
         walk(fullPath, relPosix);
       } else if (entry.isFile()) {
         relFiles.push({ relPosix, fullPath });
+        try {
+          const st = fs.statSync(fullPath, { bigint: true });
+          statParts.push(`${relPosix}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`);
+        } catch {
+          statParts.push(`${relPosix}:err`);
+        }
       }
     }
   };
   walk(srcDir);
   if (relFiles.length === 0) return "";
+  const treeSig = statParts.join("|");
+  const cached = srcTreeHashCache.get(srcDir);
+  if (cached && cached.sig === treeSig) {
+    return cached.hashHex;
+  }
   const hash = crypto.createHash("sha256");
   for (const item of relFiles) {
     hash.update(item.relPosix);
@@ -400,12 +552,35 @@ function computeSrcCodeHash(rootDir) {
     hash.update(fs.readFileSync(item.fullPath));
     hash.update("\0");
   }
-  return hash.digest("hex").slice(0, 16);
+  const hashHex = hash.digest("hex").slice(0, 16);
+  if (srcTreeHashCache.size >= MAX_SRC_TREE_HASH_CACHE) {
+    const oldest = srcTreeHashCache.keys().next().value;
+    if (oldest !== undefined) srcTreeHashCache.delete(oldest);
+  }
+  srcTreeHashCache.set(srcDir, { sig: treeSig, hashHex });
+  return hashHex;
+}
+
+const RELEASE_NOTE_LOCALES = ["zh", "zh-Hant", "en", "ja", "es", "ko", "fr", "de", "pt"];
+
+function normalizeRuntimeUiLocale(raw = "", fallback = "") {
+  const clean = String(raw || "").trim().toLowerCase().replace(/_/g, "-");
+  if (!clean || clean === "auto") return fallback;
+  if (clean.startsWith("zh-hant") || /^zh-(?:tw|hk|mo)(?:-|$)/.test(clean)) return "zh-Hant";
+  if (/^zh(?:-|$)/.test(clean)) return "zh";
+  if (/^ja(?:-|$)/.test(clean)) return "ja";
+  if (/^es(?:-|$)/.test(clean)) return "es";
+  if (/^ko(?:-|$)/.test(clean)) return "ko";
+  if (/^fr(?:-|$)/.test(clean)) return "fr";
+  if (/^de(?:-|$)/.test(clean)) return "de";
+  if (/^pt(?:-|$)/.test(clean)) return "pt";
+  if (/^en(?:-|$)/.test(clean)) return "en";
+  return fallback;
 }
 
 function resolveLangCodeSync(pref = "auto") {
-  const clean = String(pref || "auto").trim().toLowerCase();
-  if (clean === "zh" || clean === "en" || clean === "ja") return clean;
+  const explicit = normalizeRuntimeUiLocale(pref, "");
+  if (explicit) return explicit;
   let sys = String(process.env.LOCAL_MCP_SYSTEM_LOCALE || process.env.LC_ALL || process.env.LANG || "").trim();
   if (!sys) {
     try {
@@ -414,10 +589,7 @@ function resolveLangCodeSync(pref = "auto") {
       sys = "zh";
     }
   }
-  const low = sys.toLowerCase();
-  if (low.startsWith("ja")) return "ja";
-  if (low.startsWith("zh")) return "zh";
-  return "en";
+  return normalizeRuntimeUiLocale(sys, "en");
 }
 
 function pickNotesSync(info, pref = "auto") {
@@ -426,7 +598,8 @@ function pickNotesSync(info, pref = "auto") {
   const map = info.notesI18n;
   if (map && typeof map === "object") {
     if (Array.isArray(map[code]) && map[code].length > 0) return map[code].map(String);
-    if (code !== "zh" && Array.isArray(map.en) && map.en.length > 0) return map.en.map(String);
+    if (code === "zh-Hant" && Array.isArray(map.zh) && map.zh.length > 0) return map.zh.map(String);
+    if (code !== "zh" && code !== "zh-Hant" && Array.isArray(map.en) && map.en.length > 0) return map.en.map(String);
     if (Array.isArray(map.zh) && map.zh.length > 0) return map.zh.map(String);
   }
   return Array.isArray(info.notes) ? info.notes.map(String) : [];
@@ -538,8 +711,16 @@ class RuntimeManager extends EventEmitter {
     this.binDir = options.binDir || "";
     this.isBundled = Boolean(options.isBundled);
     this.mode = options.mode || "dev";
-    this.updateSources = Array.isArray(options.updateSources) && options.updateSources.length > 0 ? options.updateSources : UPDATE_SOURCES;
+    this.hasCustomUpdateSources = Array.isArray(options.updateSources) && options.updateSources.length > 0;
+    this.updateSources = this.hasCustomUpdateSources ? options.updateSources : UPDATE_SOURCES;
+    this.previewUpdateSources =
+      Array.isArray(options.previewUpdateSources) && options.previewUpdateSources.length > 0
+        ? options.previewUpdateSources
+        : PREVIEW_UPDATE_SOURCES;
     this.allowLoopbackPatchForTests = Boolean(options.allowLoopbackPatchForTests);
+    this.releaseMirrorOrigin = options.releaseMirrorOrigin;
+    this.buildDownloadCandidatesFn =
+      typeof options.buildDownloadCandidatesFn === "function" ? options.buildDownloadCandidatesFn : null;
     this.updateBucketSeed =
       String(options.updateBucketSeed || "").trim() ||
       crypto
@@ -549,9 +730,59 @@ class RuntimeManager extends EventEmitter {
         .slice(0, 16);
     this.downloadRetryDelaysMs = Array.isArray(options.downloadRetryDelaysMs)
       ? options.downloadRetryDelaysMs
-      : [1000, 2000, 4000, 6000, 8000];
+      : null;
     this.downloadStallTimeoutMs =
-      Number(options.downloadStallTimeoutMs) > 0 ? Number(options.downloadStallTimeoutMs) : 25000;
+      Number(options.downloadStallTimeoutMs) > 0 ? Number(options.downloadStallTimeoutMs) : 60000;
+    this.downloadRetryBaseDelayMs =
+      options.downloadRetryBaseDelayMs !== undefined ? options.downloadRetryBaseDelayMs : DEFAULT_RETRY_BASE_DELAY_MS;
+    this.downloadRetryMaxDelayMs =
+      options.downloadRetryMaxDelayMs !== undefined ? options.downloadRetryMaxDelayMs : DEFAULT_RETRY_MAX_DELAY_MS;
+    this.downloadRetryJitterRatio =
+      options.downloadRetryJitterRatio !== undefined ? options.downloadRetryJitterRatio : DEFAULT_RETRY_JITTER_RATIO;
+    this.downloadRandom = typeof options.downloadRandom === "function" ? options.downloadRandom : null;
+    this.downloadSegmentRetryLimit =
+      options.downloadSegmentRetryLimit !== undefined ? options.downloadSegmentRetryLimit : undefined;
+    this.downloadProbeTimeoutMs = options.downloadProbeTimeoutMs;
+    this._downloadOptionOverrides = {
+      mirrorUrls:
+        options.updateMirrorUrls !== undefined
+          ? options.updateMirrorUrls
+          : options.updateMirrors !== undefined
+          ? options.updateMirrors
+          : undefined,
+      concurrency:
+        options.updateDownloadConcurrency !== undefined
+          ? options.updateDownloadConcurrency
+          : options.downloadConcurrency,
+      rangeThresholdBytes:
+        options.updateDownloadRangeThresholdBytes !== undefined
+          ? options.updateDownloadRangeThresholdBytes
+          : options.downloadRangeThresholdBytes,
+      maxDurationMs:
+        options.updateDownloadMaxDurationMs !== undefined
+          ? options.updateDownloadMaxDurationMs
+          : options.downloadMaxDurationMs,
+      bandwidthLimitBytesPerSec:
+        options.updateDownloadBandwidthLimitBytesPerSec !== undefined
+          ? options.updateDownloadBandwidthLimitBytesPerSec
+          : options.downloadBandwidthLimitBytesPerSec,
+    };
+    this.downloadRaceTimeoutMs =
+      Number(options.downloadRaceTimeoutMs) > 0 ? Number(options.downloadRaceTimeoutMs) : 2500;
+    this.downloadRaceGraceMs =
+      options.downloadRaceGraceMs !== undefined && Number(options.downloadRaceGraceMs) >= 0
+        ? Number(options.downloadRaceGraceMs)
+        : 300;
+    this.downloadMinSpeedBytesPerSec =
+      options.downloadMinSpeedBytesPerSec !== undefined && Number(options.downloadMinSpeedBytesPerSec) >= 0
+        ? Number(options.downloadMinSpeedBytesPerSec)
+        : 64 * 1024;
+    this.downloadLowSpeedWarmupMs =
+      options.downloadLowSpeedWarmupMs !== undefined && Number(options.downloadLowSpeedWarmupMs) >= 0
+        ? Number(options.downloadLowSpeedWarmupMs)
+        : 6000;
+    this.downloadLowSpeedWindowMs =
+      Number(options.downloadLowSpeedWindowMs) > 0 ? Number(options.downloadLowSpeedWindowMs) : 8000;
     this.execPath = String(options.execPath || process.execPath || "").trim();
     this.hotRetryDelaysMs = Array.isArray(options.hotRetryDelaysMs)
       ? options.hotRetryDelaysMs
@@ -585,6 +816,8 @@ class RuntimeManager extends EventEmitter {
         : this.enableMacPrestage || this.enableWinPrestage || typeof options.prestageAppDeltaFn === "function";
     this.probeAppManifestFn =
       typeof options.probeAppManifestFn === "function" ? options.probeAppManifestFn : null;
+    this.verifyingTimeoutMs = Math.max(50, Number(options.verifyingTimeoutMs) || 180_000);
+    this._verifyingStartedAt = 0;
     this.sessionJustUpdatedReceipt = null;
     this.appVersion = this.readCurrentVersion();
     this.updateInfo = {
@@ -636,8 +869,19 @@ class RuntimeManager extends EventEmitter {
       downloadProgress: 0,
       downloadedBytes: 0,
       totalBytes: 0,
+      downloadSpeedBytesPerSec: 0,
+      downloadEtaSeconds: 0,
+      downloadSource: "",
+      downloadTriedSources: [],
+      lastSourceSwitchReason: "",
+      downloadAttempt: 0,
+      downloadRetryAttempt: 0,
+      downloadMode: "",
+      downloadError: null,
+      mirrors: [],
       checkedAt: "",
       error: "",
+      hotFallbackRecommended: false,
       justUpdated: null,
     };
 
@@ -794,6 +1038,12 @@ class RuntimeManager extends EventEmitter {
         ? Math.max(0, Math.min(0.5, Number(options.reconnectJitterRatio)))
         : 0.2;
     this.reconnectWaitSec = 0;
+    this.errorRecoveryIntervalMs =
+      Number(options.errorRecoveryIntervalMs) > 0 ? Number(options.errorRecoveryIntervalMs) : 180000;
+    this.errorRecoveryTimer = null;
+    this.autoRecoverableError = false;
+    this.errorRecoveryAttempt = 0;
+    this._errorRecoveryInFlight = false;
     this.cfAutoProbeTimeoutMs =
       Number(options.cfAutoProbeTimeoutMs) > 0
         ? Number(options.cfAutoProbeTimeoutMs)
@@ -802,15 +1052,84 @@ class RuntimeManager extends EventEmitter {
       Number(options.cfProtocolPrefTtlMs) > 0
         ? Number(options.cfProtocolPrefTtlMs)
         : CLOUDFLARE_PROTOCOL_PREF_TTL_MS;
+    this.cfProxyPrefTtlMs =
+      Number(options.cfProxyPrefTtlMs) > 0
+        ? Number(options.cfProxyPrefTtlMs)
+        : CLOUDFLARE_PROXY_PREF_TTL_MS;
     this._uiCopyMod = null;
     this.hasActiveTunInterfaceFn =
       typeof options.hasActiveTunInterface === "function" ? options.hasActiveTunInterface : hasActiveTunInterface;
+    this.resolveElectronProxyFn =
+      typeof options.resolveElectronProxy === "function" ? options.resolveElectronProxy : null;
+    this.electronNetFetchFn =
+      typeof options.electronNetFetch === "function" ? options.electronNetFetch : null;
+    this.detectSystemProxyFn =
+      typeof options.detectSystemProxy === "function" ? options.detectSystemProxy : null;
+    this.createEdgeRelayFn =
+      typeof options.createEdgeRelay === "function" ? options.createEdgeRelay : createCloudflareEdgeProxyRelay;
+    this._publicFetch = createProxyAwareFetch({
+      detectSystemProxy: (opts) => this.detectActiveSystemProxy(opts),
+      electronNetFetch: this.electronNetFetchFn,
+    });
     this._downloadInFlight = null;
     this._downloadSessionSeq = 0;
     this._downloadSessionId = 0;
     this._downloadAbortController = null;
     this._downloadSettledPromise = null;
     this._checkInFlight = null;
+    this._discoverToolsCache = new Map();
+    this._discoverToolsInFlight = new Map();
+    this._agentProbeCache = new Map();
+    this._lastAutoSyncByKey = new Map();
+    this._agentQuotasCache = null;
+    this._agentQuotasInFlight = null;
+    this._logsPageCache = new Map();
+  }
+
+  invalidateDiscoverToolsCache({ includeAgentProbes = false } = {}) {
+    this._discoverToolsCache.clear();
+    if (includeAgentProbes) {
+      this._agentProbeCache.clear();
+      this._lastAutoSyncByKey.clear();
+    }
+  }
+
+  _safeStatMtimeSize(targetPath) {
+    try {
+      const st = fs.statSync(targetPath);
+      return { mtimeMs: st.mtimeMs || 0, size: st.size || 0 };
+    } catch {
+      return { mtimeMs: 0, size: 0 };
+    }
+  }
+
+  _dirMtimesUnchanged(dirMtimes) {
+    if (!Array.isArray(dirMtimes)) return false;
+    for (const [dirPath, expectedMs] of dirMtimes) {
+      if (this._safeStatMtimeSize(dirPath).mtimeMs !== expectedMs) return false;
+    }
+    return true;
+  }
+
+  _buildDiscoverToolsSignatures(homedir) {
+    const cleanHome = String(homedir || this.homedir || os.homedir());
+    const primarySkillDir = String(this.settings.primarySkillDir || "");
+    const meshDir = String(this.settings.meshDir || "");
+    const autoInject = this.settings.autoInjectMesh !== false ? "1" : "0";
+    const locale = String(this.settings.language || "auto");
+    const enabledPacks = JSON.stringify(this.settings.enabledSkillPacks || []);
+    const perms = JSON.stringify(this.settings.permissions || {});
+    const port = String(this.sessionPort || this.settings.preferredLocalPort || 0);
+    const ver = String(this.appVersion || "");
+    const autoSyncSig = [cleanHome, primarySkillDir, autoInject, locale, enabledPacks, perms, port, ver].join("|");
+    const settingsSig = [
+      autoSyncSig,
+      meshDir,
+      JSON.stringify(this.settings.disabledSkills || []),
+      JSON.stringify(this.settings.pinnedSkills || []),
+      JSON.stringify(this.settings.disabledSessionEngines || []),
+    ].join("|");
+    return { autoSyncSig, settingsSig };
   }
 
   setPerformanceContext(profile) {
@@ -875,6 +1194,13 @@ class RuntimeManager extends EventEmitter {
     try {
       const cached = JSON.parse(fs.readFileSync(this.updateCachePath, "utf8"));
       if (!cached || typeof cached !== "object") return;
+      const activeChannel = normalizeUpdateChannel(this.settings?.updateChannel, this.appVersion);
+      const cachedChannel = cached.updateChannel || cached.channel
+        ? normalizeUpdateChannel(cached.updateChannel || cached.channel, this.appVersion)
+        : activeChannel;
+      if (cachedChannel !== activeChannel) {
+        return;
+      }
       const rawLatest = String(cached.latestVersion || this.appVersion).trim() || this.appVersion;
       const killSwitch = Boolean(cached.killSwitch);
       const blockedVersions = Array.isArray(cached.blockedVersions) ? cached.blockedVersions : [];
@@ -887,7 +1213,8 @@ class RuntimeManager extends EventEmitter {
         isManual: false,
       });
       const circuit = isUpdateBlockedByCircuit(this.dataDir, rawLatest);
-      const versionAllowed = !killSwitch && !blockedVersions.includes(rawLatest);
+      const channelAllowsVersion = activeChannel === "preview" || !isPreviewVersion(rawLatest);
+      const versionAllowed = !killSwitch && !blockedVersions.includes(rawLatest) && channelAllowsVersion;
       const hasUpdate = versionAllowed && compareSemver(rawLatest, this.appVersion) > 0;
       const latestVersion = hasUpdate ? rawLatest : this.appVersion;
       const downloadUrl = String(cached.downloadUrl || "");
@@ -903,9 +1230,17 @@ class RuntimeManager extends EventEmitter {
       const stagedBundle = readyToApply && cachedPath ? this.getVerifiedStagedAppBundlePath(cachedPath) : "";
       const notesI18n = {};
       if (cached.notesI18n && typeof cached.notesI18n === "object") {
-        for (const k of ["zh", "en", "ja"]) {
+        for (const k of RELEASE_NOTE_LOCALES) {
           if (Array.isArray(cached.notesI18n[k]) && cached.notesI18n[k].length > 0) {
             notesI18n[k] = cached.notesI18n[k].map(String);
+          }
+        }
+      }
+      const summaryI18n = {};
+      if (cached.summaryI18n && typeof cached.summaryI18n === "object") {
+        for (const k of RELEASE_NOTE_LOCALES) {
+          if (typeof cached.summaryI18n[k] === "string" && cached.summaryI18n[k].trim()) {
+            summaryI18n[k] = cached.summaryI18n[k].trim();
           }
         }
       }
@@ -920,6 +1255,7 @@ class RuntimeManager extends EventEmitter {
           expectedBytes: hasUpdate ? Number(cached.expectedBytes) || 0 : 0,
           notes: Array.isArray(cached.notes) ? cached.notes.map(String) : [],
           notesI18n,
+          summaryI18n,
           checking: false,
           downloading: false,
           verifying: false,
@@ -944,6 +1280,7 @@ class RuntimeManager extends EventEmitter {
         expectedBytes: hasUpdate ? Number(cached.expectedBytes) || 0 : 0,
         notes: Array.isArray(cached.notes) ? cached.notes.map(String) : [],
         notesI18n,
+        summaryI18n,
         releasePage: String(cached.releasePage || cached.releaseUrl || this.updateInfo.releasePage),
         releaseUrl: String(cached.releaseUrl || cached.releasePage || this.updateInfo.releaseUrl),
         publishedAt: String(cached.publishedAt || ""),
@@ -956,6 +1293,7 @@ class RuntimeManager extends EventEmitter {
         circuitBlocked: Boolean(circuit.blocked),
         circuitReason: circuit.reason || "",
         checkedAt: String(cached.checkedAt || ""),
+        hotFallbackRecommended: Boolean(hasUpdate && !readyToApply && cached.hotFallbackRecommended),
         justUpdated: unified.justUpdated,
       };
     } catch {}
@@ -975,6 +1313,7 @@ class RuntimeManager extends EventEmitter {
       } catch {}
 
       const policy = normalizeUpdatePolicy(this.settings.updatePolicy, this.settings.autoUpdate);
+      const channel = normalizeUpdateChannel(this.settings.updateChannel, this.appVersion);
       const notifyAgentOnUpdate = this.settings.notifyAgentOnUpdate !== false;
       const unified = buildUnifiedUpdateState({
         raw: this.updateInfo,
@@ -997,6 +1336,8 @@ class RuntimeManager extends EventEmitter {
         state: unified.state,
         policy,
         updatePolicy: policy,
+        channel,
+        updateChannel: channel,
         autoUpdate: isAutoUpdateEnabledForPolicy(policy),
         notifyAgentOnUpdate,
         lastNotifiedVersion: mergedLastNotified,
@@ -1010,6 +1351,7 @@ class RuntimeManager extends EventEmitter {
         updateType: unified.updateInfo.updateType,
         requiresRestart: unified.updateInfo.requiresRestart,
         summary: unified.updateInfo.summary,
+        summaryI18n: this.updateInfo.summaryI18n || {},
         highlights: unified.updateInfo.highlights,
         urgency: unified.updateInfo.urgency,
         publishedAt: String(this.updateInfo.publishedAt || ""),
@@ -1026,10 +1368,22 @@ class RuntimeManager extends EventEmitter {
         killSwitch: Boolean(this.updateInfo.killSwitch),
         checkedAt: this.updateInfo.checkedAt || "",
         error: this.updateInfo.error || "",
+        hotFallbackRecommended: Boolean(
+          this.updateInfo.hasUpdate &&
+            !this.updateInfo.readyToApply &&
+            this.updateInfo.updateMode === "hot" &&
+            this.updateInfo.hotFallbackRecommended
+        ),
         justUpdated: this.updateInfo.justUpdated || existing.justUpdated || null,
       };
+      const serialized = JSON.stringify(payload, null, 2) + "\n";
+      try {
+        if (fs.existsSync(this.updateCachePath) && fs.readFileSync(this.updateCachePath, "utf8") === serialized) {
+          return;
+        }
+      } catch {}
       const tmp = `${this.updateCachePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + "\n", "utf8");
+      fs.writeFileSync(tmp, serialized, "utf8");
       fs.renameSync(tmp, this.updateCachePath);
     } catch {}
   }
@@ -1149,6 +1503,9 @@ class RuntimeManager extends EventEmitter {
     }
     try {
       const pkg = JSON.parse(fs.readFileSync(path.join(bundledDir, "package.json"), "utf8"));
+      if (!electronVer && pkg?.localmcpRuntime?.electronVersion) {
+        electronVer = String(pkg.localmcpRuntime.electronVersion).replace(/^[^\d]*/, "");
+      }
       if (!electronVer && pkg?.devDependencies?.electron) {
         electronVer = String(pkg.devDependencies.electron).replace(/^[^\d]*/, "");
       }
@@ -1279,6 +1636,18 @@ class RuntimeManager extends EventEmitter {
     return { stagedRoot, stagedExePath };
   }
 
+  resolveSmokeNodeBinary({
+    electronVersion = process.versions.electron,
+    execPath = process.execPath,
+  } = {}) {
+    const useElectronAsNode =
+      Boolean(electronVersion) && (this.isBundled || !fs.existsSync(this.nodeBinary));
+    if (useElectronAsNode && execPath) {
+      return execPath;
+    }
+    return this.nodeBinary || execPath || process.execPath;
+  }
+
   async ensureAppDeltaPrestaged({
     zipPath,
     verifiedPath = `${zipPath}.verified.json`,
@@ -1305,7 +1674,7 @@ class RuntimeManager extends EventEmitter {
       zipPath,
       stageDir,
       platform: process.platform,
-      nodeBinary: this.nodeBinary || process.execPath,
+      nodeBinary: this.resolveSmokeNodeBinary(),
       runSmokeCheck: true,
       signal,
     });
@@ -1488,14 +1857,28 @@ class RuntimeManager extends EventEmitter {
       let releaseTitle = "";
       let rawBody = "";
       let explicitSummary = "";
+      let explicitSummaryI18n = {};
       let explicitHighlights = [];
       let explicitUrgency = "";
+      let manifestMirrors = [];
 
       if (data?.version) {
-        latestVersion = String(data.version).replace(/^v/i, "").trim();
+        const platformKey = process.platform === "darwin" ? "mac" : process.platform === "win32" ? "win" : "";
+        const perPlatformVer =
+          platformKey && data?.platformVersions && typeof data.platformVersions === "object"
+            ? String(data.platformVersions[platformKey] || "").trim()
+            : "";
+        latestVersion = (perPlatformVer || String(data.version)).replace(/^v/i, "").trim();
         killSwitch = Boolean(data.killSwitch || data.autoUpdateHalted);
         publishedAt = String(data.publishedAt || data.releasedAt || "").trim();
         explicitSummary = String(data.summary || "").trim();
+        if (data.summaryI18n && typeof data.summaryI18n === "object") {
+          for (const k of RELEASE_NOTE_LOCALES) {
+            if (typeof data.summaryI18n[k] === "string" && data.summaryI18n[k].trim()) {
+              explicitSummaryI18n[k] = data.summaryI18n[k].trim();
+            }
+          }
+        }
         explicitHighlights = Array.isArray(data.highlights) ? data.highlights.map(String) : [];
         explicitUrgency = String(data.urgency || "").trim();
         if (data.rolloutPercent !== undefined && data.rolloutPercent !== null && data.rolloutPercent !== "") {
@@ -1505,7 +1888,7 @@ class RuntimeManager extends EventEmitter {
           blockedVersions = data.blockedVersions.map((v) => String(v || "").replace(/^v/i, "").trim()).filter(Boolean);
         }
         if (data.notesI18n && typeof data.notesI18n === "object") {
-          for (const k of ["zh", "en", "ja"]) {
+          for (const k of RELEASE_NOTE_LOCALES) {
             if (Array.isArray(data.notesI18n[k]) && data.notesI18n[k].length > 0) {
               notesI18n[k] = data.notesI18n[k].map(String);
             }
@@ -1528,9 +1911,15 @@ class RuntimeManager extends EventEmitter {
           } catch {}
         }
         hasManifestDownloads = Boolean(data.downloads);
+        manifestMirrors = parseManifestMirrors(data);
       } else if (data?.tag_name) {
         sourceKind = "github_release";
-        latestVersion = String(data.tag_name).replace(/^v/i, "").trim();
+        const rawTag = String(data.tag_name).replace(/^v/i, "").trim();
+        const extractedPreview =
+          !/^\d+\.\d+\.\d+/.test(rawTag) || Boolean(data.prerelease)
+            ? extractPreviewSemverFromRelease(data)
+            : "";
+        latestVersion = extractedPreview || rawTag;
         publishedAt = String(data.published_at || data.created_at || "").trim();
         releaseTitle = String(data.name || "").trim();
         rawBody = String(data.body || "");
@@ -1559,7 +1948,7 @@ class RuntimeManager extends EventEmitter {
             else if (name.endsWith("-mac-arm64.dmg")) assetDownloads.macDmg = dl;
             else if (name.endsWith("-app.zip")) assetDownloads.appDeltaZip = dl;
             else if (name === "LocalMCP-app-manifest.json") assetDownloads.appManifestUrl = dl;
-            else if (name === "SHA256SUMS.txt") sumsMain = dl;
+            else if (name === "SHA256SUMS.txt" || name === "SHA256SUMS-preview.txt") sumsMain = dl;
             else if (name === "SHA256SUMS-win.txt") sumsWin = dl;
             else if (name === "SHA256SUMS-mac.txt") sumsMac = dl;
           }
@@ -1583,6 +1972,7 @@ class RuntimeManager extends EventEmitter {
         releaseTitle,
         rawBody,
         summary: explicitSummary,
+        summaryI18n: explicitSummaryI18n,
         highlights: explicitHighlights,
         urgency: explicitUrgency,
         downloadUrl,
@@ -1596,6 +1986,7 @@ class RuntimeManager extends EventEmitter {
         killSwitch,
         rolloutPercent,
         blockedVersions,
+        mirrors: manifestMirrors,
       };
     } finally {
       clearTimeout(timer);
@@ -1605,24 +1996,129 @@ class RuntimeManager extends EventEmitter {
     }
   }
 
-  async verifyReleaseAssetsPublished(cand) {
-    if (!cand || cand.sourceKind === "github_release") return true;
-    const probeUrl = cand.downloadUrl;
-    if (!probeUrl || probeUrl === cand.releasePage) return false;
+  isExplicitCustomLoopbackSourceUrl(rawUrl) {
+    if (!this.hasCustomUpdateSources || !Array.isArray(this.updateSources)) return false;
+    const input = String(rawUrl || "").trim();
+    if (!input || hasUnsafeUrlPath(input)) return false;
     try {
-      const res = await fetch(probeUrl, {
-        method: "HEAD",
-        redirect: "follow",
-        signal: AbortSignal.timeout(4000),
-        headers: { "User-Agent": `LocalMCP/${this.appVersion}` },
+      const parsed = new URL(input);
+      if (parsed.protocol !== "http:" || parsed.hostname !== "127.0.0.1") return false;
+      return this.updateSources.some((src) => {
+        try {
+          return new URL(String(src || "").trim()).origin === parsed.origin;
+        } catch {
+          return false;
+        }
       });
-      return Boolean(res.ok);
     } catch {
       return false;
     }
   }
 
+  async verifyReleaseAssetsPublished(cand) {
+    if (!cand || cand.sourceKind === "github_release") return true;
+    const probeUrl = cand.downloadUrl;
+    if (!probeUrl || probeUrl === cand.releasePage) return false;
+    const trustedCandidates = this.getReleaseDownloadCandidates(probeUrl);
+    const candidates =
+      trustedCandidates.length > 0
+        ? trustedCandidates
+        : this.isExplicitCustomLoopbackSourceUrl(probeUrl)
+        ? [probeUrl]
+        : [];
+    const allowProbeTarget = (u) =>
+      this.isTrustedUpdateDownloadUrl(u) || this.isExplicitCustomLoopbackSourceUrl(u);
+    for (const candidateUrl of candidates) {
+      try {
+        const timeoutSig = AbortSignal.timeout(4000);
+        let currentUrl = candidateUrl;
+        let res = null;
+        for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
+          if (!allowProbeTarget(currentUrl)) {
+            res = null;
+            break;
+          }
+          res = await fetch(currentUrl, {
+            method: "HEAD",
+            redirect: "manual",
+            signal: timeoutSig,
+            headers: { "User-Agent": `LocalMCP/${this.appVersion}` },
+          });
+          if ([301, 302, 303, 307, 308].includes(res.status)) {
+            const loc = res.headers.get("location");
+            try {
+              await res.body?.cancel?.();
+            } catch {}
+            if (!loc || hop >= MAX_REDIRECT_HOPS) {
+              res = null;
+              break;
+            }
+            const nextUrl = new URL(loc, currentUrl).toString();
+            if (!allowProbeTarget(nextUrl)) {
+              res = null;
+              break;
+            }
+            currentUrl = nextUrl;
+            continue;
+          }
+          break;
+        }
+        if (res && res.ok) return true;
+      } catch {
+        // Try next release mirror/origin candidate
+      }
+    }
+    return false;
+  }
+
+  recoverStuckVerifyingIfExpired() {
+    if (!this.updateInfo?.verifying) return false;
+    const startedAt = Number(this._verifyingStartedAt || 0);
+    if (!startedAt) {
+      this._verifyingStartedAt = Date.now();
+      return false;
+    }
+    const elapsedMs = Date.now() - startedAt;
+    if (elapsedMs < this.verifyingTimeoutMs) return false;
+    const ctrl = this._downloadAbortController;
+    this._downloadSessionId = 0;
+    this._downloadInFlight = null;
+    this._downloadAbortController = null;
+    this._downloadSettledPromise = null;
+    this._verifyingStartedAt = 0;
+    if (ctrl && !ctrl.signal.aborted) {
+      try {
+        ctrl.abort(new Error("UPDATE_VERIFY_STUCK_TIMEOUT"));
+      } catch {}
+    }
+    safeRemoveDirSync(this.macUpdateStageDir);
+    if (this.updateInfo?.latestVersion) {
+      safeRemoveDirSync(this.resolveAppDeltaStageDir(this.updateInfo.latestVersion));
+    }
+    this.updateInfo = {
+      ...this.updateInfo,
+      readyToApply: false,
+      readySinceAt: "",
+      stagedAppBundlePath: "",
+      stagedWinDirPath: "",
+      stagedExePath: "",
+      stagedAppDirPath: "",
+      downloading: false,
+      retrying: false,
+      verifying: false,
+      error: "更新校验与预检超时，已自动重置状态",
+    };
+    this.saveCachedUpdateState();
+    this.emitState();
+    this.writeAppLog(
+      "warn",
+      `Recovered stuck update verifying state after ${Math.round(elapsedMs / 1000)}s (target=${this.updateInfo.latestVersion || "unknown"})`
+    );
+    return true;
+  }
+
   isDownloadActive() {
+    this.recoverStuckVerifyingIfExpired();
     return Boolean(
       this._downloadInFlight ||
         this._downloadSessionId > 0 ||
@@ -1645,6 +2141,7 @@ class RuntimeManager extends EventEmitter {
     this._downloadSessionId = 0;
     this._downloadInFlight = null;
     this._downloadAbortController = null;
+    this._verifyingStartedAt = 0;
     if (ctrl && !ctrl.signal.aborted) {
       try {
         ctrl.abort(new Error("UPDATE_DOWNLOAD_CANCELLED"));
@@ -1667,9 +2164,21 @@ class RuntimeManager extends EventEmitter {
       downloadProgress: 0,
       downloadedBytes: 0,
       totalBytes: 0,
+      downloadSpeedBytesPerSec: 0,
+      downloadEtaSeconds: 0,
+      downloadSource: "",
+      downloadTriedSources: [],
+      lastSourceSwitchReason: "",
+      downloadAttempt: 0,
+      downloadRetryAttempt: 0,
+      downloadMode: "",
+      downloadError: null,
       error: "",
     };
     safeRemoveDirSync(this.macUpdateStageDir);
+    if (this.updateInfo?.latestVersion) {
+      safeRemoveDirSync(this.resolveAppDeltaStageDir(this.updateInfo.latestVersion));
+    }
     this.saveCachedUpdateState();
     this.emitState();
     this.writeAppLog("info", "Update download cancelled by user (.part retained for resume)");
@@ -1716,11 +2225,23 @@ class RuntimeManager extends EventEmitter {
         return this.updateInfo;
       }
 
-      this.updateInfo = { ...this.updateInfo, state: "checking", checking: true, error: "" };
+      const channel = normalizeUpdateChannel(this.settings.updateChannel, this.appVersion);
+      this.updateInfo = {
+        ...this.updateInfo,
+        state: "checking",
+        channel,
+        updateChannel: channel,
+        checking: true,
+        error: "",
+        downloadError: null,
+      };
       this.emitState();
 
       const checkSignal = isOwnedByActiveDownload ? this._downloadAbortController?.signal || null : null;
-      const sources = this.updateSources || UPDATE_SOURCES;
+      const sources =
+        channel === "preview"
+          ? Array.from(new Set([...(this.previewUpdateSources || PREVIEW_UPDATE_SOURCES), ...(this.updateSources || UPDATE_SOURCES)]))
+          : this.updateSources || UPDATE_SOURCES;
       const settled = await Promise.allSettled(sources.map((url) => this.fetchSingleUpdateSource(url, checkSignal)));
 
       if (_downloadSessionId > 0 && _downloadSessionId !== this._downloadSessionId) {
@@ -1772,6 +2293,7 @@ class RuntimeManager extends EventEmitter {
           releaseTitle: cand.releaseTitle || prev.releaseTitle || "",
           rawBody: cand.rawBody || prev.rawBody || "",
           summary: cand.summary || prev.summary || "",
+          summaryI18n: Object.keys(cand.summaryI18n || {}).length ? cand.summaryI18n : prev.summaryI18n || {},
           highlights: cand.highlights?.length ? cand.highlights : prev.highlights || [],
           urgency: cand.urgency || prev.urgency || "",
           killSwitch: Boolean(prev.killSwitch || cand.killSwitch),
@@ -1780,6 +2302,7 @@ class RuntimeManager extends EventEmitter {
               ? cand.rolloutPercent
               : prev.rolloutPercent,
           blockedVersions: Array.from(new Set([...(prev.blockedVersions || []), ...(cand.blockedVersions || [])])),
+          mirrors: Array.from(new Set([...(prev.mirrors || []), ...(cand.mirrors || [])])),
           sourceKind: prev.sourceKind === "github_release" || cand.sourceKind === "github_release" ? "github_release" : prev.sourceKind,
         });
       }
@@ -1790,6 +2313,9 @@ class RuntimeManager extends EventEmitter {
         if (globalKillSwitch || cand.killSwitch || globalBlocked.includes(cand.latestVersion)) {
           continue;
         }
+        if (channel !== "preview" && isPreviewVersion(cand.latestVersion)) {
+          continue;
+        }
         if (compareSemver(cand.latestVersion, this.appVersion) > 0) {
           const published = await this.verifyReleaseAssetsPublished(cand);
           if (!published) continue;
@@ -1798,7 +2324,10 @@ class RuntimeManager extends EventEmitter {
         break;
       }
       if (!best && sorted.length > 0) {
-        best = sorted.find((c) => compareSemver(c.latestVersion, this.appVersion) <= 0) || null;
+        best =
+          sorted.find(
+            (c) => (channel === "preview" || !isPreviewVersion(c.latestVersion)) && compareSemver(c.latestVersion, this.appVersion) <= 0
+          ) || null;
       }
 
       if (_downloadSessionId > 0 && _downloadSessionId !== this._downloadSessionId) {
@@ -1897,6 +2426,7 @@ class RuntimeManager extends EventEmitter {
           notes: best.notes || [],
           notesI18n: best.notesI18n || {},
           summary: best.summary || "",
+          summaryI18n: best.summaryI18n || {},
           highlights: best.highlights || [],
           urgency: best.urgency || "",
           publishedAt: best.publishedAt || "",
@@ -1918,6 +2448,7 @@ class RuntimeManager extends EventEmitter {
           updateType: updateMode === "hot" ? "hot" : "full",
           requiresRestart: Boolean(hasUpdate),
           summary: hasUpdate ? digest.summary : "",
+          summaryI18n: hasUpdate ? digest.summaryI18n : {},
           highlights: hasUpdate ? digest.highlights : [],
           urgency: hasUpdate ? digest.urgency : "normal",
           publishedAt: digest.publishedAt,
@@ -1934,6 +2465,8 @@ class RuntimeManager extends EventEmitter {
           appManifestUrl: best.appManifestUrl || "",
           checksumsUrl: best.checksumsUrl || "",
           sha256Map: best.sha256Map || {},
+          expectedSha256: "",
+          mirrors: Array.isArray(best.mirrors) ? best.mirrors : [],
           stagedInstallerPath: readyToApply ? this.updateInfo.stagedInstallerPath : "",
           stagedAppBundlePath:
             readyToApply && this.isValidMacStagedBundle(this.updateInfo.stagedAppBundlePath)
@@ -1961,8 +2494,16 @@ class RuntimeManager extends EventEmitter {
           downloading: isOwnedByActiveDownload ? Boolean(this.updateInfo.downloading) : false,
           verifying: isOwnedByActiveDownload ? Boolean(this.updateInfo.verifying) : false,
           retrying: isOwnedByActiveDownload ? Boolean(this.updateInfo.retrying) : false,
+          hotFallbackRecommended: Boolean(
+            hasUpdate &&
+              !readyToApply &&
+              updateMode === "hot" &&
+              this.updateInfo.latestVersion === best.latestVersion &&
+              this.updateInfo.hotFallbackRecommended
+          ),
           checkedAt: new Date().toISOString(),
           error: "",
+          downloadError: null,
         };
         this.saveCachedUpdateState();
         this.emitState();
@@ -1998,27 +2539,141 @@ class RuntimeManager extends EventEmitter {
 
   getTrustedReleaseHostRegex() {
     return this.allowLoopbackPatchForTests
-      ? /^https?:\/\/(127\.0\.0\.1:\d+\/|github\.com\/ssesweb\/local-mcp\/|objects\.githubusercontent\.com\/|release-assets\.githubusercontent\.com\/)/i
-      : /^https:\/\/(github\.com\/ssesweb\/local-mcp\/|objects\.githubusercontent\.com\/|release-assets\.githubusercontent\.com\/)/i;
+      ? /^https?:\/\/(127\.0\.0\.1:\d+\/|dl\.localmcp\.net\/releases\/|github\.com\/ssesweb\/local-mcp\/|objects\.githubusercontent\.com\/|release-assets\.githubusercontent\.com\/)/i
+      : /^https:\/\/(dl\.localmcp\.net\/releases\/|github\.com\/ssesweb\/local-mcp\/|objects\.githubusercontent\.com\/|release-assets\.githubusercontent\.com\/)/i;
+  }
+
+  getUpdateMirrorUrls() {
+    const overrides = this._downloadOptionOverrides || {};
+    const source = overrides.mirrorUrls !== undefined ? overrides.mirrorUrls : this.settings?.updateMirrorUrls;
+    return normalizeUpdateMirrorUrls(source, { allowLoopback: this.allowLoopbackPatchForTests });
+  }
+
+  getUpdateDownloadConcurrency() {
+    const overrides = this._downloadOptionOverrides || {};
+    const source =
+      overrides.concurrency !== undefined ? overrides.concurrency : this.settings?.updateDownloadConcurrency;
+    return normalizeDownloadConcurrency(source, DEFAULT_DOWNLOAD_CONCURRENCY);
+  }
+
+  getUpdateDownloadRangeThresholdBytes() {
+    const overrides = this._downloadOptionOverrides || {};
+    const source =
+      overrides.rangeThresholdBytes !== undefined
+        ? overrides.rangeThresholdBytes
+        : this.settings?.updateDownloadRangeThresholdBytes;
+    return normalizeRangeThresholdBytes(source, DEFAULT_RANGE_THRESHOLD_BYTES);
+  }
+
+  getUpdateDownloadMaxDurationMs() {
+    const overrides = this._downloadOptionOverrides || {};
+    const source =
+      overrides.maxDurationMs !== undefined ? overrides.maxDurationMs : this.settings?.updateDownloadMaxDurationMs;
+    return normalizeMaxDownloadDurationMs(source, DEFAULT_MAX_DOWNLOAD_DURATION_MS);
+  }
+
+  getUpdateDownloadBandwidthLimitBytesPerSec() {
+    const overrides = this._downloadOptionOverrides || {};
+    const source =
+      overrides.bandwidthLimitBytesPerSec !== undefined
+        ? overrides.bandwidthLimitBytesPerSec
+        : this.settings?.updateDownloadBandwidthLimitBytesPerSec;
+    return normalizeBandwidthLimitBytesPerSec(source, 0);
+  }
+
+  isTrustedUpdateDownloadUrl(rawUrl) {
+    const input = String(rawUrl || "").trim();
+    if (!input || hasUnsafeUrlPath(input)) return false;
+    let parsed;
+    try {
+      parsed = new URL(input);
+    } catch {
+      return false;
+    }
+    if (parsed.username || parsed.password) return false;
+    if (
+      isTrustedUpdateUrl(input, {
+        mirrors: this.getUpdateMirrorUrls(),
+        allowLoopback: this.allowLoopbackPatchForTests,
+      })
+    ) {
+      return true;
+    }
+    const trustedRe = this.getTrustedReleaseHostRegex();
+    return trustedRe.test(parsed.href);
+  }
+
+  getReleaseDownloadCandidates(primaryUrl, { includeManifestMirrors = false } = {}) {
+    const clean = String(primaryUrl || "").trim();
+    if (!clean) return [];
+    const rawList = this.buildDownloadCandidatesFn
+      ? this.buildDownloadCandidatesFn(clean)
+      : buildReleaseDownloadCandidates(clean, {
+          mirrorOrigin: this.releaseMirrorOrigin,
+          allowLoopback: this.allowLoopbackPatchForTests,
+        });
+    const list = (Array.isArray(rawList) ? rawList : [clean])
+      .map((u) => String(u || "").trim())
+      .filter((u) => u && this.isTrustedUpdateDownloadUrl(u));
+    const mirrorCandidates = buildMirrorCandidateUrls({
+      primaryUrl: clean,
+      mirrors: this.getUpdateMirrorUrls(),
+      manifestMirrors: includeManifestMirrors && Array.isArray(this.updateInfo?.mirrors) ? this.updateInfo.mirrors : [],
+      allowLoopback: this.allowLoopbackPatchForTests,
+    }).filter((u) => this.isTrustedUpdateDownloadUrl(u));
+    for (const candidate of mirrorCandidates) {
+      if (!list.includes(candidate)) list.push(candidate);
+    }
+    return Array.from(new Set(list.length > 0 ? list : this.isTrustedUpdateDownloadUrl(clean) ? [clean] : []));
   }
 
   async fetchContentLengthHead(url, timeoutMs = 3500, signal = null) {
     if (!url || !/^https?:\/\//i.test(url)) return 0;
-    try {
-      const timeoutSig = AbortSignal.timeout(timeoutMs);
-      const combinedSig = signal ? AbortSignal.any([timeoutSig, signal]) : timeoutSig;
-      const res = await fetch(url, {
-        method: "HEAD",
-        redirect: "follow",
-        signal: combinedSig,
-        headers: { "User-Agent": `LocalMCP/${this.appVersion}` },
-      });
-      if (!res.ok) return 0;
-      const len = Number(res.headers.get("content-length") || 0);
-      return Number.isFinite(len) && len > 0 ? len : 0;
-    } catch {
-      return 0;
+    const candidates = this.getReleaseDownloadCandidates(url);
+    for (const candidateUrl of candidates) {
+      try {
+        const timeoutSig = AbortSignal.timeout(timeoutMs);
+        const combinedSig = signal ? AbortSignal.any([timeoutSig, signal]) : timeoutSig;
+        let currentUrl = candidateUrl;
+        let res = null;
+        for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
+          if (!this.isTrustedUpdateDownloadUrl(currentUrl)) {
+            res = null;
+            break;
+          }
+          res = await fetch(currentUrl, {
+            method: "HEAD",
+            redirect: "manual",
+            signal: combinedSig,
+            headers: { "User-Agent": `LocalMCP/${this.appVersion}` },
+          });
+          if ([301, 302, 303, 307, 308].includes(res.status)) {
+            const loc = res.headers.get("location");
+            try {
+              await res.body?.cancel?.();
+            } catch {}
+            if (!loc || hop >= MAX_REDIRECT_HOPS) {
+              res = null;
+              break;
+            }
+            const nextUrl = new URL(loc, currentUrl).toString();
+            if (!this.isTrustedUpdateDownloadUrl(nextUrl)) {
+              res = null;
+              break;
+            }
+            currentUrl = nextUrl;
+            continue;
+          }
+          break;
+        }
+        if (!res || !res.ok) continue;
+        const len = Number(res.headers.get("content-length") || 0);
+        if (Number.isFinite(len) && len > 0) return len;
+      } catch {
+        if (signal?.aborted) return 0;
+      }
     }
+    return 0;
   }
 
   async probeUpdateModeAndSize(cand) {
@@ -2044,11 +2699,16 @@ class RuntimeManager extends EventEmitter {
         const targetVer = String(cand?.latestVersion || "").replace(/^v/i, "").trim();
         const manifestSha = String(manifest?.sha256 || "").trim().toLowerCase();
         const manifestSize = Number(manifest?.size || 0);
+        const minHotFromVersion = String(manifest?.minHotFromVersion || "").replace(/^v/i, "").trim();
+        const curAppVer = String(this.appVersion || "").replace(/^v/i, "").trim();
+        const meetsMinHot =
+          !minHotFromVersion || (curAppVer && compareSemverStrict(curAppVer, minHotFromVersion) >= 0);
         if (
           manifest &&
           manifest.runtimeAbi &&
           curAbi &&
           manifest.runtimeAbi === curAbi &&
+          meetsMinHot &&
           remoteVer &&
           targetVer &&
           compareSemverStrict(remoteVer, targetVer) === 0 &&
@@ -2063,6 +2723,12 @@ class RuntimeManager extends EventEmitter {
             appDeltaSha256: manifestSha,
             sha256Extra: { [deltaBase]: manifestSha },
           };
+        }
+        if (manifest && !meetsMinHot) {
+          this.writeAppLog(
+            "info",
+            `App-delta hot update skipped (v${curAppVer || "unknown"} < minHotFromVersion v${minHotFromVersion}); falling back to full installer`
+          );
         }
       } catch {}
     }
@@ -2112,20 +2778,26 @@ class RuntimeManager extends EventEmitter {
     const mapHit = String(updateInfo?.sha256Map?.[baseName] || "").trim().toLowerCase();
     if (/^[0-9a-f]{64}$/.test(mapHit)) return mapHit;
     const checksumsUrl = String(updateInfo?.checksumsUrl || "").trim();
-    if (!checksumsUrl || !this.getTrustedReleaseHostRegex().test(checksumsUrl)) {
+    if (!checksumsUrl || !this.isTrustedUpdateDownloadUrl(checksumsUrl)) {
       return "";
     }
-    try {
-      const fetched = await this.fetchBufferWithRetry(checksumsUrl, {
-        accept: "text/plain",
-        timeoutMs: 6000,
-        signal,
-      });
-      if (!fetched.ok || !fetched.buffer) return "";
-      return this.parseSha256SumsText(fetched.buffer.toString("utf8"), baseName);
-    } catch {
-      return "";
+    const candidates = this.getReleaseDownloadCandidates(checksumsUrl);
+    for (const candidateUrl of candidates) {
+      if (!this.isTrustedUpdateDownloadUrl(candidateUrl)) continue;
+      try {
+        const fetched = await this.fetchBufferWithRetry(candidateUrl, {
+          accept: "text/plain",
+          timeoutMs: 6000,
+          signal,
+        });
+        if (!fetched.ok || !fetched.buffer) continue;
+        const found = this.parseSha256SumsText(fetched.buffer.toString("utf8"), baseName);
+        if (/^[0-9a-f]{64}$/.test(found)) return found;
+      } catch {
+        if (signal?.aborted) return "";
+      }
     }
+    return "";
   }
 
   pruneDownloadedUpdates({ nowMs = Date.now(), maxAgeMs = 48 * 60 * 60 * 1000, scanDirs } = {}) {
@@ -2133,7 +2805,8 @@ class RuntimeManager extends EventEmitter {
       ? Array.from(new Set(scanDirs.filter(Boolean)))
       : Array.from(new Set([this.downloadsDir, os.tmpdir()].filter(Boolean)));
     const installerRe = /^LocalMCP-.*(?:\.msi|\.exe|\.dmg|-portable\.zip|-mac-arm64\.zip|-app\.zip)$/i;
-    const versionRe = /^LocalMCP-v?(\d+\.\d+\.\d+)(?:-|\.)/i;
+    const versionRe =
+      /^LocalMCP-v?(\d+\.\d+\.\d+(?:-(?:alpha|beta|rc|preview)[0-9A-Za-z.-]*?)?)(?=-(?:win|mac|portable|app)\b|\.(?:msi|exe|dmg)\b|-setup\.exe$)/i;
     const removed = [];
     const kept = [];
 
@@ -2146,11 +2819,36 @@ class RuntimeManager extends EventEmitter {
         continue;
       }
       const entryNames = new Set(entries.map((e) => e.name));
+      const maxCompletedVerByKind = new Map();
+      for (const entry of entries) {
+        if (!entry.isFile()) continue;
+        const name = entry.name;
+        if (
+          name.endsWith(".part") ||
+          name.endsWith(".part.meta.json") ||
+          name.endsWith(".part.merge") ||
+          /\.part\.seg\d+$/.test(name) ||
+          name.endsWith(".verified.json")
+        ) {
+          continue;
+        }
+        if (!installerRe.test(name)) continue;
+        const vm = name.match(versionRe);
+        if (!vm || !vm[1]) continue;
+        const ver = vm[1];
+        const kindKey = name.slice(vm[0].length).toLowerCase();
+        const prevMax = maxCompletedVerByKind.get(kindKey);
+        if (!prevMax || compareSemver(ver, prevMax) > 0) {
+          maxCompletedVerByKind.set(kindKey, ver);
+        }
+      }
+
       for (const entry of entries) {
         if (!entry.isFile()) continue;
         const name = entry.name;
         let isPart = false;
         let isMeta = false;
+        let isVerifiedSidecar = false;
         let baseName = name;
         if (name.endsWith(".part.meta.json")) {
           isMeta = true;
@@ -2158,6 +2856,15 @@ class RuntimeManager extends EventEmitter {
         } else if (name.endsWith(".part")) {
           isPart = true;
           baseName = name.slice(0, -".part".length);
+        } else if (name.endsWith(".part.merge")) {
+          isPart = true;
+          baseName = name.slice(0, -".part.merge".length);
+        } else if (/\.part\.seg\d+$/.test(name)) {
+          isPart = true;
+          baseName = name.replace(/\.part\.seg\d+$/, "");
+        } else if (name.endsWith(".verified.json")) {
+          isVerifiedSidecar = true;
+          baseName = name.slice(0, -".verified.json".length);
         }
         if (!installerRe.test(baseName)) continue;
 
@@ -2171,13 +2878,38 @@ class RuntimeManager extends EventEmitter {
         const ageMs = nowMs - stat.mtimeMs;
         const vm = baseName.match(versionRe);
         const fileVer = vm ? vm[1] : "";
+        const kindKey = vm ? baseName.slice(vm[0].length).toLowerCase() : "";
+        const newestCompletedVer = kindKey ? maxCompletedVerByKind.get(kindKey) || "" : "";
         const isOutdatedVersion = Boolean(fileVer && compareSemver(fileVer, this.appVersion) <= 0);
+        const isSupersededCompleted = Boolean(
+          !isPart &&
+            !isMeta &&
+            fileVer &&
+            newestCompletedVer &&
+            compareSemver(fileVer, newestCompletedVer) < 0
+        );
         const isExpired = ageMs > maxAgeMs;
-        const isOrphanMeta = isMeta && !entryNames.has(`${baseName}.part`);
+        const hasPartArtifacts =
+          isMeta &&
+          (entryNames.has(`${baseName}.part`) ||
+            entryNames.has(`${baseName}.part.merge`) ||
+            Array.from(entryNames).some((n) => n.startsWith(`${baseName}.part.seg`)));
+        const isOrphanMeta = isMeta && !hasPartArtifacts;
+        const isOrphanVerified = isVerifiedSidecar && !entryNames.has(baseName);
         const isFinishedUnversionedOrWrongDir =
-          !isPart && !isMeta && (!fileVer && path.resolve(dir) !== path.resolve(this.downloadsDir));
+          !isPart &&
+          !isMeta &&
+          !isVerifiedSidecar &&
+          (!fileVer && path.resolve(dir) !== path.resolve(this.downloadsDir));
 
-        if (isOutdatedVersion || isExpired || isOrphanMeta || isFinishedUnversionedOrWrongDir) {
+        if (
+          isOutdatedVersion ||
+          isSupersededCompleted ||
+          isExpired ||
+          isOrphanMeta ||
+          isOrphanVerified ||
+          isFinishedUnversionedOrWrongDir
+        ) {
           try {
             fs.rmSync(fullPath, { force: true });
             removed.push(fullPath);
@@ -2193,16 +2925,28 @@ class RuntimeManager extends EventEmitter {
   }
 
   hasBundledCuaDriver() {
-    if (!this.binDir) return false;
+    if (typeof this._cachedHasBundledCuaDriver === "boolean") {
+      return this._cachedHasBundledCuaDriver;
+    }
+    if (!this.binDir) {
+      this._cachedHasBundledCuaDriver = false;
+      return false;
+    }
     const exe = process.platform === "win32" ? "cua-driver.exe" : "cua-driver";
-    return fs.existsSync(path.join(this.binDir, exe));
+    this._cachedHasBundledCuaDriver = fs.existsSync(path.join(this.binDir, exe));
+    return this._cachedHasBundledCuaDriver;
   }
 
   readBundledBaseVersion() {
+    if (typeof this._cachedBundledBaseVersion === "string") {
+      return this._cachedBundledBaseVersion;
+    }
     try {
       const pkg = JSON.parse(fs.readFileSync(path.join(this.getBundledAppDir(), "package.json"), "utf8"));
-      return String(pkg?.version || "").trim();
+      this._cachedBundledBaseVersion = String(pkg?.version || "").trim();
+      return this._cachedBundledBaseVersion;
     } catch {
+      this._cachedBundledBaseVersion = "";
       return "";
     }
   }
@@ -2438,6 +3182,10 @@ class RuntimeManager extends EventEmitter {
         downloadProgress: 100,
         downloadedBytes: bytes,
         totalBytes: effectiveTotal,
+        hotFallbackRecommended: false,
+        downloadSpeedBytesPerSec: 0,
+        downloadEtaSeconds: 0,
+        downloadError: null,
         error: "",
       })
     ) {
@@ -2461,7 +3209,12 @@ class RuntimeManager extends EventEmitter {
     };
   }
 
-  downloadAndPrepareUpdate({ force = false, forceFull = false } = {}) {
+  retryUpdateDownload({ forceFull = false, rotateSource = true } = {}) {
+    return this.downloadAndPrepareUpdate({ force: true, forceFull, rotateSource });
+  }
+
+  downloadAndPrepareUpdate({ force = false, forceFull = false, rotateSource = false } = {}) {
+    this.recoverStuckVerifyingIfExpired();
     if (this._downloadInFlight) {
       return this._downloadInFlight;
     }
@@ -2486,12 +3239,14 @@ class RuntimeManager extends EventEmitter {
     run = this._runDownloadAndPrepareUpdate({
       force,
       forceFull,
+      rotateSource,
       sessionId,
       sessionAbortCtrl,
       prevSettled,
     }).finally(() => {
       if (this._downloadSessionId === sessionId) {
         this._downloadSessionId = 0;
+        this._verifyingStartedAt = 0;
       }
       if (this._downloadInFlight === run) {
         this._downloadInFlight = null;
@@ -2512,20 +3267,73 @@ class RuntimeManager extends EventEmitter {
   async _runDownloadAndPrepareUpdate({
     force = false,
     forceFull = false,
+    rotateSource = false,
     sessionId = 0,
     sessionAbortCtrl = new AbortController(),
     prevSettled = null,
   } = {}) {
+    // Capture the source that failed in the previous run before any status reset below clears
+    // downloadError/downloadSource, so rotateSource always moves past the real failed source.
+    const lastFailedSource = String(
+      this.updateInfo?.downloadError?.source || this.updateInfo?.downloadSource || ""
+    ).trim();
     const isSessionActive = () =>
       !this.disposed &&
       sessionId > 0 &&
       this._downloadSessionId === sessionId &&
       !sessionAbortCtrl.signal.aborted;
 
+    const sanitizeDownloadError = (serialized) =>
+      sanitizeDownloadErrorUrl(serialized, (candidateUrl) => this.isTrustedUpdateDownloadUrl(candidateUrl));
+
     const updateSessionInfo = (patch) => {
       if (!isSessionActive()) return false;
+      if (patch && Object.prototype.hasOwnProperty.call(patch, "verifying")) {
+        this._verifyingStartedAt = patch.verifying ? Date.now() : 0;
+      }
       this.updateInfo = { ...this.updateInfo, ...patch };
       return true;
+    };
+
+    const runWithVerifyingWatchdog = async (workFn) => {
+      const verifyCtrl = new AbortController();
+      let timedOut = false;
+      const onParentAbort = () => {
+        if (!verifyCtrl.signal.aborted) {
+          try {
+            verifyCtrl.abort(sessionAbortCtrl.signal.reason || new Error("UPDATE_DOWNLOAD_CANCELLED"));
+          } catch {}
+        }
+      };
+      if (sessionAbortCtrl.signal.aborted) {
+        onParentAbort();
+      } else {
+        sessionAbortCtrl.signal.addEventListener("abort", onParentAbort, { once: true });
+      }
+      let timer = null;
+      const timeoutPromise = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          if (!verifyCtrl.signal.aborted) {
+            try {
+              verifyCtrl.abort(new Error("UPDATE_VERIFY_TIMEOUT"));
+            } catch {}
+          }
+          reject(new Error(`更新校验与预检超时 (${Math.round(this.verifyingTimeoutMs / 1000)}s)，已自动重置状态`));
+        }, this.verifyingTimeoutMs);
+        timer.unref?.();
+      });
+      try {
+        return await Promise.race([Promise.resolve().then(() => workFn(verifyCtrl)), timeoutPromise]);
+      } catch (err) {
+        if (timedOut) {
+          throw new Error(`更新校验与预检超时 (${Math.round(this.verifyingTimeoutMs / 1000)}s)，已自动重置状态`);
+        }
+        throw err;
+      } finally {
+        if (timer) clearTimeout(timer);
+        sessionAbortCtrl.signal.removeEventListener("abort", onParentAbort);
+      }
     };
 
     const sleepAbortable = (ms) =>
@@ -2566,7 +3374,7 @@ class RuntimeManager extends EventEmitter {
     const activeUpdateMode = useHotDelta ? "hot" : "full";
     const rawUrl = String((useHotDelta ? this.updateInfo.appDeltaUrl : this.updateInfo.downloadUrl) || "").trim();
     const trustedHostRe = this.getTrustedReleaseHostRegex();
-    if (!rawUrl || !trustedHostRe.test(rawUrl)) {
+    if (!rawUrl || !this.isTrustedUpdateDownloadUrl(rawUrl)) {
       throw new Error("未获取到直连安装包地址，请在浏览器打开下载页");
     }
     const parsed = new URL(rawUrl);
@@ -2590,7 +3398,12 @@ class RuntimeManager extends EventEmitter {
     }
 
     fs.mkdirSync(this.downloadsDir, { recursive: true });
-    const destPath = path.join(this.downloadsDir, baseName);
+    const resolvedDownloadsDir = path.resolve(this.downloadsDir);
+    const destPath = path.resolve(resolvedDownloadsDir, baseName);
+    const relDest = path.relative(resolvedDownloadsDir, destPath);
+    if (!relDest || relDest.startsWith("..") || path.isAbsolute(relDest)) {
+      throw new Error("更新包目标文件名非法，已拒绝下载");
+    }
     const partPath = `${destPath}.part`;
     const metaPath = `${destPath}.part.meta.json`;
     const verifiedPath = `${destPath}.verified.json`;
@@ -2616,480 +3429,327 @@ class RuntimeManager extends EventEmitter {
       const n = Number(m[1]);
       return Number.isFinite(n) && n > 0 ? n : 0;
     };
-
-    if (fs.existsSync(destPath)) {
-      let destSize = 0;
-      try {
-        destSize = fs.statSync(destPath).size;
-      } catch {
-        destSize = 0;
-      }
-      let knownTotal =
-        this.updateInfo.updateMode === "full" && Number(this.updateInfo.expectedBytes) > 0
-          ? Number(this.updateInfo.expectedBytes)
-          : 0;
-      if (!knownTotal) {
-        const meta = readPartMeta();
-        if (meta && meta.url === rawUrl && Number(meta.totalBytes) > 0) {
-          knownTotal = Number(meta.totalBytes);
-        }
-      }
-      if (!knownTotal && destSize > 0) {
-        knownTotal = await this.fetchContentLengthHead(rawUrl, 3500, sessionAbortCtrl.signal);
-        if (!isSessionActive()) {
-          return { ok: false, cancelled: true };
-        }
-      }
-      if (destSize > 0 && knownTotal > 0 && destSize === knownTotal) {
-        if (
-          !updateSessionInfo({
-            downloading: false,
-            verifying: true,
-            retrying: false,
-            error: "",
-          })
-        ) {
-          return { ok: false, cancelled: true };
-        }
-        this.emitState();
-        const expectedSha = await this.resolveExpectedSha256(
-          baseName,
-          this.updateInfo,
-          sessionAbortCtrl.signal
-        );
-        if (!isSessionActive()) {
-          return { ok: false, cancelled: true };
-        }
-        const actualSha = await this.computeFileSha256(destPath);
-        if (!isSessionActive()) {
-          return { ok: false, cancelled: true };
-        }
-        if (!expectedSha || !/^[0-9a-f]{64}$/i.test(expectedSha)) {
-          fs.rmSync(destPath, { force: true });
-          fs.rmSync(verifiedPath, { force: true });
-          fs.rmSync(partPath, { force: true });
-          fs.rmSync(metaPath, { force: true });
-          if (updateSessionInfo({ verifying: false })) {
-            this.emitState();
-          }
-          throw new Error("未能获取官方 SHA-256 校验摘要，已拒绝复用未校验安装包");
-        }
-        if (actualSha !== expectedSha) {
-          fs.rmSync(destPath, { force: true });
-          fs.rmSync(verifiedPath, { force: true });
-          fs.rmSync(partPath, { force: true });
-          fs.rmSync(metaPath, { force: true });
-          if (updateSessionInfo({ verifying: false })) {
-            this.emitState();
-          }
-        } else {
-          fs.rmSync(partPath, { force: true });
-          fs.rmSync(metaPath, { force: true });
-          return await this._finalizePreparedArchive({
-            useHotDelta,
-            activeUpdateMode,
-            ext,
-            destPath,
-            verifiedPath,
-            rawUrl,
-            bytes: destSize,
-            actualSha,
-            knownTotal,
-            reused: true,
-            sessionAbortCtrl,
-            isSessionActive,
-            updateSessionInfo,
-          });
-        }
-      }
+    if (this.updateInfo.expectedSha256) {
+      updateSessionInfo({ expectedSha256: "" });
     }
-
-    if (!isSessionActive()) {
-      return { ok: false, cancelled: true };
-    }
-
-    const initialMeta = readPartMeta();
-    const initialMetaMatches = !initialMeta?.url || initialMeta.url === rawUrl;
-    const initialPartSize = initialMetaMatches && fs.existsSync(partPath) ? fs.statSync(partPath).size : 0;
-    const initialTotal =
-      (initialMetaMatches ? Number(initialMeta?.totalBytes) : 0) ||
-      (this.updateInfo.updateMode === "full" ? Number(this.updateInfo.expectedBytes) || 0 : 0);
-    const initialPct =
-      initialTotal > 0 && initialPartSize > 0
-        ? Math.min(99, Math.floor((initialPartSize / initialTotal) * 100))
-        : 0;
-
-    if (
-      !updateSessionInfo({
-        updateMode: activeUpdateMode,
-        expectedBytes: initialTotal,
-        downloading: true,
-        retrying: false,
-        verifying: false,
-        downloadProgress: initialPct,
-        downloadedBytes: initialPartSize,
-        totalBytes: initialTotal,
-        error: "",
-      })
-    ) {
-      return { ok: false, cancelled: true };
-    }
-    this.emitState();
-
-    const retryDelays = Array.isArray(this.downloadRetryDelaysMs)
-      ? this.downloadRetryDelaysMs
-      : [1000, 2000, 4000, 6000, 8000];
-    const stallTimeoutMs = this.downloadStallTimeoutMs || 25000;
-
-    let knownTotal = initialTotal;
-    let lastError = null;
-    let completed = false;
-    let attemptsUsed = 0;
 
     try {
-      for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
-        if (!isSessionActive()) {
-          return { ok: false, cancelled: true };
-        }
-        attemptsUsed = attempt + 1;
-        let meta = readPartMeta();
-        if (meta && meta.url && meta.url !== rawUrl) {
-          fs.rmSync(partPath, { force: true });
-          fs.rmSync(metaPath, { force: true });
-          meta = null;
-        }
-        let offset = fs.existsSync(partPath) ? fs.statSync(partPath).size : 0;
-        const headers = { "User-Agent": `LocalMCP/${this.appVersion}` };
-        if (offset > 0) {
-          headers.Range = `bytes=${offset}-`;
-          if (meta?.etag) {
-            headers["If-Range"] = meta.etag;
-          } else if (meta?.lastModified) {
-            headers["If-Range"] = meta.lastModified;
-          }
-        }
-
-        const attemptCtrl = new AbortController();
-        const onSessionAbort = () => {
-          try {
-            attemptCtrl.abort(sessionAbortCtrl.signal.reason || new Error("UPDATE_DOWNLOAD_CANCELLED"));
-          } catch {}
-        };
-        sessionAbortCtrl.signal.addEventListener("abort", onSessionAbort, { once: true });
-        if (sessionAbortCtrl.signal.aborted) {
-          onSessionAbort();
-        }
-        let stallTimer = null;
-        const resetStallTimer = () => {
-          if (stallTimer) clearTimeout(stallTimer);
-          stallTimer = setTimeout(() => {
-            attemptCtrl.abort(new Error(`下载超时（${Math.round(stallTimeoutMs / 1000)}s 无响应）`));
-          }, stallTimeoutMs);
-        };
-
+      if (fs.existsSync(destPath)) {
+        let destSize = 0;
         try {
+          destSize = fs.statSync(destPath).size;
+        } catch {
+          destSize = 0;
+        }
+        let knownTotal =
+          this.updateInfo.updateMode === "full" && Number(this.updateInfo.expectedBytes) > 0
+            ? Number(this.updateInfo.expectedBytes)
+            : 0;
+        if (!knownTotal) {
+          const meta = readPartMeta();
+          if (meta && meta.url === rawUrl && Number(meta.totalBytes) > 0) {
+            knownTotal = Number(meta.totalBytes);
+          }
+        }
+        if (!knownTotal && destSize > 0) {
+          knownTotal = await this.fetchContentLengthHead(rawUrl, 3500, sessionAbortCtrl.signal);
           if (!isSessionActive()) {
             return { ok: false, cancelled: true };
           }
-          resetStallTimer();
-          const res = await fetch(rawUrl, {
-            redirect: "follow",
-            signal: attemptCtrl.signal,
-            headers,
-          });
-          resetStallTimer();
-          if (!isSessionActive()) {
+        }
+        if (destSize > 0 && knownTotal > 0 && destSize === knownTotal) {
+          if (
+            !updateSessionInfo({
+              downloading: false,
+              verifying: true,
+              retrying: false,
+              hotFallbackRecommended: false,
+              error: "",
+              downloadError: null,
+            })
+          ) {
             return { ok: false, cancelled: true };
           }
-
-          if (res.status === 416) {
-            const remoteTotal = parseContentRangeTotal(res.headers.get("content-range")) || Number(meta?.totalBytes) || 0;
-            if (offset > 0 && remoteTotal > 0 && offset === remoteTotal) {
-              knownTotal = remoteTotal;
-              completed = true;
-              break;
+          this.emitState();
+          const reusedResult = await runWithVerifyingWatchdog(async (verifyCtrl) => {
+            const expectedSha = await this.resolveExpectedSha256(
+              baseName,
+              this.updateInfo,
+              verifyCtrl.signal
+            );
+            if (!isSessionActive()) {
+              return { ok: false, cancelled: true };
+            }
+            const actualSha = await this.computeFileSha256(destPath);
+            if (!isSessionActive()) {
+              return { ok: false, cancelled: true };
+            }
+            if (!expectedSha || !/^[0-9a-f]{64}$/i.test(expectedSha)) {
+              fs.rmSync(destPath, { force: true });
+              fs.rmSync(verifiedPath, { force: true });
+              fs.rmSync(partPath, { force: true });
+              fs.rmSync(metaPath, { force: true });
+              if (updateSessionInfo({ verifying: false })) {
+                this.emitState();
+              }
+              throw new Error("未能获取官方 SHA-256 校验摘要，已拒绝复用未校验安装包");
+            }
+            if (actualSha !== expectedSha) {
+              fs.rmSync(destPath, { force: true });
+              fs.rmSync(verifiedPath, { force: true });
+              fs.rmSync(partPath, { force: true });
+              fs.rmSync(metaPath, { force: true });
+              if (updateSessionInfo({ verifying: false })) {
+                this.emitState();
+              }
+              return null;
             }
             fs.rmSync(partPath, { force: true });
             fs.rmSync(metaPath, { force: true });
-            throw new Error("HTTP 416 range mismatch");
-          }
-
-          if (res.status !== 200 && res.status !== 206) {
-            const err = new Error(`下载失败 (HTTP ${res.status})`);
-            if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
-              err.nonRetryable = true;
-            }
-            throw err;
-          }
-          if (!res.body) {
-            throw new Error("下载失败: 空响应体");
-          }
-
-          let writeFlags = "w";
-          let received = 0;
-          let totalBytes = 0;
-          if (res.status === 206 && offset > 0) {
-            writeFlags = "a";
-            received = offset;
-            const crTotal = parseContentRangeTotal(res.headers.get("content-range"));
-            const cl = Number(res.headers.get("content-length") || 0);
-            totalBytes = crTotal || (cl > 0 ? offset + cl : Number(meta?.totalBytes) || knownTotal || 0);
-          } else {
-            writeFlags = "w";
-            offset = 0;
-            received = 0;
-            totalBytes = Number(res.headers.get("content-length") || 0);
-          }
-          if (totalBytes > 0) {
-            knownTotal = totalBytes;
-          }
-
-          writePartMeta({
-            url: rawUrl,
-            etag: res.headers.get("etag") || meta?.etag || "",
-            lastModified: res.headers.get("last-modified") || meta?.lastModified || "",
-            totalBytes: knownTotal,
-            updatedAt: new Date().toISOString(),
-          });
-
-          const startPct = knownTotal > 0 ? Math.min(99, Math.floor((received / knownTotal) * 100)) : 0;
-          if (
-            !updateSessionInfo({
-              updateMode: activeUpdateMode,
-              expectedBytes: knownTotal || this.updateInfo.expectedBytes,
-              downloading: true,
-              retrying: false,
-              downloadProgress: startPct,
-              downloadedBytes: received,
-              totalBytes: knownTotal,
-              error: "",
-            })
-          ) {
-            return { ok: false, cancelled: true };
-          }
-          this.emitState();
-
-          const ws = fs.createWriteStream(partPath, { flags: writeFlags });
-          let lastEmitAt = Date.now();
-          let lastPct = startPct;
-
-          const closeStreamSafe = () =>
-            new Promise((resolve) => {
-              if (ws.closed || ws.destroyed) {
-                resolve();
-                return;
-              }
-              let done = false;
-              let safetyTimer = null;
-              const finish = () => {
-                if (done) return;
-                done = true;
-                if (safetyTimer) clearTimeout(safetyTimer);
-                resolve();
-              };
-              ws.once("close", finish);
-              ws.once("error", finish);
-              safetyTimer = setTimeout(finish, 2000);
-              safetyTimer.unref?.();
-              try {
-                ws.end();
-              } catch {
-                finish();
-              }
+            return await this._finalizePreparedArchive({
+              useHotDelta,
+              activeUpdateMode,
+              ext,
+              destPath,
+              verifiedPath,
+              rawUrl,
+              bytes: destSize,
+              actualSha,
+              knownTotal,
+              reused: true,
+              sessionAbortCtrl: verifyCtrl,
+              isSessionActive,
+              updateSessionInfo,
             });
-
-          const waitDrain = () =>
-            new Promise((resolve) => {
-              if (ws.closed || ws.destroyed || !isSessionActive()) {
-                resolve();
-                return;
-              }
-              const onDone = () => {
-                ws.removeListener("drain", onDone);
-                ws.removeListener("close", onDone);
-                ws.removeListener("error", onDone);
-                sessionAbortCtrl.signal.removeEventListener("abort", onDone);
-                resolve();
-              };
-              ws.once("drain", onDone);
-              ws.once("close", onDone);
-              ws.once("error", onDone);
-              sessionAbortCtrl.signal.addEventListener("abort", onDone, { once: true });
-            });
-
-          await new Promise((resolve, reject) => {
-            let settled = false;
-            const finish = (err) => {
-              if (settled) return;
-              settled = true;
-              if (err) reject(err);
-              else resolve();
-            };
-            ws.on("error", finish);
-
-            (async () => {
-              try {
-                for await (const chunk of res.body) {
-                  if (!isSessionActive()) break;
-                  resetStallTimer();
-                  const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-                  if (!ws.write(buf)) {
-                    await waitDrain();
-                  }
-                  if (!isSessionActive()) break;
-                  received += buf.length;
-                  const now = Date.now();
-                  const pct = knownTotal > 0 ? Math.min(99, Math.floor((received / knownTotal) * 100)) : 0;
-                  if (pct !== lastPct || now - lastEmitAt >= 250) {
-                    lastPct = pct;
-                    lastEmitAt = now;
-                    if (
-                      updateSessionInfo({
-                        updateMode: activeUpdateMode,
-                        ...(knownTotal > 0 ? { expectedBytes: knownTotal } : {}),
-                        downloading: true,
-                        retrying: false,
-                        downloadProgress: pct,
-                        downloadedBytes: received,
-                        totalBytes: knownTotal,
-                      })
-                    ) {
-                      this.emitState();
-                    }
-                  }
-                }
-                await closeStreamSafe();
-                finish();
-              } catch (streamErr) {
-                await closeStreamSafe();
-                finish(streamErr);
-              }
-            })();
           });
-
-          if (!isSessionActive()) {
-            return { ok: false, cancelled: true };
+          if (reusedResult) {
+            return reusedResult;
           }
-          if (knownTotal > 0 && received < knownTotal) {
-            throw new Error(`连接提前断开 (${received}/${knownTotal} bytes)`);
-          }
-          completed = true;
-          break;
-        } catch (err) {
-          if (!isSessionActive()) {
-            return { ok: false, cancelled: true };
-          }
-          lastError = err;
-          if (err?.nonRetryable || attempt >= retryDelays.length) {
-            throw err;
-          }
-          const curBytes = fs.existsSync(partPath) ? fs.statSync(partPath).size : 0;
-          const retryPct = knownTotal > 0 ? Math.min(99, Math.floor((curBytes / knownTotal) * 100)) : 0;
-          if (
-            !updateSessionInfo({
-              downloading: true,
-              retrying: true,
-              downloadProgress: retryPct,
-              downloadedBytes: curBytes,
-              totalBytes: knownTotal,
-              error: "",
-            })
-          ) {
-            return { ok: false, cancelled: true };
-          }
-          this.emitState();
-          this.writeAppLog(
-            "warn",
-            `Update download interrupted (attempt ${attempt + 1}/${retryDelays.length + 1}, ${curBytes}/${knownTotal || "?"} bytes): ${err?.message || err}`
-          );
-          await sleepAbortable(retryDelays[attempt]);
-          if (!isSessionActive()) {
-            return { ok: false, cancelled: true };
-          }
-        } finally {
-          if (stallTimer) clearTimeout(stallTimer);
-          sessionAbortCtrl.signal.removeEventListener("abort", onSessionAbort);
         }
       }
 
       if (!isSessionActive()) {
         return { ok: false, cancelled: true };
       }
-      if (!completed) {
-        throw lastError || new Error("下载未完成");
-      }
 
-      const finalSize = fs.existsSync(partPath) ? fs.statSync(partPath).size : 0;
-      if (knownTotal > 0 && finalSize !== knownTotal) {
-        throw new Error(`文件体积校验不匹配 (${finalSize}/${knownTotal} bytes)`);
+      const initialMeta = readPartMeta();
+      const initialMetaMatches = !initialMeta?.url || initialMeta.url === rawUrl;
+      let initialPartSize = 0;
+      if (initialMetaMatches) {
+        if (initialMeta?.mode === "segmented" && Array.isArray(initialMeta.segments)) {
+          for (let i = 0; i < initialMeta.segments.length; i += 1) {
+            const segPath = `${partPath}.seg${i}`;
+            try {
+              if (fs.existsSync(segPath)) initialPartSize += fs.statSync(segPath).size;
+            } catch {}
+          }
+        } else if (fs.existsSync(partPath)) {
+          initialPartSize = fs.statSync(partPath).size;
+        }
       }
-      if (!isSessionActive()) {
-        return { ok: false, cancelled: true };
-      }
-      if (fs.existsSync(destPath)) {
-        fs.rmSync(destPath, { force: true });
-      }
-      fs.renameSync(partPath, destPath);
-      fs.rmSync(metaPath, { force: true });
+      const initialTotal =
+        (initialMetaMatches ? Number(initialMeta?.totalBytes) : 0) ||
+        (this.updateInfo.updateMode === "full" ? Number(this.updateInfo.expectedBytes) || 0 : 0);
+      const initialPct =
+        initialTotal > 0 && initialPartSize > 0
+          ? Math.min(99, Math.floor((initialPartSize / initialTotal) * 100))
+          : 0;
 
       if (
         !updateSessionInfo({
-          downloading: false,
-          verifying: true,
+          updateMode: activeUpdateMode,
+          expectedBytes: initialTotal,
+          downloading: true,
           retrying: false,
-          downloadProgress: 100,
-          downloadedBytes: finalSize,
-          totalBytes: finalSize,
+          verifying: false,
+          downloadProgress: initialPct,
+          downloadedBytes: initialPartSize,
+          totalBytes: initialTotal,
+          hotFallbackRecommended: false,
           error: "",
+          downloadError: null,
+          downloadSpeedBytesPerSec: 0,
+          downloadEtaSeconds: 0,
+          downloadSource: "",
+          downloadTriedSources: [],
+          lastSourceSwitchReason: "",
+          downloadAttempt: 0,
+          downloadRetryAttempt: 0,
+          downloadMode: "",
         })
       ) {
         return { ok: false, cancelled: true };
       }
       this.emitState();
 
-      const actualSha = await this.computeFileSha256(destPath);
-      if (!isSessionActive()) {
-        return { ok: false, cancelled: true };
-      }
-      const expectedSha = await this.resolveExpectedSha256(
-        baseName,
-        this.updateInfo,
-        sessionAbortCtrl.signal
-      );
-      if (!isSessionActive()) {
-        return { ok: false, cancelled: true };
-      }
-      if (!expectedSha || !/^[0-9a-f]{64}$/i.test(expectedSha)) {
-        fs.rmSync(destPath, { force: true });
-        fs.rmSync(verifiedPath, { force: true });
-        throw new Error("未能获取官方 SHA-256 校验摘要，已拒绝应用未校验安装包");
-      }
-      if (actualSha !== expectedSha) {
-        fs.rmSync(destPath, { force: true });
-        fs.rmSync(verifiedPath, { force: true });
-        throw new Error(
-          `安装包 SHA-256 校验失败 (expected ${expectedSha.slice(0, 12)}..., got ${actualSha.slice(0, 12)}...)`
-        );
+      const stallTimeoutMs = this.downloadStallTimeoutMs || 60000;
+      const rawCandidates = this.getReleaseDownloadCandidates(rawUrl, { includeManifestMirrors: true });
+      let downloadCandidates = rawCandidates;
+      let knownTotal = initialTotal;
+
+      if (rawCandidates.length >= 2) {
+        try {
+          const ranked = await rankReleaseDownloadCandidates(rawCandidates, {
+            signal: sessionAbortCtrl.signal,
+            timeoutMs: this.downloadRaceTimeoutMs,
+            graceMs: this.downloadRaceGraceMs,
+            userAgent: `LocalMCP/${this.appVersion}`,
+          });
+          if (!isSessionActive()) {
+            return { ok: false, cancelled: true };
+          }
+          if (Array.isArray(ranked.urls) && ranked.urls.length > 0) {
+            downloadCandidates = ranked.urls;
+          }
+          const healthyProbe = (ranked.probes || []).find((p) => p.ok && p.contentLength > 0);
+          if (!knownTotal && healthyProbe) {
+            knownTotal = healthyProbe.contentLength;
+          }
+          const probeSummary = (ranked.probes || [])
+            .map((p) => `${p.url} (${p.ok ? `${p.latencyMs}ms` : p.status ? `HTTP ${p.status}` : "err"})`)
+            .join(", ");
+          if (probeSummary) {
+            this.writeAppLog("info", `Ranked update download sources: ${probeSummary}`);
+          }
+        } catch {
+          // Fall back to default candidate ordering if racing fails
+        }
       }
 
-      return await this._finalizePreparedArchive({
-        useHotDelta,
-        activeUpdateMode,
-        ext,
-        destPath,
-        verifiedPath,
-        rawUrl,
-        bytes: finalSize,
-        actualSha,
-        knownTotal: finalSize,
-        attempts: attemptsUsed,
-        sessionAbortCtrl,
-        isSessionActive,
-        updateSessionInfo,
+      if (rotateSource && lastFailedSource && downloadCandidates.length > 1) {
+        let lastIdx = downloadCandidates.indexOf(lastFailedSource);
+        if (lastIdx < 0) lastIdx = 0;
+        downloadCandidates = [
+          ...downloadCandidates.slice(lastIdx + 1),
+          ...downloadCandidates.slice(0, lastIdx + 1),
+        ];
+      }
+
+      const expectedSha = await this.resolveExpectedSha256(baseName, this.updateInfo, sessionAbortCtrl.signal);
+      if (!isSessionActive()) {
+        return { ok: false, cancelled: true };
+      }
+      if (expectedSha) {
+        updateSessionInfo({ expectedSha256: expectedSha });
+      }
+
+      let moduleResult;
+      try {
+        moduleResult = await downloadUpdatePackage({
+          destPath,
+          partPath,
+          metaPath,
+          verifiedPath,
+          rawUrl,
+          candidates: downloadCandidates,
+          expectedSha256: expectedSha,
+          expectedTotalBytes: knownTotal,
+          isTrustedUrl: (candidateUrl) => this.isTrustedUpdateDownloadUrl(candidateUrl),
+          rangeThresholdBytes: this.getUpdateDownloadRangeThresholdBytes(),
+          concurrency: this.getUpdateDownloadConcurrency(),
+          maxConcurrency: MAX_DOWNLOAD_CONCURRENCY,
+          stallTimeoutMs,
+          maxDurationMs: this.getUpdateDownloadMaxDurationMs(),
+          retryBaseDelayMs: this.downloadRetryBaseDelayMs,
+          retryMaxDelayMs: this.downloadRetryMaxDelayMs,
+          retryJitterRatio: this.downloadRetryJitterRatio,
+          retryDelaysMs: Array.isArray(this.downloadRetryDelaysMs) ? this.downloadRetryDelaysMs : null,
+          random: typeof this.downloadRandom === "function" ? this.downloadRandom : Math.random,
+          bandwidthLimitBytesPerSec: this.getUpdateDownloadBandwidthLimitBytesPerSec(),
+          minSpeedBytesPerSec: Number(this.downloadMinSpeedBytesPerSec || 0),
+          lowSpeedWarmupMs: Number(this.downloadLowSpeedWarmupMs || 0),
+          lowSpeedWindowMs: Number(this.downloadLowSpeedWindowMs || 8000),
+          fetchImpl: fetch,
+          signal: sessionAbortCtrl.signal,
+          userAgent: `LocalMCP/${this.appVersion}`,
+          segmentRetryLimit: this.downloadSegmentRetryLimit,
+          probeTimeoutMs: this.downloadProbeTimeoutMs || null,
+          log: (level, msg) => this.writeAppLog(level, msg),
+          verifyFile: async ({ filePath: verifyPath, bytes: verifyBytes }) => {
+            if (!isSessionActive()) throw new Error("UPDATE_DOWNLOAD_CANCELLED");
+            const actualSha = await this.computeFileSha256(verifyPath);
+            if (!isSessionActive()) throw new Error("UPDATE_DOWNLOAD_CANCELLED");
+            if (!expectedSha || !/^[0-9a-f]{64}$/i.test(expectedSha)) {
+              return {
+                ok: false,
+                code: "CHECKSUM_UNAVAILABLE",
+                message: "未能获取官方 SHA-256 校验摘要，已拒绝应用未校验安装包",
+                switchSource: false,
+                fatal: true,
+              };
+            }
+            if (actualSha !== expectedSha) {
+              return {
+                ok: false,
+                code: "CHECKSUM_MISMATCH",
+                message: `安装包 SHA-256 校验失败 (expected ${expectedSha.slice(0, 12)}..., got ${actualSha.slice(0, 12)}...)`,
+                sha256: actualSha,
+                switchSource: true,
+              };
+            }
+            return { ok: true, sha256: actualSha, bytes: verifyBytes };
+          },
+          onProgress: (patch) => {
+            if (!isSessionActive()) return;
+            const next = { ...patch };
+            if (Number(next.totalBytes) > 0) next.expectedBytes = Number(next.totalBytes);
+            if (updateSessionInfo(next)) {
+              this.emitState();
+            }
+          },
+        });
+      } catch (dlErr) {
+        if (!isSessionActive()) {
+          return { ok: false, cancelled: true };
+        }
+        const serialized = serializeDownloadError(dlErr, {
+          url: rawUrl,
+          source: this.updateInfo.downloadSource || rawUrl,
+          attempt: this.updateInfo.downloadAttempt || 0,
+          lastSourceSwitchReason: this.updateInfo.lastSourceSwitchReason || "",
+        });
+        dlErr.downloadError = sanitizeDownloadError(serialized);
+        throw dlErr;
+      }
+
+      if (!isSessionActive()) {
+        return { ok: false, cancelled: true };
+      }
+      const finalSize = Number(moduleResult.bytes) || 0;
+      const actualSha = String(moduleResult.sha256 || "").toLowerCase();
+      knownTotal = finalSize;
+      const finalized = await runWithVerifyingWatchdog(async (verifyCtrl) => {
+        if (!isSessionActive()) {
+          return { ok: false, cancelled: true };
+        }
+        return await this._finalizePreparedArchive({
+          useHotDelta,
+          activeUpdateMode,
+          ext,
+          destPath,
+          verifiedPath,
+          rawUrl,
+          bytes: finalSize,
+          actualSha,
+          knownTotal: finalSize,
+          attempts: moduleResult.attempts || 0,
+          sessionAbortCtrl: verifyCtrl,
+          isSessionActive,
+          updateSessionInfo,
+        });
       });
+      if (finalized && typeof finalized === "object") {
+        finalized.currentSource = moduleResult.currentSource || "";
+        finalized.triedSources = moduleResult.triedSources || [];
+        finalized.downloadMode = moduleResult.mode || "";
+      }
+      return finalized;
     } catch (err) {
       if (!isSessionActive()) {
         safeRemoveDirSync(this.macUpdateStageDir);
+        if (this.updateInfo?.latestVersion) {
+          safeRemoveDirSync(this.resolveAppDeltaStageDir(this.updateInfo.latestVersion));
+        }
         return { ok: false, cancelled: true };
       }
       const msg = err instanceof Error ? err.message : String(err);
@@ -3098,6 +3758,26 @@ class RuntimeManager extends EventEmitter {
         fs.rmSync(verifiedPath, { force: true });
       }
       safeRemoveDirSync(this.macUpdateStageDir);
+      if (this.updateInfo?.latestVersion) {
+        safeRemoveDirSync(this.resolveAppDeltaStageDir(this.updateInfo.latestVersion));
+      }
+      const fullDlUrl = String(this.updateInfo.downloadUrl || "").trim();
+      const canFallbackToFull = Boolean(
+        useHotDelta &&
+          fullDlUrl &&
+          fullDlUrl !== this.updateInfo.releasePage &&
+          trustedHostRe.test(fullDlUrl)
+      );
+      const serializedDownloadError = sanitizeDownloadError(
+        err && err.downloadError
+          ? err.downloadError
+          : serializeDownloadError(err, {
+              url: rawUrl,
+              source: this.updateInfo.downloadSource || rawUrl,
+              attempt: this.updateInfo.downloadAttempt || 0,
+              lastSourceSwitchReason: this.updateInfo.lastSourceSwitchReason || "",
+            })
+      );
       if (
         updateSessionInfo({
           readyToApply: false,
@@ -3109,6 +3789,10 @@ class RuntimeManager extends EventEmitter {
           downloading: false,
           verifying: false,
           retrying: false,
+          hotFallbackRecommended: canFallbackToFull,
+          downloadSpeedBytesPerSec: 0,
+          downloadEtaSeconds: 0,
+          downloadError: serializedDownloadError,
           error: `下载或预检失败: ${msg}`,
         })
       ) {
@@ -3122,21 +3806,34 @@ class RuntimeManager extends EventEmitter {
   appendBoundedLog(filePath, text, maxBytes = 5 * 1024 * 1024) {
     try {
       const incoming = Buffer.byteLength(text, "utf8");
-      if (fs.existsSync(filePath)) {
-        const size = fs.statSync(filePath).size;
-        if (size + incoming > maxBytes) {
-          const backupPath = `${filePath}.1`;
-          try {
-            fs.rmSync(backupPath, { force: true });
-          } catch {}
-          try {
-            fs.renameSync(filePath, backupPath);
-          } catch {
-            fs.writeFileSync(filePath, "", "utf8");
-          }
+      if (!this._trackedLogSizes) this._trackedLogSizes = new Map();
+      let rec = this._trackedLogSizes.get(filePath);
+      if (!rec || rec.writesSinceStat >= 32 || rec.size + incoming > maxBytes - 65536) {
+        let size = 0;
+        try {
+          size = fs.statSync(filePath).size;
+        } catch {
+          size = 0;
         }
+        rec = { size, writesSinceStat: 0 };
+      }
+      if (rec.size > 0 && rec.size + incoming > maxBytes) {
+        const backupPath = `${filePath}.1`;
+        try {
+          fs.rmSync(backupPath, { force: true });
+        } catch {}
+        try {
+          fs.renameSync(filePath, backupPath);
+        } catch {
+          fs.writeFileSync(filePath, "", "utf8");
+        }
+        rec.size = 0;
+        rec.writesSinceStat = 0;
       }
       fs.appendFileSync(filePath, text, "utf8");
+      rec.size += incoming;
+      rec.writesSinceStat += 1;
+      this._trackedLogSizes.set(filePath, rec);
     } catch {}
   }
 
@@ -3209,7 +3906,11 @@ class RuntimeManager extends EventEmitter {
     }
   }
 
-  detectSystemDrives() {
+  detectSystemDrives({ force = false } = {}) {
+    const now = Date.now();
+    if (!force && this._cachedSystemDrives && now - this._cachedSystemDrivesAt < 180_000) {
+      return [...this._cachedSystemDrives];
+    }
     const found = [];
     if (process.platform === "win32") {
       for (let code = 67; code <= 90; code += 1) {
@@ -3243,7 +3944,10 @@ class RuntimeManager extends EventEmitter {
         } catch {}
       }
     }
-    return found.length > 0 ? Array.from(new Set(found)) : [os.homedir()];
+    const result = found.length > 0 ? Array.from(new Set(found)) : [os.homedir()];
+    this._cachedSystemDrives = result;
+    this._cachedSystemDrivesAt = now;
+    return [...result];
   }
 
   loadSettings() {
@@ -3298,7 +4002,13 @@ class RuntimeManager extends EventEmitter {
       autoConnect: false,
       autoUpdate: true,
       updatePolicy: DEFAULT_UPDATE_POLICY,
+      updateChannel: normalizeUpdateChannel("", this.appVersion),
       notifyAgentOnUpdate: true,
+      updateMirrorUrls: [],
+      updateDownloadConcurrency: DEFAULT_DOWNLOAD_CONCURRENCY,
+      updateDownloadRangeThresholdBytes: DEFAULT_RANGE_THRESHOLD_BYTES,
+      updateDownloadMaxDurationMs: DEFAULT_MAX_DOWNLOAD_DURATION_MS,
+      updateDownloadBandwidthLimitBytesPerSec: 0,
       autoScanDrives: true,
       autoInjectMesh: true,
       enabledSkillPacks: [],
@@ -3308,7 +4018,10 @@ class RuntimeManager extends EventEmitter {
       launchAtStartup: false,
       silentStartup: false,
       lightweightModeOnClose: true,
+      allowLanAccess: true,
       rotateKeyEachSession: false,
+      allowPublicShare: seed.ALLOW_PUBLIC_SHARE !== undefined ? seed.ALLOW_PUBLIC_SHARE === "1" : true,
+      antigravityOfficialAcpOnly: seed.LOCALMCP_AGY_OFFICIAL_ACP_ONLY === "1",
       persistedSecretKey: seed.SECRET_KEY?.trim() || this.generateShortSecret(),
       launchCount: 0,
       everConnected: false,
@@ -3387,6 +4100,7 @@ class RuntimeManager extends EventEmitter {
           : manualAllowedRoots;
 
         const loadedPolicy = normalizeUpdatePolicy(saved.updatePolicy, saved.autoUpdate);
+        const loadedChannel = normalizeUpdateChannel(saved.updateChannel, this.appVersion);
         return {
           ...defaults,
           ...saved,
@@ -3397,8 +4111,16 @@ class RuntimeManager extends EventEmitter {
           preferredLocalPort: normalizePreferredLocalPort(saved.preferredLocalPort),
           autoConnect: Boolean(saved.autoConnect),
           updatePolicy: loadedPolicy,
+          updateChannel: loadedChannel,
           autoUpdate: isAutoUpdateEnabledForPolicy(loadedPolicy),
           notifyAgentOnUpdate: saved.notifyAgentOnUpdate !== false,
+          updateMirrorUrls: normalizeUpdateMirrorUrls(saved.updateMirrorUrls),
+          updateDownloadConcurrency: normalizeDownloadConcurrency(saved.updateDownloadConcurrency),
+          updateDownloadRangeThresholdBytes: normalizeRangeThresholdBytes(saved.updateDownloadRangeThresholdBytes),
+          updateDownloadMaxDurationMs: normalizeMaxDownloadDurationMs(saved.updateDownloadMaxDurationMs),
+          updateDownloadBandwidthLimitBytesPerSec: normalizeBandwidthLimitBytesPerSec(
+            saved.updateDownloadBandwidthLimitBytesPerSec
+          ),
           autoScanDrives,
           autoInjectMesh: saved.autoInjectMesh !== false,
           enabledSkillPacks: Array.isArray(saved.enabledSkillPacks)
@@ -3662,7 +4384,10 @@ class RuntimeManager extends EventEmitter {
       "launchAtStartup",
       "silentStartup",
       "lightweightModeOnClose",
+      "allowLanAccess",
       "rotateKeyEachSession",
+      "allowPublicShare",
+      "antigravityOfficialAcpOnly",
       "communityPromptDismissed",
       "onboardingDismissed",
       "copySecurityAcked",
@@ -3680,6 +4405,26 @@ class RuntimeManager extends EventEmitter {
       );
       next.updatePolicy = syncedPolicy;
       next.autoUpdate = isAutoUpdateEnabledForPolicy(syncedPolicy);
+    }
+    if (has("updateChannel")) {
+      next.updateChannel = normalizeUpdateChannel(diskObj.updateChannel, this.appVersion);
+    }
+    if (has("updateMirrorUrls")) {
+      next.updateMirrorUrls = normalizeUpdateMirrorUrls(diskObj.updateMirrorUrls);
+    }
+    if (has("updateDownloadConcurrency")) {
+      next.updateDownloadConcurrency = normalizeDownloadConcurrency(diskObj.updateDownloadConcurrency);
+    }
+    if (has("updateDownloadRangeThresholdBytes")) {
+      next.updateDownloadRangeThresholdBytes = normalizeRangeThresholdBytes(diskObj.updateDownloadRangeThresholdBytes);
+    }
+    if (has("updateDownloadMaxDurationMs")) {
+      next.updateDownloadMaxDurationMs = normalizeMaxDownloadDurationMs(diskObj.updateDownloadMaxDurationMs);
+    }
+    if (has("updateDownloadBandwidthLimitBytesPerSec")) {
+      next.updateDownloadBandwidthLimitBytesPerSec = normalizeBandwidthLimitBytesPerSec(
+        diskObj.updateDownloadBandwidthLimitBytesPerSec
+      );
     }
     if (has("windowBounds")) {
       next.windowBounds = normalizeWindowBounds(diskObj.windowBounds);
@@ -3818,8 +4563,7 @@ class RuntimeManager extends EventEmitter {
       rest.deviceName = String(rest.deviceName || "").trim();
     }
     if (rest.language !== undefined) {
-      const cleanLang = String(rest.language || "auto").trim().toLowerCase();
-      rest.language = ["auto", "zh", "en", "ja"].includes(cleanLang) ? cleanLang : "auto";
+      rest.language = normalizeRuntimeUiLocale(rest.language, "auto") || "auto";
     }
     if (rest.defaultShell !== undefined) {
       rest.defaultShell = normalizeDefaultShell(rest.defaultShell);
@@ -3887,8 +4631,29 @@ class RuntimeManager extends EventEmitter {
       rest.autoUpdate = nextAuto;
       rest.updatePolicy = nextAuto ? "auto_hot_notify_restart" : "notify_only";
     }
+    if (rest.updateChannel !== undefined || rest.channel !== undefined) {
+      rest.updateChannel = normalizeUpdateChannel(rest.updateChannel ?? rest.channel, this.appVersion);
+      delete rest.channel;
+    }
     if (rest.notifyAgentOnUpdate !== undefined) {
       rest.notifyAgentOnUpdate = Boolean(rest.notifyAgentOnUpdate);
+    }
+    if (rest.updateMirrorUrls !== undefined) {
+      rest.updateMirrorUrls = normalizeUpdateMirrorUrls(rest.updateMirrorUrls);
+    }
+    if (rest.updateDownloadConcurrency !== undefined) {
+      rest.updateDownloadConcurrency = normalizeDownloadConcurrency(rest.updateDownloadConcurrency);
+    }
+    if (rest.updateDownloadRangeThresholdBytes !== undefined) {
+      rest.updateDownloadRangeThresholdBytes = normalizeRangeThresholdBytes(rest.updateDownloadRangeThresholdBytes);
+    }
+    if (rest.updateDownloadMaxDurationMs !== undefined) {
+      rest.updateDownloadMaxDurationMs = normalizeMaxDownloadDurationMs(rest.updateDownloadMaxDurationMs);
+    }
+    if (rest.updateDownloadBandwidthLimitBytesPerSec !== undefined) {
+      rest.updateDownloadBandwidthLimitBytesPerSec = normalizeBandwidthLimitBytesPerSec(
+        rest.updateDownloadBandwidthLimitBytesPerSec
+      );
     }
     if (rest.tailscaleEnabled !== undefined) {
       rest.tailscaleEnabled = Boolean(rest.tailscaleEnabled);
@@ -3904,9 +4669,21 @@ class RuntimeManager extends EventEmitter {
       rest.tailscaleLastFqdn = String(rest.tailscaleLastFqdn || "").trim();
     }
 
+    if (rest.allowPublicShare !== undefined) {
+      rest.allowPublicShare = Boolean(rest.allowPublicShare);
+    }
+    if (rest.antigravityOfficialAcpOnly !== undefined) {
+      rest.antigravityOfficialAcpOnly = Boolean(rest.antigravityOfficialAcpOnly);
+    }
+    if (rest.allowLanAccess !== undefined) {
+      rest.allowLanAccess = Boolean(rest.allowLanAccess);
+    }
+
     const prevPolicy = normalizeUpdatePolicy(this.settings.updatePolicy, this.settings.autoUpdate);
+    const prevChannel = normalizeUpdateChannel(this.settings.updateChannel, this.appVersion);
     const prevAutoUpdate = this.settings.autoUpdate !== false;
     const prevNotifyAgent = this.settings.notifyAgentOnUpdate !== false;
+    const prevAllowLanAccess = this.settings.allowLanAccess !== false;
     this.settings = {
       ...this.settings,
       ...rest,
@@ -3915,10 +4692,43 @@ class RuntimeManager extends EventEmitter {
       allowedRoots: nextRoots,
     };
     this.writeSettingsAtomic(this.settings);
+    const nextAllowLanAccess = this.settings.allowLanAccess !== false;
+    if (prevAllowLanAccess !== nextAllowLanAccess) {
+      this.backendBindHost = this.getBackendBindHost();
+    }
     const nextPolicy = normalizeUpdatePolicy(this.settings.updatePolicy, this.settings.autoUpdate);
+    const nextChannel = normalizeUpdateChannel(this.settings.updateChannel, this.appVersion);
     const nextAutoUpdate = this.settings.autoUpdate !== false;
     const nextNotifyAgent = this.settings.notifyAgentOnUpdate !== false;
-    if (prevPolicy !== nextPolicy || prevAutoUpdate !== nextAutoUpdate || prevNotifyAgent !== nextNotifyAgent) {
+    if (prevChannel !== nextChannel) {
+      this.cancelUpdateDownload();
+      this.updateInfo = {
+        ...this.updateInfo,
+        channel: nextChannel,
+        updateChannel: nextChannel,
+        latestVersion: this.appVersion,
+        hasUpdate: false,
+        readyToApply: false,
+        readySinceAt: "",
+        stagedInstallerPath: "",
+        stagedAppBundlePath: "",
+        stagedWinDirPath: "",
+        stagedExePath: "",
+        stagedAppDirPath: "",
+        verifiedSha256: "",
+        notes: [],
+        notesI18n: {},
+        summary: "",
+        highlights: [],
+        error: "",
+      };
+      this.saveCachedUpdateState();
+      this.emit("update-channel-changed", nextChannel);
+      this.emitState();
+      if (nextPolicy !== "disabled") {
+        void this.checkForUpdates({ silent: false, force: true });
+      }
+    } else if (prevPolicy !== nextPolicy || prevAutoUpdate !== nextAutoUpdate || prevNotifyAgent !== nextNotifyAgent) {
       this.saveCachedUpdateState();
       if (prevAutoUpdate !== nextAutoUpdate) {
         this.emit("auto-update-changed", nextAutoUpdate);
@@ -3929,6 +4739,13 @@ class RuntimeManager extends EventEmitter {
     }
 
     if (
+      prevAllowLanAccess !== nextAllowLanAccess &&
+      this.phase === "connected" &&
+      this.sessionPort &&
+      this.sessionSecret
+    ) {
+      void this.reloadBackendInPlace().catch(() => {});
+    } else if (
       (partial.customSecretKey !== undefined || partial.randomizeSecretKey) &&
       this.phase === "connected" &&
       this.sessionPort
@@ -3941,7 +4758,9 @@ class RuntimeManager extends EventEmitter {
         partial.defaultShell !== undefined ||
         partial.disabledSessionEngines !== undefined ||
         partial.guideSourceMode !== undefined ||
-        partial.guideSourceFile !== undefined) &&
+        partial.guideSourceFile !== undefined ||
+        partial.allowPublicShare !== undefined ||
+        partial.antigravityOfficialAcpOnly !== undefined) &&
       this.phase === "connected" &&
       this.sessionPort &&
       this.sessionSecret
@@ -3963,6 +4782,9 @@ class RuntimeManager extends EventEmitter {
     try {
       if (fs.existsSync(this.settingsPath)) {
         const prev = fs.readFileSync(this.settingsPath, "utf8");
+        if (prev === serialized) {
+          return;
+        }
         JSON.parse(prev);
         fs.writeFileSync(bakPath, prev, "utf8");
       }
@@ -4226,6 +5048,75 @@ class RuntimeManager extends EventEmitter {
     return `${this.publicOrigin}/remote/chat#k=${key}`;
   }
 
+  getWebUiEndpoints() {
+    const connected = this.phase === "connected";
+    const localMode = this.isSessionLocalMode();
+    const port = Number(this.sessionPort) || 0;
+    const secret = String(this.sessionSecret || "");
+    const hash = !localMode && secret ? `#k=${encodeURIComponent(secret)}` : "";
+    const maskedHash = !localMode && secret ? "#k=••••••••" : "";
+    const hasPublic = Boolean(
+      connected &&
+        !localMode &&
+        this.publicOrigin &&
+        secret &&
+        !/^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::|\/|$)/i.test(this.publicOrigin)
+    );
+    const lan = pickPreferredLanIpv4();
+    const bindHost = String(
+      this.backendBindHost ||
+        (typeof this.getBackendBindHost === "function" ? this.getBackendBindHost() : "127.0.0.1")
+    ).trim();
+    const lanBound = bindHost === "0.0.0.0" || bindHost === "::";
+    const hasLan = Boolean(connected && port > 0 && lan?.ip && lanBound);
+    const hasLocal = Boolean(connected && port > 0);
+    return {
+      public: hasPublic
+        ? {
+            available: true,
+            url: `${this.publicOrigin}/remote/chat${hash}`,
+            maskedUrl: `${this.publicOrigin}/remote/chat${maskedHash}`,
+            reason: "",
+          }
+        : {
+            available: false,
+            url: "",
+            maskedUrl: "",
+            reason: "tunnel_off",
+          },
+      lan: hasLan
+        ? {
+            available: true,
+            ip: lan.ip,
+            iface: lan.iface,
+            url: `http://${lan.ip}:${port}/remote/chat${hash}`,
+            maskedUrl: `http://${lan.ip}:${port}/remote/chat${maskedHash}`,
+            reason: "",
+          }
+        : {
+            available: false,
+            ip: lan?.ip || "",
+            iface: lan?.iface || "",
+            url: "",
+            maskedUrl: "",
+            reason: !lanBound ? "loopback_only" : "no_lan_ip",
+          },
+      local: hasLocal
+        ? {
+            available: true,
+            url: `http://127.0.0.1:${port}/remote/chat${hash}`,
+            maskedUrl: `http://127.0.0.1:${port}/remote/chat${maskedHash}`,
+            reason: "",
+          }
+        : {
+            available: false,
+            url: "",
+            maskedUrl: "",
+            reason: "disconnected",
+          },
+    };
+  }
+
   computeTrayLevel() {
     if (this.phase === "connected") {
       return (this.tunnelWatchdogConsecutiveFailures || 0) >= 2 ? "partial" : "healthy";
@@ -4331,12 +5222,16 @@ class RuntimeManager extends EventEmitter {
       connectorUrlMasked: this.getConnectorUrl({ masked: true }),
       webUiUrl: this.getWebUiUrl({ masked: false }),
       webUiUrlMasked: this.getWebUiUrl({ masked: true }),
+      webUiEndpoints: this.getWebUiEndpoints(),
       hasConnectorUrl: Boolean(this.phase === "connected" && this.publicOrigin && this.sessionSecret),
+      pendingQuestionCount: Number(this.pendingQuestionCount || 0),
+      roomCount: Number(this.roomCount || 0),
       permissions: { ...this.settings.permissions },
       allowedRoots: [...this.settings.allowedRoots],
       detectedDrives: this.detectSystemDrives(),
       updateState: unified.state,
       updatePolicy: unified.policy,
+      updateChannel: unified.channel,
       notifyAgentOnUpdate: unified.notifyAgentOnUpdate,
       lastNotifiedVersion: unified.lastNotifiedVersion,
       activeTaskCount: unified.activeTaskCount,
@@ -4412,7 +5307,19 @@ class RuntimeManager extends EventEmitter {
         frpSubdomain: this.settings.frpSubdomain || "",
         frpPublicUrl: this.settings.frpPublicUrl || "",
         frpConfigured: isFrpConfigReady(this.settings),
-        frpBinaryReady: Boolean(resolveFrpcBinary({ binDir: this.binDir, dataDir: this.dataDir })),
+        frpBinaryReady: (() => {
+          const now = Date.now();
+          if (
+            typeof this._cachedFrpBinaryReady === "boolean" &&
+            now - (this._cachedFrpBinaryReadyAt || 0) < 15_000
+          ) {
+            return this._cachedFrpBinaryReady;
+          }
+          const ready = Boolean(resolveFrpcBinary({ binDir: this.binDir, dataDir: this.dataDir }));
+          this._cachedFrpBinaryReady = ready;
+          this._cachedFrpBinaryReadyAt = now;
+          return ready;
+        })(),
         tailscaleEnabled: Boolean(this.settings.tailscaleEnabled),
         tailscaleHostname: this.settings.tailscaleHostname || "",
         tailscaleAuthKey: this.settings.tailscaleAuthKey || "",
@@ -4421,7 +5328,13 @@ class RuntimeManager extends EventEmitter {
         autoConnect: Boolean(this.settings.autoConnect),
         autoUpdate: unified.autoUpdate,
         updatePolicy: unified.policy,
+        updateChannel: unified.channel,
         notifyAgentOnUpdate: unified.notifyAgentOnUpdate,
+        updateMirrorUrls: this.getUpdateMirrorUrls(),
+        updateDownloadConcurrency: this.getUpdateDownloadConcurrency(),
+        updateDownloadRangeThresholdBytes: this.getUpdateDownloadRangeThresholdBytes(),
+        updateDownloadMaxDurationMs: this.getUpdateDownloadMaxDurationMs(),
+        updateDownloadBandwidthLimitBytesPerSec: this.getUpdateDownloadBandwidthLimitBytesPerSec(),
         lastNotifiedVersion: unified.lastNotifiedVersion,
         autoScanDrives: Boolean(this.settings.autoScanDrives),
         autoInjectMesh: this.settings.autoInjectMesh !== false,
@@ -4430,7 +5343,10 @@ class RuntimeManager extends EventEmitter {
         launchAtStartup: Boolean(this.settings.launchAtStartup),
         silentStartup: Boolean(this.settings.silentStartup),
         lightweightModeOnClose: this.settings.lightweightModeOnClose !== false,
+        allowLanAccess: this.settings.allowLanAccess !== false,
         rotateKeyEachSession: Boolean(this.settings.rotateKeyEachSession),
+        allowPublicShare: this.settings.allowPublicShare !== false,
+        antigravityOfficialAcpOnly: Boolean(this.settings.antigravityOfficialAcpOnly),
         onboardingDismissed: Boolean(this.settings.onboardingDismissed),
         copySecurityAcked: Boolean(this.settings.copySecurityAcked),
         trayLightweightNotified: Boolean(this.settings.trayLightweightNotified),
@@ -4541,6 +5457,10 @@ class RuntimeManager extends EventEmitter {
     return initialPort;
   }
 
+  getBackendBindHost() {
+    return this.settings.allowLanAccess !== false ? "0.0.0.0" : "127.0.0.1";
+  }
+
   writeSessionEnvFile(port, secret, options = {}) {
     const p = this.settings.permissions;
     const effectiveLocal = this.isSessionLocalMode();
@@ -4558,9 +5478,11 @@ class RuntimeManager extends EventEmitter {
       options.publicMcpUrl ??
         (!effectiveLocal && this.publicOrigin ? `${this.publicOrigin}/mcp` : "")
     ).trim();
+    const bindHost = this.getBackendBindHost();
+    this.backendBindHost = bindHost;
     const lines = [
       `PORT=${port}`,
-      "HOST=127.0.0.1",
+      `HOST=${bindHost}`,
       "MCP_PATH=/mcp",
       "CONNECTION_MODE=" + (effectiveLocal ? "local" : this.settings.connectionMode),
       ...(this.instanceId ? [`LOCALMCP_INSTANCE_ID=${this.instanceId}`] : []),
@@ -4586,6 +5508,8 @@ class RuntimeManager extends EventEmitter {
       `ALLOW_GUI=${p.ALLOW_GUI ? "1" : "0"}`,
       `ALLOW_APPLESCRIPT=${p.ALLOW_APPLESCRIPT ? "1" : "0"}`,
       `ALLOW_AGENTS=${p.ALLOW_AGENTS !== false ? "1" : "0"}`,
+      `ALLOW_PUBLIC_SHARE=${this.settings.allowPublicShare !== false ? "1" : "0"}`,
+      `LOCALMCP_AGY_OFFICIAL_ACP_ONLY=${this.settings.antigravityOfficialAcpOnly ? "1" : "0"}`,
       ...(this.binDir ? [`LOCAL_MCP_BIN_DIR=${this.binDir}`] : []),
       "",
     ];
@@ -4611,6 +5535,9 @@ class RuntimeManager extends EventEmitter {
       }
     }
 
+    if (!options._autoRecover) {
+      this.clearErrorRecovery();
+    }
     this.stopTunnelWatchdog();
     this.reconnectAttempt = 0;
     this.reconnectWaitSec = 0;
@@ -4716,6 +5643,7 @@ class RuntimeManager extends EventEmitter {
         provider: this.isSessionLocalMode() ? "local" : this.activeProvider || "",
       });
       await this.notifyBackendReload(port, secret);
+      this.clearErrorRecovery();
       this.phase = "connected";
       this.phaseDetail = "";
       this.connectedAt = new Date().toISOString();
@@ -4757,6 +5685,7 @@ class RuntimeManager extends EventEmitter {
   }
 
   async stopSession() {
+    this.clearErrorRecovery();
     if (
       this.phase === "idle" &&
       !this.backendChild &&
@@ -4801,6 +5730,11 @@ class RuntimeManager extends EventEmitter {
     this.tunnelChild = child;
     child.once("exit", () => {
       this.trackedTunnelChildren?.delete(child);
+      if (child._cfEdgeRelay) {
+        const relay = child._cfEdgeRelay;
+        child._cfEdgeRelay = null;
+        void relay.close?.().catch(() => {});
+      }
     });
     return child;
   }
@@ -4813,6 +5747,11 @@ class RuntimeManager extends EventEmitter {
     }
     if (this.backendChild === child) {
       this.backendChild = null;
+    }
+    if (child._cfEdgeRelay) {
+      const relay = child._cfEdgeRelay;
+      child._cfEdgeRelay = null;
+      await relay.close?.().catch(() => {});
     }
     const alive = child.pid && child.exitCode == null && child.signalCode == null;
     if (!alive) return;
@@ -4951,6 +5890,7 @@ class RuntimeManager extends EventEmitter {
       .then((ok) => {
         if (!this.disposed && this.phase === "connected" && this.sessionPort === port && this.sessionSecret === secret) {
           this.ensureBackendSse(port, secret);
+          this.ensurePeerUiSse(port, secret);
         }
         return ok;
       })
@@ -4970,6 +5910,7 @@ class RuntimeManager extends EventEmitter {
   }
 
   async spawnBackend(gen, port) {
+    await this._disposeIdlePeerServices();
     if (this.disposed || this.generation !== gen) {
       throw new Error("本地 MCP 服务启动已取消");
     }
@@ -4982,12 +5923,14 @@ class RuntimeManager extends EventEmitter {
     const useElectronAsNode =
       Boolean(process.versions.electron) && (this.isBundled || !fs.existsSync(this.nodeBinary));
     const bin = useElectronAsNode ? process.execPath : this.nodeBinary;
+    const bindHost = this.getBackendBindHost();
+    this.backendBindHost = bindHost;
     const env = {
       ...process.env,
       DOTENV_CONFIG_PATH: this.sessionEnvPath,
       MCP_GUIDE_FILE: this.guidePath,
       PORT: String(port),
-      HOST: "127.0.0.1",
+      HOST: bindHost,
       MCP_PATH: "/mcp",
       CONNECTION_MODE: this.isSessionLocalMode() ? "local" : this.settings.connectionMode,
       ...(this.instanceId ? { LOCALMCP_INSTANCE_ID: this.instanceId } : {}),
@@ -5009,6 +5952,8 @@ class RuntimeManager extends EventEmitter {
       ALLOW_GUI: this.settings.permissions.ALLOW_GUI ? "1" : "0",
       ALLOW_APPLESCRIPT: this.settings.permissions.ALLOW_APPLESCRIPT ? "1" : "0",
       ALLOW_AGENTS: this.settings.permissions.ALLOW_AGENTS !== false ? "1" : "0",
+      ALLOW_PUBLIC_SHARE: this.settings.allowPublicShare !== false ? "1" : "0",
+      LOCALMCP_AGY_OFFICIAL_ACP_ONLY: this.settings.antigravityOfficialAcpOnly ? "1" : "0",
       FORCE_COLOR: "0",
     };
     if (useElectronAsNode) {
@@ -5516,6 +6461,31 @@ class RuntimeManager extends EventEmitter {
     }
   }
 
+  async detectActiveSystemProxy(options = {}) {
+    if (this.detectSystemProxyFn) {
+      try {
+        return await this.detectSystemProxyFn(options);
+      } catch {
+        return null;
+      }
+    }
+    if (this.hasActiveTunInterfaceFn()) {
+      return null;
+    }
+    try {
+      return await detectSystemProxy({
+        ...options,
+        electronResolveProxy: this.resolveElectronProxyFn,
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  async fetchPublicUrl(input, init = {}) {
+    return await this._publicFetch(input, init);
+  }
+
   async resolveCloudflareZoneInfo({ force = false } = {}) {
     const meta = this.readCloudflareCertMeta();
     if (!meta?.zoneID || !meta?.apiToken) {
@@ -5527,7 +6497,7 @@ class RuntimeManager extends EventEmitter {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 8000);
     try {
-      const res = await fetch(`https://api.cloudflare.com/client/v4/zones/${meta.zoneID}`, {
+      const res = await this.fetchPublicUrl(`https://api.cloudflare.com/client/v4/zones/${meta.zoneID}`, {
         signal: ctrl.signal,
         headers: {
           Authorization: `Bearer ${meta.apiToken}`,
@@ -5590,12 +6560,14 @@ class RuntimeManager extends EventEmitter {
       } catch {}
     }
     this.cancelCloudflareAuth();
+    const sysProxy = await this.detectActiveSystemProxy({ targetUrl: "https://dash.cloudflare.com" });
+    const loginEnv = sysProxy ? buildProxyTunnelEnv(sysProxy) : buildCleanTunnelEnv();
     const startedAt = Date.now();
     return await new Promise((resolve, reject) => {
       let settled = false;
       const child = spawn(cfBin, ["tunnel", "login"], {
         cwd: this.dataDir,
-        env: buildCleanTunnelEnv(),
+        env: loginEnv,
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
       });
@@ -6019,6 +6991,86 @@ class RuntimeManager extends EventEmitter {
     return this.writeTunnelRuntimeState(next);
   }
 
+  redactProxyUrl(rawUrl) {
+    const text = String(rawUrl || "").trim();
+    if (!text) return "";
+    try {
+      const parsed = new URL(text);
+      if (parsed.username || parsed.password) {
+        parsed.username = "";
+        parsed.password = "";
+      }
+      return parsed.toString().replace(/\/+$/, "");
+    } catch {
+      return text.replace(/([a-z][a-z0-9+.-]*:\/\/)[^@\s/]+@/i, "$1");
+    }
+  }
+
+  getPreferredCloudflareProxyMode(proxyInfo, now = Date.now()) {
+    const state = this.readTunnelRuntimeState();
+    const activeProxyUrl = this.redactProxyUrl(proxyInfo?.primaryUrl);
+    if (!state) return "direct";
+    const mode = String(state.preferredCloudflareProxyMode || "").trim().toLowerCase();
+    const savedProxyUrl = this.redactProxyUrl(state.preferredCloudflareProxyUrl);
+    const expiresAt = Number(state.proxyPrefExpiresAt);
+    if (!activeProxyUrl) {
+      if (mode) this.clearCloudflareProxyMode();
+      return "direct";
+    }
+    if (
+      (mode === "control_plane" || mode === "edge_relay") &&
+      savedProxyUrl === activeProxyUrl &&
+      Number.isFinite(expiresAt) &&
+      expiresAt > now
+    ) {
+      return mode;
+    }
+    if (mode) {
+      this.clearCloudflareProxyMode();
+    }
+    return "direct";
+  }
+
+  rememberCloudflareProxyMode(
+    mode,
+    proxyInfo,
+    { reason = "", ttlMs = this.cfProxyPrefTtlMs, now = Date.now() } = {}
+  ) {
+    const activeProxyUrl = this.redactProxyUrl(proxyInfo?.primaryUrl);
+    if ((mode !== "control_plane" && mode !== "edge_relay") || !activeProxyUrl) {
+      this.clearCloudflareProxyMode();
+      return false;
+    }
+    if (!this.tunnelStatePath) return false;
+    const safeTtlMs =
+      Number.isFinite(Number(ttlMs)) && Number(ttlMs) > 0
+        ? Number(ttlMs)
+        : CLOUDFLARE_PROXY_PREF_TTL_MS;
+    const existing = this.readTunnelRuntimeState() || {};
+    const payload = {
+      ...existing,
+      preferredCloudflareProxyMode: mode,
+      preferredCloudflareProxyUrl: activeProxyUrl,
+      proxyPrefUpdatedAt: now,
+      proxyPrefExpiresAt: now + safeTtlMs,
+      proxyPrefReason: String(reason || ""),
+    };
+    return this.writeTunnelRuntimeState(payload);
+  }
+
+  clearCloudflareProxyMode() {
+    if (!this.tunnelStatePath) return false;
+    const existing = this.readTunnelRuntimeState();
+    if (!existing) return true;
+    const next = { ...existing };
+    delete next.preferredCloudflareProxyMode;
+    delete next.preferredCloudflareProxyUrl;
+    delete next.proxyPrefUpdatedAt;
+    delete next.proxyPrefExpiresAt;
+    delete next.proxyPrefReason;
+    return this.writeTunnelRuntimeState(next);
+  }
+
   async _connectSingleTunnelProvider(candidate, gen, port, secret, verifyDetail = "正在验证公网端到端握手", providerOptions = {}) {
     const isCf = candidate === "cloudflare_auth" || candidate === "cloudflare_quick" || candidate === "cloudflare";
     const autoProbeMs = Math.max(
@@ -6029,7 +7081,12 @@ class RuntimeManager extends EventEmitter {
     const attemptWithProtocol = async (protocol, attemptOpts = {}) => {
       let spawnedChild = null;
       const tunnelStartedAt = Date.now();
-      const useFastAutoProbe = Boolean(isCf && protocol === "auto" && attemptOpts.fastAutoProbe !== false);
+      const effectiveProxyMode = attemptOpts.proxyMode || "direct";
+      const effectiveSystemProxy = attemptOpts.systemProxy || null;
+      const effectiveProtocol = effectiveProxyMode === "edge_relay" ? "http2" : protocol;
+      const useFastAutoProbe = Boolean(
+        isCf && effectiveProtocol === "auto" && attemptOpts.fastAutoProbe !== false
+      );
       const baseTimeoutMs =
         candidate === "cloudflare_auth"
           ? this.cfAuthRegisterTimeoutMs || 25000
@@ -6042,7 +7099,9 @@ class RuntimeManager extends EventEmitter {
       try {
         const origin = await this.spawnTunnelByProvider(candidate, gen, port, {
           ...providerOptions,
-          protocol,
+          protocol: effectiveProtocol,
+          ...(effectiveProxyMode !== "direct" ? { proxyMode: effectiveProxyMode } : {}),
+          ...(effectiveSystemProxy ? { systemProxy: effectiveSystemProxy } : {}),
           ...(registerTimeoutMs ? { registerTimeoutMs } : {}),
           onChild: (c) => {
             spawnedChild = c;
@@ -6075,6 +7134,7 @@ class RuntimeManager extends EventEmitter {
       } catch (err) {
         err.cfTunnelRegistered = Boolean(err.cfTunnelRegistered || spawnedChild?._tunnelRegistered);
         err.cfQuicFailure = Boolean(err.cfQuicFailure || spawnedChild?._cfQuicFailure);
+        err.cfProxyMode = effectiveProxyMode;
         if (spawnedChild?._cfEnteredTunnelRun && !err.cfControlPlaneError) {
           err.cfEnteredTunnelRun = true;
         }
@@ -6087,63 +7147,185 @@ class RuntimeManager extends EventEmitter {
       return await attemptWithProtocol(CLOUDFLARE_TUNNEL_PROTOCOL);
     }
 
+    const systemProxy = await this.detectActiveSystemProxy({ targetUrl: "https://api.cloudflare.com" });
     const preferredProtocol = this.getPreferredCloudflareProtocol();
     const initialProtocol = preferredProtocol === "http2" ? "http2" : CLOUDFLARE_TUNNEL_PROTOCOL;
     if (initialProtocol === "http2") {
       this.writeAppLog("info", `Cloudflare ${candidate} using remembered http2 protocol preference`);
     }
 
-    try {
-      const origin = await attemptWithProtocol(initialProtocol, {
-        fastAutoProbe: initialProtocol === "auto",
-      });
-      if (initialProtocol === "auto" && origin) {
-        const curState = this.readTunnelRuntimeState();
-        if (curState?.preferredCloudflareProtocol) {
-          this.clearCloudflareProtocolPreference();
+    const rememberedProxyMode = this.getPreferredCloudflareProxyMode(systemProxy);
+    if (rememberedProxyMode !== "direct" && systemProxy) {
+      this.writeAppLog(
+        "info",
+        `Cloudflare ${candidate} using remembered system proxy mode (${rememberedProxyMode} via ${this.redactProxyUrl(systemProxy.primaryUrl)})`
+      );
+      try {
+        return await attemptWithProtocol(
+          rememberedProxyMode === "edge_relay" ? "http2" : initialProtocol,
+          {
+            proxyMode: rememberedProxyMode,
+            systemProxy,
+            fastAutoProbe: rememberedProxyMode !== "edge_relay" && initialProtocol === "auto",
+          }
+        );
+      } catch (rememberedErr) {
+        const rememberedMsg = String(rememberedErr instanceof Error ? rememberedErr.message : rememberedErr || "");
+        if (
+          this.generation !== gen ||
+          rememberedErr?.isTunnelLeaseConflict ||
+          isCloudflareRateLimitError(rememberedMsg)
+        ) {
+          throw rememberedErr;
         }
-      }
-      return origin;
-    } catch (err) {
-      const msg = String(err instanceof Error ? err.message : err || "");
-      const isNonProtocolError = isCloudflareControlPlaneOrNonProtocolError(err, msg);
-
-      if (initialProtocol === "http2") {
-        if (this.generation !== gen || isNonProtocolError) {
-          throw err;
-        }
-        this.clearCloudflareProtocolPreference();
+        this.clearCloudflareProxyMode();
         this.writeAppLog(
           "warn",
-          `Cloudflare ${candidate} failed on remembered http2 protocol (${msg}); cleared http2 preference and falling back to auto`
+          `Cloudflare ${candidate} failed on remembered proxy mode ${rememberedProxyMode} (${rememberedMsg}); cleared preference and retrying standard path`
         );
-        return await attemptWithProtocol("auto", { fastAutoProbe: false });
+      }
+    }
+
+    const runDirectProtocolChain = async () => {
+      try {
+        const origin = await attemptWithProtocol(initialProtocol, {
+          fastAutoProbe: initialProtocol === "auto",
+          ...(systemProxy ? { systemProxy } : {}),
+        });
+        if (initialProtocol === "auto" && origin) {
+          const curState = this.readTunnelRuntimeState();
+          if (curState?.preferredCloudflareProtocol) {
+            this.clearCloudflareProtocolPreference();
+          }
+        }
+        return origin;
+      } catch (err) {
+        const msg = String(err instanceof Error ? err.message : err || "");
+        const isNonProtocolError = isCloudflareControlPlaneOrNonProtocolError(err, msg);
+
+        if (initialProtocol === "http2") {
+          if (this.generation !== gen || isNonProtocolError) {
+            throw err;
+          }
+          this.clearCloudflareProtocolPreference();
+          this.writeAppLog(
+            "warn",
+            `Cloudflare ${candidate} failed on remembered http2 protocol (${msg}); cleared http2 preference and falling back to auto`
+          );
+          return await attemptWithProtocol("auto", {
+            fastAutoProbe: false,
+            ...(systemProxy ? { systemProxy } : {}),
+          });
+        }
+
+        const shouldFallbackHttp2 =
+          CLOUDFLARE_TUNNEL_PROTOCOL === "auto" &&
+          this.generation === gen &&
+          !err?.cfTunnelRegistered &&
+          !isNonProtocolError &&
+          (Boolean(err?.cfQuicFailure) || Boolean(err?.cfTimeout) || /注册超时|暂未就绪|quic|timeout|udp/i.test(msg));
+        if (!shouldFallbackHttp2) {
+          throw err;
+        }
+        this.writeAppLog(
+          "warn",
+          `Cloudflare ${candidate} stalled on auto protocol before registration (${msg}); retrying with http2`
+        );
+        const origin = await attemptWithProtocol("http2", {
+          ...(systemProxy ? { systemProxy } : {}),
+        });
+        if (origin && this.generation === gen) {
+          this.rememberCloudflareProtocolPreference("http2", {
+            reason: `auto_quic_fallback:${candidate}`,
+          });
+          this.writeAppLog(
+            "info",
+            `Remembered Cloudflare http2 protocol preference after pre-registration fallback succeeded (${candidate})`
+          );
+        }
+        return origin;
+      }
+    };
+
+    try {
+      return await runDirectProtocolChain();
+    } catch (directErr) {
+      const directMsg = String(directErr instanceof Error ? directErr.message : directErr || "");
+      if (
+        this.generation !== gen ||
+        !systemProxy ||
+        !isCloudflareProxyFallbackEligibleError(directErr, directMsg)
+      ) {
+        throw directErr;
       }
 
-      const shouldFallbackHttp2 =
-        CLOUDFLARE_TUNNEL_PROTOCOL === "auto" &&
-        this.generation === gen &&
-        !err?.cfTunnelRegistered &&
-        !isNonProtocolError &&
-        (Boolean(err?.cfQuicFailure) || Boolean(err?.cfTimeout) || /注册超时|暂未就绪|quic|timeout|udp/i.test(msg));
-      if (!shouldFallbackHttp2) {
-        throw err;
+      // If cloudflare_auth control plane already ran with systemProxy and still failed, don't duplicate list/create calls.
+      if (directErr?.cfControlPlaneError && directErr?.cfUsedControlPlaneProxy) {
+        throw directErr;
       }
-      this.writeAppLog(
-        "warn",
-        `Cloudflare ${candidate} stalled on auto protocol before registration (${msg}); retrying with http2`
-      );
-      const origin = await attemptWithProtocol("http2");
-      if (origin && this.generation === gen) {
-        this.rememberCloudflareProtocolPreference("http2", {
-          reason: `auto_quic_fallback:${candidate}`,
-        });
+
+      let lastProxyErr = directErr;
+
+      // Stage A: proxy control-plane API calls while letting cloudflared dial edge directly (useful when 443 is blocked but 7844 direct works).
+      if (candidate !== "cloudflare_auth" && !directErr?.cfUsedControlPlaneProxy) {
+        const controlProto = directErr?.cfQuicFailure ? "http2" : initialProtocol;
         this.writeAppLog(
-          "info",
-          `Remembered Cloudflare http2 protocol preference after pre-registration fallback succeeded (${candidate})`
+          "warn",
+          `Cloudflare ${candidate} failed directly (${directMsg}); retrying with system proxy control-plane (${this.redactProxyUrl(systemProxy.primaryUrl)}, protocol=${controlProto})`
         );
+        try {
+          const origin = await attemptWithProtocol(controlProto, {
+            proxyMode: "control_plane",
+            systemProxy,
+            fastAutoProbe: controlProto === "auto",
+          });
+          if (origin && this.generation === gen) {
+            this.rememberCloudflareProxyMode("control_plane", systemProxy, {
+              reason: `system_proxy_control_plane:${candidate}`,
+            });
+          }
+          return origin;
+        } catch (cpErr) {
+          lastProxyErr = cpErr;
+          const cpMsg = String(cpErr instanceof Error ? cpErr.message : cpErr || "");
+          if (
+            this.generation !== gen ||
+            !isCloudflareProxyFallbackEligibleError(cpErr, cpMsg)
+          ) {
+            throw cpErr;
+          }
+        }
       }
-      return origin;
+
+      // Stage B: proxy both control-plane AND edge connections via local TCP CONNECT/SOCKS5 relay (--edge + --protocol http2).
+      if (!lastProxyErr?.cfControlPlaneError) {
+        const lastMsg = String(lastProxyErr instanceof Error ? lastProxyErr.message : lastProxyErr || "");
+        this.writeAppLog(
+          "warn",
+          `Cloudflare ${candidate} edge connection failed directly (${lastMsg}); retrying via local system-proxy edge relay (${this.redactProxyUrl(systemProxy.primaryUrl)})`
+        );
+        try {
+          const origin = await attemptWithProtocol("http2", {
+            proxyMode: "edge_relay",
+            systemProxy,
+            fastAutoProbe: false,
+          });
+          if (origin && this.generation === gen) {
+            this.rememberCloudflareProxyMode("edge_relay", systemProxy, {
+              reason: `system_proxy_edge_relay:${candidate}`,
+            });
+          }
+          return origin;
+        } catch (relayErr) {
+          this.writeAppLog(
+            "warn",
+            `Cloudflare ${candidate} system-proxy edge relay failed: ${relayErr?.message || relayErr}`
+          );
+          throw directErr;
+        }
+      }
+
+      throw lastProxyErr;
     }
   }
 
@@ -6548,6 +7730,89 @@ class RuntimeManager extends EventEmitter {
     return "cert_provisioning";
   }
 
+  isFakeIpAddress(ip) {
+    return /^198\.(?:18|19)\.\d{1,3}\.\d{1,3}$/.test(String(ip || "").trim());
+  }
+
+  async resolvePublicIpv4ViaDoH(hostname, { fetchFn = null, timeoutMs = 6000 } = {}) {
+    const cleanHost = String(hostname || "").trim().replace(/\.$/, "");
+    if (!cleanHost) return [];
+    const doFetch = typeof fetchFn === "function" ? fetchFn : fetch;
+    const endpoints = [
+      `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(cleanHost)}&type=A`,
+      `https://dns.google/resolve?name=${encodeURIComponent(cleanHost)}&type=A`,
+    ];
+    for (const url of endpoints) {
+      try {
+        const resp = await doFetch(url, {
+          method: "GET",
+          headers: { accept: "application/dns-json" },
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        if (!resp || !resp.ok) continue;
+        const json = await resp.json().catch(() => null);
+        const ips = Array.from(
+          new Set(
+            (Array.isArray(json?.Answer) ? json.Answer : [])
+              .filter((a) => Number(a?.type) === 1 && typeof a?.data === "string")
+              .map((a) => a.data.trim())
+              .filter((ip) => net.isIPv4(ip) && !this.isFakeIpAddress(ip))
+          )
+        );
+        if (ips.length > 0) return ips;
+      } catch {}
+    }
+    return [];
+  }
+
+  probeHttpsViaDirectIp(ip, hostname, reqPath = "/health", { timeoutMs = 20000, signal = null } = {}) {
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(signal.reason || new Error("aborted"));
+        return;
+      }
+      let settled = false;
+      const done = (fn, val) => {
+        if (settled) return;
+        settled = true;
+        if (signal) {
+          try {
+            signal.removeEventListener("abort", onAbort);
+          } catch {}
+        }
+        fn(val);
+      };
+      const req = https.request(
+        {
+          host: ip,
+          port: 443,
+          path: reqPath,
+          method: "GET",
+          servername: hostname,
+          headers: { Host: hostname },
+          agent: false,
+          timeout: timeoutMs,
+        },
+        (res) => {
+          res.resume();
+          const status = Number(res.statusCode) || 0;
+          done(resolve, { ok: status >= 200 && status < 300, status });
+        }
+      );
+      const onAbort = () => {
+        req.destroy(signal?.reason || new Error("aborted"));
+      };
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      req.on("timeout", () => {
+        req.destroy(new Error(`direct IP ${ip} HTTPS probe timed out after ${timeoutMs}ms`));
+      });
+      req.on("error", (err) => done(reject, err));
+      req.end();
+    });
+  }
+
   async warmUpTailscaleFunnelPublicEndpoint(gen, origin, child, options = {}) {
     const interactiveGuide = options.interactiveGuide !== false;
     const pollMs = Math.max(10, Number(options.pollIntervalMs) || this.tsfunnelWarmupPollMs || 3000);
@@ -6555,19 +7820,79 @@ class RuntimeManager extends EventEmitter {
       pollMs,
       Number(options.warmupTimeoutMs) || this.tsfunnelWarmupTimeoutMs || 75000
     );
+    const probeTimeoutMs = Math.max(5000, Number(options.probeTimeoutMs) || 20000);
+    const systemProxy =
+      options.systemProxy !== undefined
+        ? options.systemProxy
+        : await detectSystemProxy({ env: process.env }).catch(() => null);
+    const proxyAwareFetch = createProxyAwareFetch({
+      getProxy: async () => systemProxy,
+      timeoutMs: probeTimeoutMs,
+    });
+    let cachedDohIps = [];
     const probeFn =
       typeof options.probeFn === "function"
         ? options.probeFn
         : typeof this.tsfunnelProbeFn === "function"
         ? this.tsfunnelProbeFn
         : async (targetUrl, { signal } = {}) => {
-            const resp = await fetch(targetUrl, {
-              method: "GET",
-              redirect: "manual",
-              signal,
-            });
-            await resp.body?.cancel?.().catch(() => {});
-            return { ok: resp.status >= 200 && resp.status < 300, status: resp.status };
+            const parsed = new URL(targetUrl);
+            const hostname = parsed.hostname;
+            const reqPath = `${parsed.pathname || "/health"}${parsed.search || ""}`;
+
+            // Detect TUN FakeIP (198.18.0.0/15) before attempting default DNS fetch so we bypass hijacked handshakes immediately.
+            let resolvedFakeIp = false;
+            try {
+              const lookedUp = await dns.lookup(hostname, { family: 4 });
+              if (lookedUp?.address && this.isFakeIpAddress(lookedUp.address)) {
+                resolvedFakeIp = true;
+              }
+            } catch {}
+
+            let primaryErr = null;
+            if (!resolvedFakeIp) {
+              try {
+                const resp = await proxyAwareFetch(targetUrl, {
+                  method: "GET",
+                  redirect: "manual",
+                  signal,
+                });
+                await resp.body?.cancel?.().catch(() => {});
+                if (resp.status >= 200 && resp.status < 300) {
+                  return { ok: true, status: resp.status };
+                }
+                primaryErr = new Error(`HTTP ${resp.status}`);
+              } catch (err) {
+                primaryErr = err;
+              }
+            }
+
+            if (cachedDohIps.length === 0) {
+              cachedDohIps = await this.resolvePublicIpv4ViaDoH(hostname, {
+                fetchFn: proxyAwareFetch,
+                timeoutMs: 6000,
+              });
+            }
+            if (cachedDohIps.length > 0) {
+              let lastDohErr = null;
+              for (const ip of cachedDohIps) {
+                try {
+                  const directRes = await this.probeHttpsViaDirectIp(ip, hostname, reqPath, {
+                    timeoutMs: probeTimeoutMs,
+                    signal,
+                  });
+                  if (directRes.ok) {
+                    return directRes;
+                  }
+                  lastDohErr = new Error(`HTTP ${directRes.status}`);
+                } catch (err) {
+                  lastDohErr = err;
+                }
+              }
+              if (lastDohErr) throw lastDohErr;
+            }
+            if (primaryErr) throw primaryErr;
+            throw new Error(`DNS lookup for ${hostname} returned FakeIP and DoH fallback had no public IPv4`);
           };
 
     const waitNextPollOrRecheck = (delayMs) =>
@@ -6612,7 +7937,7 @@ class RuntimeManager extends EventEmitter {
 
       try {
         const res = await probeFn(`${origin}/health`, {
-          signal: AbortSignal.timeout(5000),
+          signal: AbortSignal.timeout(probeTimeoutMs),
           attempt,
         });
         if (res && (res.ok || (Number(res.status) >= 200 && Number(res.status) < 300))) {
@@ -6729,6 +8054,7 @@ class RuntimeManager extends EventEmitter {
     this.phaseDetail = "正在连接 Tailscale 网络";
     this.emitState();
 
+    const systemProxy = await detectSystemProxy({ env: process.env }).catch(() => null);
     const spawned = await new Promise((resolve, reject) => {
       let settled = false;
       let child = null;
@@ -6758,7 +8084,9 @@ class RuntimeManager extends EventEmitter {
         "3s",
       ];
 
-      const tsEnv = buildCleanTunnelEnv();
+      const tsEnv = systemProxy
+        ? buildProxyTunnelEnv(buildCleanTunnelEnv(), systemProxy)
+        : buildCleanTunnelEnv();
       const tsAuthKey = String(this.settings?.tailscaleAuthKey || process.env.TS_AUTHKEY || "").trim();
       if (tsAuthKey) {
         tsEnv.TS_AUTHKEY = tsAuthKey;
@@ -6778,6 +8106,11 @@ class RuntimeManager extends EventEmitter {
 
       const handleEvent = (ev) => {
         if (!ev || typeof ev !== "object" || this.generation !== gen) return;
+        if (ev.event === "cert_ready") {
+          this.writeAppLog("info", `Tailscale Funnel certificate provisioned for ${ev.fqdn || hostname}`);
+          this._wakeTailscaleRecheckWaiters();
+          return;
+        }
         if (ev.event === "auth_url" && ev.url) {
           clearStartupTimer();
           if (!interactiveGuide) {
@@ -6982,6 +8315,10 @@ class RuntimeManager extends EventEmitter {
       const exhaustedTpl = connectCopy?.reconnectExhausted || "自动重连失败 ({max}/{max})";
       this.errorMessage = `${reason}（${exhaustedTpl.replace(/\{max\}/g, String(delays.length))}）`;
       void this.cleanupChildrenOnly();
+      if (!this.disposed && this.settings.connectionMode !== "local") {
+        this.autoRecoverableError = true;
+        this.scheduleErrorRecovery(reason);
+      }
       this.emitState();
       return;
     }
@@ -7037,6 +8374,84 @@ class RuntimeManager extends EventEmitter {
       }
     }, waitMs);
     this.reconnectTimer.unref?.();
+  }
+
+  clearErrorRecovery() {
+    if (this.errorRecoveryTimer) {
+      clearTimeout(this.errorRecoveryTimer);
+      this.errorRecoveryTimer = null;
+    }
+    this.autoRecoverableError = false;
+    this.errorRecoveryAttempt = 0;
+  }
+
+  scheduleErrorRecovery(reason = "") {
+    if (this.disposed || !this.autoRecoverableError || this.settings.connectionMode === "local") {
+      return;
+    }
+    if (this.errorRecoveryTimer) {
+      clearTimeout(this.errorRecoveryTimer);
+      this.errorRecoveryTimer = null;
+    }
+    const baseWaitMs = Math.max(10, Number(this.errorRecoveryIntervalMs) || 180000);
+    const attemptCount = Math.max(0, Number(this.errorRecoveryAttempt || 0));
+    const scaledBaseMs =
+      baseWaitMs >= 10_000
+        ? Math.min(30 * 60 * 1000, baseWaitMs * Math.pow(2, Math.min(attemptCount, 3)))
+        : baseWaitMs;
+    const jitterFactor =
+      this.reconnectJitterRatio > 0 ? 1 + (Math.random() * 2 - 1) * this.reconnectJitterRatio : 1;
+    const waitMs = Math.max(10, Math.round(scaledBaseMs * jitterFactor));
+    const nextAttempt = attemptCount + 1;
+    this.writeAppLog(
+      "warn",
+      `[Watchdog] Scheduling low-frequency auto-recovery #${nextAttempt} (base=${scaledBaseMs}ms, wait=${waitMs}ms): ${reason || this.errorMessage || "tunnel_error"}`
+    );
+    this.errorRecoveryTimer = setTimeout(() => {
+      this.errorRecoveryTimer = null;
+      void this.triggerAutoRecoveryFromError("error_recovery_timer").catch((err) => {
+        this.writeAppLog("warn", `[Watchdog] Low-frequency auto-recovery error: ${err?.message || err}`);
+      });
+    }, waitMs);
+    this.errorRecoveryTimer.unref?.();
+  }
+
+  async triggerAutoRecoveryFromError(trigger = "error_recovery_timer") {
+    if (
+      this.disposed ||
+      this._errorRecoveryInFlight ||
+      !this.autoRecoverableError ||
+      this.phase !== "error" ||
+      this.settings.connectionMode === "local"
+    ) {
+      return { handled: false, phase: this.phase };
+    }
+    if (this.errorRecoveryTimer) {
+      clearTimeout(this.errorRecoveryTimer);
+      this.errorRecoveryTimer = null;
+    }
+    this._errorRecoveryInFlight = true;
+    this.errorRecoveryAttempt = (this.errorRecoveryAttempt || 0) + 1;
+    const attempt = this.errorRecoveryAttempt;
+    this.writeAppLog(
+      "info",
+      `[Watchdog] Auto-recovery attempt #${attempt} (${trigger}); restarting tunnel session`
+    );
+    try {
+      await this.startSession({ _autoRecover: true });
+      const recovered = this.phase === "connected";
+      if (!recovered && !this.disposed && this.autoRecoverableError && this.phase === "error") {
+        this.scheduleErrorRecovery(this.errorMessage || `auto_recovery_${trigger}_failed`);
+      }
+      return { handled: true, phase: this.phase, recovered, attempt };
+    } catch (err) {
+      if (!this.disposed && this.autoRecoverableError && this.phase === "error") {
+        this.scheduleErrorRecovery(err?.message || `auto_recovery_${trigger}_error`);
+      }
+      return { handled: true, phase: this.phase, recovered: false, attempt, error: err?.message || String(err) };
+    } finally {
+      this._errorRecoveryInFlight = false;
+    }
   }
 
   async spawnTunnlGgTunnel(gen, port) {
@@ -7119,11 +8534,19 @@ class RuntimeManager extends EventEmitter {
   }
 
   async spawnCloudflareAuthTunnel(gen, port, options = {}) {
-    const protocol = options.protocol === "http2" ? "http2" : CLOUDFLARE_TUNNEL_PROTOCOL;
+    const proxyMode = options.proxyMode || "direct";
+    const systemProxy =
+      options.systemProxy !== undefined
+        ? options.systemProxy
+        : await this.detectActiveSystemProxy({ targetUrl: "https://api.cloudflare.com" });
+    const useEdgeRelay = Boolean(systemProxy && proxyMode === "edge_relay");
+    const useControlPlaneProxy = Boolean(systemProxy);
+    const protocol = useEdgeRelay || options.protocol === "http2" ? "http2" : CLOUDFLARE_TUNNEL_PROTOCOL;
     const markControlPlaneError = (err) => {
       const wrapped = err instanceof Error ? err : new Error(String(err || "Cloudflare 控制面准备失败"));
       wrapped.cfControlPlaneError = true;
       wrapped.cfEnteredTunnelRun = false;
+      wrapped.cfUsedControlPlaneProxy = useControlPlaneProxy;
       return wrapped;
     };
 
@@ -7152,7 +8575,7 @@ class RuntimeManager extends EventEmitter {
     const cfDir = this.cfConfigDir || path.join(os.homedir(), ".cloudflared");
     const isActiveTunnel = (t) => Boolean(t?.id) && (!t.deleted_at || String(t.deleted_at).startsWith("0001-01-01"));
     const hasLocalCred = (id) => Boolean(id) && this.isValidCloudflareCredentialsFile(path.join(cfDir, `${id}.json`), id);
-    const cfEnv = buildCleanTunnelEnv();
+    const cfEnv = useControlPlaneProxy ? buildProxyTunnelEnv(systemProxy) : buildCleanTunnelEnv();
 
     let tunnelId = "";
     let credFile = "";
@@ -7182,9 +8605,14 @@ class RuntimeManager extends EventEmitter {
           timeout: 12000,
           windowsHide: true,
         });
-        const rawOut = String(stdout || "");
-        const arrIdx = rawOut.indexOf("[");
-        const parsed = arrIdx >= 0 ? JSON.parse(rawOut.slice(arrIdx)) : null;
+        const rawOut = String(stdout || "").trim();
+        let parsed = null;
+        if (rawOut === "null" || /(?:^|\r?\n)null$/.test(rawOut)) {
+          parsed = [];
+        } else {
+          const arrIdx = rawOut.indexOf("[");
+          parsed = arrIdx >= 0 ? JSON.parse(rawOut.slice(arrIdx)) : null;
+        }
         if (!Array.isArray(parsed)) {
           throw new Error("Cloudflare tunnel list 返回格式无效");
         }
@@ -7331,6 +8759,28 @@ class RuntimeManager extends EventEmitter {
     const registerTimeoutMs =
       Number(options.registerTimeoutMs) > 0 ? Number(options.registerTimeoutMs) : defaultRegisterTimeoutMs;
 
+    let edgeRelay = null;
+    if (useEdgeRelay) {
+      edgeRelay = await this.createEdgeRelayFn(systemProxy, {
+        onError: (err, target) => {
+          this.writeAppLog(
+            "warn",
+            `Cloudflare edge proxy relay error (${target?.host || "edge"}:${target?.port || 7844}): ${err?.message || err}`
+          );
+        },
+      });
+      if (this.generation !== gen) {
+        await edgeRelay.close?.().catch(() => {});
+        return "";
+      }
+    }
+    const edgeArgs = [];
+    if (edgeRelay?.edges?.length) {
+      for (const edgeAddr of edgeRelay.edges) {
+        edgeArgs.push("--edge", edgeAddr);
+      }
+    }
+
     const runTunnelProcess = () =>
       new Promise((resolve, reject) => {
         let settled = false;
@@ -7352,7 +8802,18 @@ class RuntimeManager extends EventEmitter {
 
         child = spawn(
           cfBin,
-          ["tunnel", "--config", cfgPath, "--protocol", protocol, "--no-autoupdate", "--metrics", `127.0.0.1:${metricsPort}`, "run"],
+          [
+            "tunnel",
+            "--config",
+            cfgPath,
+            "--protocol",
+            protocol,
+            ...edgeArgs,
+            "--no-autoupdate",
+            "--metrics",
+            `127.0.0.1:${metricsPort}`,
+            "run",
+          ],
           {
             cwd: this.dataDir,
             env: cfEnv,
@@ -7361,6 +8822,8 @@ class RuntimeManager extends EventEmitter {
           }
         );
         child._cfProtocol = protocol;
+        child._cfProxyMode = useEdgeRelay ? "edge_relay" : useControlPlaneProxy ? "control_plane" : "direct";
+        child._cfEdgeRelay = edgeRelay;
         child._cfQuicFailure = false;
         child._cfEnteredTunnelRun = true;
         child._cfMetricsCandidateOrigin = `http://127.0.0.1:${metricsPort}`;
@@ -7407,6 +8870,11 @@ class RuntimeManager extends EventEmitter {
         });
 
         child.once("error", (err) => {
+          if (child?._cfEdgeRelay) {
+            const relay = child._cfEdgeRelay;
+            child._cfEdgeRelay = null;
+            void relay.close?.().catch(() => {});
+          }
           if (!settled) {
             settled = true;
             clearTimeout(timer);
@@ -7547,7 +9015,11 @@ class RuntimeManager extends EventEmitter {
   }
 
   async spawnQuickTunnelAndWaitOrigin(gen, port, options = {}) {
-    const protocol = options.protocol === "http2" ? "http2" : CLOUDFLARE_TUNNEL_PROTOCOL;
+    const proxyMode = options.proxyMode || "direct";
+    const systemProxy = options.systemProxy || null;
+    const useProxyEnv = Boolean(systemProxy && (proxyMode === "control_plane" || proxyMode === "edge_relay"));
+    const useEdgeRelay = Boolean(systemProxy && proxyMode === "edge_relay");
+    const protocol = useEdgeRelay || options.protocol === "http2" ? "http2" : CLOUDFLARE_TUNNEL_PROTOCOL;
     const cfBin = this.resolveCloudflaredBinary();
     const localUrl = `http://127.0.0.1:${port}`;
     let metricsPort = 0;
@@ -7560,6 +9032,29 @@ class RuntimeManager extends EventEmitter {
       throw wrapped;
     }
     if (this.generation !== gen) return "";
+
+    let edgeRelay = null;
+    if (useEdgeRelay) {
+      edgeRelay = await this.createEdgeRelayFn(systemProxy, {
+        onError: (err, target) => {
+          this.writeAppLog(
+            "warn",
+            `Cloudflare quick edge proxy relay error (${target?.host || "edge"}:${target?.port || 7844}): ${err?.message || err}`
+          );
+        },
+      });
+      if (this.generation !== gen) {
+        await edgeRelay.close?.().catch(() => {});
+        return "";
+      }
+    }
+    const edgeArgs = [];
+    if (edgeRelay?.edges?.length) {
+      for (const edgeAddr of edgeRelay.edges) {
+        edgeArgs.push("--edge", edgeAddr);
+      }
+    }
+    const cfEnv = useProxyEnv ? buildProxyTunnelEnv(systemProxy) : buildCleanTunnelEnv();
 
     const defaultRegisterTimeoutMs =
       protocol === "auto"
@@ -7588,15 +9083,27 @@ class RuntimeManager extends EventEmitter {
 
       child = spawn(
         cfBin,
-        ["tunnel", "--url", localUrl, "--protocol", protocol, "--no-autoupdate", "--metrics", `127.0.0.1:${metricsPort}`],
+        [
+          "tunnel",
+          "--url",
+          localUrl,
+          "--protocol",
+          protocol,
+          ...edgeArgs,
+          "--no-autoupdate",
+          "--metrics",
+          `127.0.0.1:${metricsPort}`,
+        ],
         {
           cwd: this.dataDir,
-          env: buildCleanTunnelEnv(),
+          env: cfEnv,
           stdio: ["ignore", "pipe", "pipe"],
           windowsHide: true,
         }
       );
       child._cfProtocol = protocol;
+      child._cfProxyMode = useEdgeRelay ? "edge_relay" : useProxyEnv ? "control_plane" : "direct";
+      child._cfEdgeRelay = edgeRelay;
       child._cfQuicFailure = false;
       child._cfEnteredTunnelRun = true;
       child._cfMetricsCandidateOrigin = `http://127.0.0.1:${metricsPort}`;
@@ -7627,6 +9134,11 @@ class RuntimeManager extends EventEmitter {
       });
 
       child.once("error", (err) => {
+        if (child?._cfEdgeRelay) {
+          const relay = child._cfEdgeRelay;
+          child._cfEdgeRelay = null;
+          void relay.close?.().catch(() => {});
+        }
         if (!settled) {
           settled = true;
           clearTimeout(timer);
@@ -7806,7 +9318,7 @@ class RuntimeManager extends EventEmitter {
     const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 
     try {
-      const res = await fetch(`${cleanOrigin}/health`, {
+      const res = await this.fetchPublicUrl(`${cleanOrigin}/health`, {
         method: "GET",
         headers: {
           accept: "application/json",
@@ -8186,6 +9698,11 @@ class RuntimeManager extends EventEmitter {
       const checkRes = await this.triggerTunnelHealthCheck(trigger);
       return { handled: true, phase: this.phase, checkRes };
     }
+    if (this.phase === "error" && this.autoRecoverableError) {
+      this.writeAppLog("info", `[Watchdog] System ${trigger} detected recoverable error state; retrying session start immediately`);
+      const recoveryRes = await this.triggerAutoRecoveryFromError(trigger);
+      return { handled: true, phase: this.phase, recoveredFromError: true, recoveryRes };
+    }
     if (trigger === "power_resume" && this.phase === "connecting" && this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -8266,7 +9783,7 @@ class RuntimeManager extends EventEmitter {
         const transport = new transportMod.StreamableHTTPClientTransport(urlObj, {
           requestInit: { headers: { "x-secret-key": secret } },
           fetch: (input, init) =>
-            fetch(input, {
+            this.fetchPublicUrl(input, {
               ...init,
               signal: AbortSignal.any([
                 ...(init?.signal ? [init.signal] : []),
@@ -8351,20 +9868,52 @@ class RuntimeManager extends EventEmitter {
     }
   }
 
+  schedulePersistToolCalls({ immediate = false } = {}) {
+    if (immediate) {
+      if (this._toolCallsFlushTimer) {
+        clearTimeout(this._toolCallsFlushTimer);
+        this._toolCallsFlushTimer = null;
+      }
+      if (this._toolCallsDirty) {
+        this._toolCallsDirty = false;
+        try {
+          this.writeSettingsAtomic(this.settings);
+        } catch {}
+      }
+      return;
+    }
+    this._toolCallsDirty = true;
+    if (this._toolCallsFlushTimer) return;
+    this._toolCallsFlushTimer = setTimeout(() => {
+      this._toolCallsFlushTimer = null;
+      if (!this._toolCallsDirty) return;
+      this._toolCallsDirty = false;
+      try {
+        this.writeSettingsAtomic(this.settings);
+      } catch {}
+    }, 30_000);
+    this._toolCallsFlushTimer.unref?.();
+  }
+
   ensureBackendSse(port, secret) {
     this.stopBackendSse();
     if (!port || !secret || this.disposed) return;
+    this.ensurePeerUiSse(port, secret);
 
     const scheduleReconnect = () => {
       if (this.disposed || this.backendHotSwapping) return;
       if (this.sessionPort !== port || this.sessionSecret !== secret || !this.backendChild) return;
       clearTimeout(this.sseReconnectTimer);
+      const attempt = Math.min(Number(this._sseReconnectAttempts || 0), 5);
+      this._sseReconnectAttempts = attempt + 1;
+      const baseMs = Math.min(15_000, 1000 * Math.pow(2, attempt));
+      const delayMs = Math.round(baseMs * (0.85 + Math.random() * 0.3));
       this.sseReconnectTimer = setTimeout(() => {
         this.sseReconnectTimer = null;
         if (!this.disposed && !this.backendHotSwapping && this.sessionPort === port && this.backendChild) {
           this.ensureBackendSse(port, secret);
         }
-      }, 1500);
+      }, delayMs);
       this.sseReconnectTimer.unref?.();
     };
 
@@ -8394,6 +9943,7 @@ class RuntimeManager extends EventEmitter {
           }
           return;
         }
+        this._sseReconnectAttempts = 0;
         this.sseResponse = res;
         const rl = readline.createInterface({ input: res });
         this.sseReadline = rl;
@@ -8408,14 +9958,11 @@ class RuntimeManager extends EventEmitter {
               const prevShow = this.getCommunityPromptState().shouldShow;
               const nextCalls = (Number(this.settings.totalToolCalls) || 0) + 1;
               this.settings.totalToolCalls = nextCalls;
-              if (
-                nextCalls <= 5 ||
-                COMMUNITY_PROMPT_MILESTONES.includes(nextCalls) ||
-                nextCalls % 5 === 0
-              ) {
-                try {
-                  this.writeSettingsAtomic(this.settings);
-                } catch {}
+              if (COMMUNITY_PROMPT_MILESTONES.includes(nextCalls)) {
+                this._toolCallsDirty = true;
+                this.schedulePersistToolCalls({ immediate: true });
+              } else {
+                this.schedulePersistToolCalls({ immediate: false });
               }
               this.emit("audit-event", event);
               if (!prevShow && this.getCommunityPromptState().shouldShow) {
@@ -8444,6 +9991,7 @@ class RuntimeManager extends EventEmitter {
   }
 
   stopBackendSse() {
+    this.stopPeerUiSse();
     clearTimeout(this.sseReconnectTimer);
     this.sseReconnectTimer = null;
     const rl = this.sseReadline;
@@ -8463,6 +10011,537 @@ class RuntimeManager extends EventEmitter {
     } catch {}
   }
 
+  ensurePeerUiSse(port, secret) {
+    this.stopPeerUiSse();
+    if (!port || !secret || this.disposed) return;
+
+    const scheduleReconnect = () => {
+      if (this.disposed || this.backendHotSwapping) return;
+      if (this.sessionPort !== port || this.sessionSecret !== secret || !this.backendChild) return;
+      clearTimeout(this.peerSseReconnectTimer);
+      const attempt = Math.min(Number(this._peerSseReconnectAttempts || 0), 5);
+      this._peerSseReconnectAttempts = attempt + 1;
+      const baseMs = Math.min(15_000, 1000 * Math.pow(2, attempt));
+      const delayMs = Math.round(baseMs * (0.85 + Math.random() * 0.3));
+      this.peerSseReconnectTimer = setTimeout(() => {
+        this.peerSseReconnectTimer = null;
+        if (!this.disposed && !this.backendHotSwapping && this.sessionPort === port && this.backendChild) {
+          this.ensurePeerUiSse(port, secret);
+        }
+      }, delayMs);
+      this.peerSseReconnectTimer.unref?.();
+    };
+
+    const clientId = `desktop-peers-${process.pid}`;
+    const req = http.request(
+      {
+        hostname: "127.0.0.1",
+        port,
+        path: `/api/ui/stream?clientId=${encodeURIComponent(clientId)}`,
+        method: "GET",
+        headers: {
+          "x-secret-key": secret,
+          accept: "text/event-stream",
+        },
+      },
+      (res) => {
+        res.on("error", () => {
+          if (this.peerSseRequest === req) {
+            this.stopPeerUiSse();
+            scheduleReconnect();
+          }
+        });
+        if (res.statusCode !== 200) {
+          res.resume();
+          if (this.peerSseRequest === req) {
+            this.stopPeerUiSse();
+            scheduleReconnect();
+          }
+          return;
+        }
+        this._peerSseReconnectAttempts = 0;
+        this.peerSseResponse = res;
+        void this.refreshRoomMeshSummary().catch(() => {});
+        const rl = readline.createInterface({ input: res });
+        this.peerSseReadline = rl;
+        rl.on("error", () => {});
+        rl.on("line", (line) => {
+          if (!line.startsWith("data:")) return;
+          const raw = line.slice(5).trim();
+          if (!raw) return;
+          try {
+            const event = JSON.parse(raw);
+            if (typeof event?.type === "string" && event.type.startsWith("peer_")) {
+              this.emit("peer-event", event);
+            } else if (
+              typeof event?.type === "string" &&
+              (event.type === "question_created" ||
+                event.type === "question_answered" ||
+                event.type.startsWith("room_") ||
+                event.type === "bot_templates_updated" ||
+                event.type === "global_policy_updated")
+            ) {
+              if (event.pendingCount !== undefined) {
+                this.pendingQuestionCount = Number(event.pendingCount || 0);
+              }
+              this.emit("question-event", event);
+              this.emitState();
+            }
+          } catch {}
+        });
+        res.on("close", () => {
+          if (this.peerSseRequest === req) {
+            this.stopPeerUiSse();
+            scheduleReconnect();
+          }
+        });
+      }
+    );
+
+    this.peerSseRequest = req;
+    req.on("error", () => {
+      if (this.peerSseRequest === req) {
+        this.stopPeerUiSse();
+        scheduleReconnect();
+      }
+    });
+    req.end();
+  }
+
+  stopPeerUiSse() {
+    clearTimeout(this.peerSseReconnectTimer);
+    this.peerSseReconnectTimer = null;
+    const rl = this.peerSseReadline;
+    const res = this.peerSseResponse;
+    const req = this.peerSseRequest;
+    this.peerSseReadline = null;
+    this.peerSseResponse = null;
+    this.peerSseRequest = null;
+    try {
+      rl?.close();
+    } catch {}
+    try {
+      res?.destroy();
+    } catch {}
+    try {
+      req?.destroy();
+    } catch {}
+  }
+
+  _hasLivePeerBackend() {
+    return Boolean(this.sessionPort > 0 && this.sessionSecret && this.backendChild && !this.disposed);
+  }
+
+  async _requestPeerBackend(method, apiPath, body = null, timeoutMs = 8000) {
+    if (!this._hasLivePeerBackend()) {
+      throw new Error("Local backend session is not active.");
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    timer.unref?.();
+    try {
+      const headers = {
+        "x-secret-key": this.sessionSecret,
+        accept: "application/json",
+      };
+      const init = {
+        method,
+        headers,
+        signal: controller.signal,
+      };
+      if (body !== null && body !== undefined && method !== "GET" && method !== "HEAD") {
+        headers["content-type"] = "application/json";
+        init.body = JSON.stringify(body);
+      }
+      const res = await fetch(`http://127.0.0.1:${this.sessionPort}${apiPath}`, init);
+      const data = await res.json().catch(() => ({ ok: res.ok }));
+      if (!data || typeof data !== "object") {
+        return { ok: res.ok };
+      }
+      return data.ok === undefined ? { ok: res.ok, ...data } : data;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async refreshRoomMeshSummary() {
+    if (!this._hasLivePeerBackend()) return;
+    try {
+      const [qRes, rRes] = await Promise.all([
+        this._requestPeerBackend("GET", "/api/ui/questions?status=pending&limit=20").catch(() => null),
+        this._requestPeerBackend("GET", "/api/ui/rooms").catch(() => null),
+      ]);
+      const nextQ = Number(qRes?.pendingCount ?? (Array.isArray(qRes?.questions) ? qRes.questions.length : 0));
+      const nextR = Array.isArray(rRes?.rooms) ? rRes.rooms.length : 0;
+      if (nextQ !== Number(this.pendingQuestionCount || 0) || nextR !== Number(this.roomCount || 0)) {
+        this.pendingQuestionCount = nextQ;
+        this.roomCount = nextR;
+        this.emitState();
+      }
+    } catch {}
+  }
+
+  async listPendingQuestions() {
+    if (!this._hasLivePeerBackend()) return { ok: true, questions: [], pendingCount: 0, offline: true };
+    const res = await this._requestPeerBackend("GET", "/api/ui/questions?limit=50");
+    if (res?.pendingCount !== undefined) {
+      this.pendingQuestionCount = Number(res.pendingCount || 0);
+      this.emitState();
+    }
+    return res;
+  }
+
+  async answerPendingQuestion(questionId, body = {}) {
+    const res = await this._requestPeerBackend(
+      "POST",
+      `/api/ui/questions/${encodeURIComponent(String(questionId || ""))}/answer`,
+      body
+    );
+    if (res?.pendingCount !== undefined) {
+      this.pendingQuestionCount = Number(res.pendingCount || 0);
+      this.emitState();
+    }
+    return res;
+  }
+
+  async dismissPendingQuestion(questionId) {
+    const res = await this._requestPeerBackend(
+      "POST",
+      `/api/ui/questions/${encodeURIComponent(String(questionId || ""))}/dismiss`,
+      {}
+    );
+    if (res?.pendingCount !== undefined) {
+      this.pendingQuestionCount = Number(res.pendingCount || 0);
+      this.emitState();
+    }
+    return res;
+  }
+
+  async listBotTemplates() {
+    if (!this._hasLivePeerBackend()) return { ok: true, templates: [], offline: true };
+    return await this._requestPeerBackend("GET", "/api/ui/bot-templates");
+  }
+
+  async upsertBotTemplate(body = {}) {
+    return await this._requestPeerBackend("POST", "/api/ui/bot-templates", body);
+  }
+
+  async deleteBotTemplate(id) {
+    return await this._requestPeerBackend("DELETE", `/api/ui/bot-templates/${encodeURIComponent(String(id || ""))}`);
+  }
+
+  async getGlobalPolicy() {
+    if (!this._hasLivePeerBackend()) return { ok: true, policy: null, offline: true };
+    return await this._requestPeerBackend("GET", "/api/ui/policy");
+  }
+
+  async saveGlobalPolicy(body = {}) {
+    return await this._requestPeerBackend("PUT", "/api/ui/policy", body);
+  }
+
+  _isCurrentTunnelTemporary() {
+    const connMode = String(this.settings?.connectionMode || "tunnel").trim().toLowerCase();
+    if (connMode === "local" || this.sessionForcedLocal) return false;
+    const prov = String(this.activeProvider || this.settings?.tunnelProvider || "auto").trim().toLowerCase();
+    return prov === "auto" || prov === "cloudflare_quick" || prov === "tunnl" || prov === "localhost_run" || !prov;
+  }
+
+  _buildIdlePeerConfigShim() {
+    const prov = String(this.activeProvider || this.settings?.tunnelProvider || "cloudflare_quick").trim().toLowerCase();
+    const connMode = String(this.settings?.connectionMode || "tunnel").trim().toLowerCase();
+    const isQuick = this._isCurrentTunnelTemporary();
+    return {
+      state: {
+        artifactDir: this.artifactDir,
+        port: 0,
+        connectionMode: connMode,
+        publicMcpUrl: "",
+        tunnelMode: prov === "auto" ? "cloudflare_quick" : prov,
+        quickTunnel: isQuick,
+        deviceName: String(this.settings?.deviceName || "").trim(),
+      },
+    };
+  }
+
+  async _ensureIdlePeerServices() {
+    if (this.disposed) return null;
+    if (this._idlePeerServicesPromise) {
+      return this._idlePeerServicesPromise;
+    }
+    this._idlePeerServicesPromise = (async () => {
+      const storeFile = path.join(this.rootDir, "src", "peers", "store.js");
+      const discoveryFile = path.join(this.rootDir, "src", "peers", "lan-discovery.js");
+      if (!fs.existsSync(storeFile)) {
+        return null;
+      }
+      const storeMod = await import(pathToFileURL(storeFile).href);
+      const discoveryMod = fs.existsSync(discoveryFile) ? await import(pathToFileURL(discoveryFile).href) : null;
+      const idleConfig = this._buildIdlePeerConfigShim();
+      const peerStore = storeMod.createPeerStore({ config: idleConfig, artifactDir: this.artifactDir });
+      const lanDiscovery = discoveryMod?.createLanDiscovery
+        ? discoveryMod.createLanDiscovery({
+            config: idleConfig,
+            peerStore,
+            onEvent: (ev) => {
+              if (ev && typeof ev.type === "string") {
+                this.emit("peer-event", ev);
+              }
+            },
+          })
+        : null;
+      this._idlePeerServices = { peerStore, lanDiscovery, idleConfig };
+      return this._idlePeerServices;
+    })();
+    try {
+      return await this._idlePeerServicesPromise;
+    } catch {
+      this._idlePeerServicesPromise = null;
+      return null;
+    }
+  }
+
+  async _disposeIdlePeerServices() {
+    const pending = this._idlePeerServicesPromise;
+    this._idlePeerServicesPromise = null;
+    const svc = this._idlePeerServices || (pending ? await pending.catch(() => null) : null);
+    this._idlePeerServices = null;
+    try {
+      svc?.lanDiscovery?.close?.();
+    } catch {}
+  }
+
+  _buildEmptyPeersPayload() {
+    const isTemporaryTunnel = this._isCurrentTunnelTemporary();
+    const connMode = String(this.settings?.connectionMode || "tunnel").trim().toLowerCase();
+    const tunnelKind = connMode === "local" || this.sessionForcedLocal ? "local" : isTemporaryTunnel ? "temporary" : "fixed";
+    return {
+      ok: true,
+      self: {
+        deviceId: "",
+        displayName: String(this.settings?.deviceName || os.hostname() || "LocalMCP").trim(),
+        platform: process.platform,
+        isTemporaryTunnel,
+        tunnelKind,
+      },
+      isTemporaryTunnel,
+      tunnelKind,
+      peers: [],
+      discovery: { active: false, nearby: [], pendingRequests: [] },
+    };
+  }
+
+  async getPeersState() {
+    if (this._hasLivePeerBackend()) {
+      try {
+        return await this._requestPeerBackend("GET", "/api/peers");
+      } catch {}
+    }
+    const svc = await this._ensureIdlePeerServices();
+    if (!svc) {
+      return this._buildEmptyPeersPayload();
+    }
+    const prov = String(this.activeProvider || this.settings?.tunnelProvider || "cloudflare_quick").trim().toLowerCase();
+    const isTemporaryTunnel = this._isCurrentTunnelTemporary();
+    svc.idleConfig.state.tunnelMode = prov === "auto" ? "cloudflare_quick" : prov;
+    svc.idleConfig.state.quickTunnel = isTemporaryTunnel;
+    svc.idleConfig.state.connectionMode = String(this.settings?.connectionMode || "tunnel").trim().toLowerCase();
+    svc.idleConfig.state.deviceName = String(this.settings?.deviceName || "").trim();
+    const self = svc.peerStore.getSelfInfo();
+    const nearby = svc.lanDiscovery?.getNearbyPeers?.() || [];
+    const presenceMap = new Map(nearby.map((item) => [item.deviceId, { online: true, directLan: true }]));
+    const peers = svc.peerStore.listPeers({ sanitize: true, presenceMap });
+    const discovery = svc.lanDiscovery?.getStatus?.() || { active: false, nearby: [], pendingRequests: [] };
+    return {
+      ok: true,
+      self,
+      isTemporaryTunnel: Boolean(self.isTemporaryTunnel),
+      tunnelKind: self.tunnelKind || "local",
+      peers,
+      discovery,
+    };
+  }
+
+  async createPeerInvite(payload = {}) {
+    if (this._hasLivePeerBackend()) {
+      return await this._requestPeerBackend("POST", "/api/peers/invite", payload);
+    }
+    const svc = await this._ensureIdlePeerServices();
+    if (!svc) return { ok: false, error: "Peer pairing service unavailable." };
+    const invite = svc.peerStore.createPairingInvite({
+      ttlMs: payload.ttlMs,
+      permission: payload.permission,
+    });
+    return { ok: true, ...invite };
+  }
+
+  async joinPeerUri(payload = {}) {
+    const rawUri = String(payload?.uri || payload?.code || payload?.input || "").trim();
+    if (!rawUri) return { ok: false, error: "Missing pairing link or code." };
+    if (this._hasLivePeerBackend()) {
+      return await this._requestPeerBackend("POST", "/api/peers/join", { ...payload, uri: rawUri });
+    }
+    const svc = await this._ensureIdlePeerServices();
+    if (!svc) return { ok: false, error: "Peer service requires an active connection." };
+    const parsed = svc.peerStore.parsePairingInput(rawUri);
+    const self = svc.peerStore.getSelfInfo();
+    if (parsed.hubId && parsed.hubId === self.hubId) {
+      return { ok: false, error: "Cannot pair a device with itself." };
+    }
+    const candidateOrigins = [];
+    for (const addr of parsed?.endpoints?.lanAddresses || []) {
+      const origin = /^https?:\/\//i.test(addr) ? addr : `http://${addr}`;
+      candidateOrigins.push(origin.replace(/\/+$/, ""));
+    }
+    const pub = parsed?.endpoints?.publicHttpUrl || "";
+    if (pub) candidateOrigins.push(pub.replace(/\/+$/, ""));
+    if (candidateOrigins.length === 0) {
+      return { ok: false, error: "Start LocalMCP connection or use full pairing URI." };
+    }
+    const inboundTokenForRemote = `lmcp_pt_${crypto.randomBytes(24).toString("base64url")}`;
+    let remoteResp = null;
+    let lastError = "Failed to reach peer device.";
+    for (const origin of candidateOrigins) {
+      try {
+        const resRemote = await fetch(`${origin}/api/peers/accept-invite`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            token: parsed.token || parsed.shortCode,
+            deviceId: self.hubId,
+            alias: self.displayName,
+            name: self.displayName,
+            hostname: self.hostname,
+            platform: self.platform,
+            role: "peer",
+            endpoints: self.endpoints,
+            outboundTokenForHub: inboundTokenForRemote,
+          }),
+          redirect: "error",
+          signal: AbortSignal.timeout(4000),
+        });
+        const data = await resRemote.json().catch(() => null);
+        if (resRemote.ok && data?.ok && data?.peerToken && data?.hub?.hubId) {
+          remoteResp = data;
+          break;
+        }
+        lastError = data?.error || `HTTP ${resRemote.status}`;
+      } catch (err) {
+        lastError = err?.message || "Connection failed";
+      }
+    }
+    if (!remoteResp) {
+      return { ok: false, error: lastError };
+    }
+    const savedPeer = svc.peerStore.upsertPeer({
+      deviceId: remoteResp.hub.hubId,
+      alias: payload.alias || remoteResp.hub.displayName || parsed.name || remoteResp.hub.hubId,
+      hostname: remoteResp.hub.hostname || "",
+      platform: remoteResp.hub.platform || parsed.platform || "linux",
+      role: "peer",
+      permission: payload.permission === "readonly" ? "readonly" : "full",
+      peerToken: inboundTokenForRemote,
+      outboundToken: remoteResp.peerToken,
+      endpoints: remoteResp.hub.endpoints || parsed.endpoints || {},
+    });
+    this.emit("peer-event", { type: "peer_paired", peer: savedPeer, time: new Date().toISOString() });
+    return {
+      ok: true,
+      peer: savedPeer,
+      remotePermission: remoteResp.permission || "full",
+      isTemporaryTunnel: Boolean(parsed.isTemporaryTunnel),
+    };
+  }
+
+  async leasePeerDiscovery(payload = {}) {
+    if (this._hasLivePeerBackend()) {
+      return await this._requestPeerBackend("POST", "/api/peers/discovery/lease", payload);
+    }
+    const svc = await this._ensureIdlePeerServices();
+    if (!svc?.lanDiscovery) {
+      return { ok: true, active: false, nearby: [], pendingRequests: [] };
+    }
+    const status = await svc.lanDiscovery.lease(payload);
+    return { ok: true, ...status };
+  }
+
+  async stopPeerDiscovery() {
+    if (this._hasLivePeerBackend()) {
+      try {
+        return await this._requestPeerBackend("POST", "/api/peers/discovery/stop", {});
+      } catch {}
+    }
+    const svc = this._idlePeerServices;
+    if (!svc?.lanDiscovery) {
+      return { ok: true, active: false, nearby: [], pendingRequests: [] };
+    }
+    const status = svc.lanDiscovery.stop({ sendBye: true, clearNearby: true });
+    return { ok: true, ...status };
+  }
+
+  async requestLanPair(payload = {}) {
+    if (this._hasLivePeerBackend()) {
+      return await this._requestPeerBackend("POST", "/api/peers/lan-request", payload);
+    }
+    const svc = await this._ensureIdlePeerServices();
+    if (!svc?.lanDiscovery) return { ok: false, error: "LAN discovery unavailable." };
+    const result = await svc.lanDiscovery.requestPairing(payload);
+    return { ok: true, ...result };
+  }
+
+  async approveLanPair(payload = {}) {
+    if (this._hasLivePeerBackend()) {
+      return await this._requestPeerBackend("POST", "/api/peers/lan-approve", payload);
+    }
+    const svc = await this._ensureIdlePeerServices();
+    if (!svc?.lanDiscovery) return { ok: false, error: "LAN discovery unavailable." };
+    const result = await svc.lanDiscovery.approvePairing(payload);
+    if (result?.approved && result?.peer) {
+      this.emit("peer-event", { type: "peer_paired", peer: result.peer, time: new Date().toISOString() });
+    }
+    return { ok: true, ...result };
+  }
+
+  async updatePeer(payload = {}) {
+    const deviceId = String(payload?.deviceId || "").trim();
+    if (!deviceId) return { ok: false, error: "Missing deviceId." };
+    if (this._hasLivePeerBackend()) {
+      return await this._requestPeerBackend("PATCH", `/api/peers/${encodeURIComponent(deviceId)}`, payload);
+    }
+    const svc = await this._ensureIdlePeerServices();
+    if (!svc?.peerStore) return { ok: false, error: "Peer store unavailable." };
+    const updated = svc.peerStore.updatePeer(deviceId, {
+      ...(payload.alias !== undefined ? { alias: payload.alias } : {}),
+      ...(payload.name !== undefined ? { name: payload.name } : {}),
+      ...(payload.permission !== undefined ? { permission: payload.permission } : {}),
+    });
+    if (!updated) return { ok: false, error: "Peer device not found." };
+    this.emit("peer-event", { type: "peer_updated", peer: updated, time: new Date().toISOString() });
+    return { ok: true, peer: updated };
+  }
+
+  async removePeer(payload = {}) {
+    const deviceId = String(payload?.deviceId || "").trim();
+    if (!deviceId) return { ok: false, error: "Missing deviceId." };
+    if (this._hasLivePeerBackend()) {
+      return await this._requestPeerBackend("DELETE", `/api/peers/${encodeURIComponent(deviceId)}`);
+    }
+    const svc = await this._ensureIdlePeerServices();
+    if (!svc?.peerStore) return { ok: false, error: "Peer store unavailable." };
+    const removed = svc.peerStore.removePeer(deviceId);
+    if (!removed) return { ok: false, error: "Peer device not found." };
+    this.emit("peer-event", { type: "peer_revoked", deviceId, time: new Date().toISOString() });
+    return { ok: true, deleted: true, deviceId };
+  }
+
+  async pingPeer(payload = {}) {
+    const deviceId = String(payload?.deviceId || "").trim();
+    if (!deviceId) return { ok: false, error: "Missing deviceId." };
+    if (this._hasLivePeerBackend()) {
+      return await this._requestPeerBackend("POST", `/api/peers/${encodeURIComponent(deviceId)}/ping`, {});
+    }
+    return { ok: false, connected: false, error: "Peer transport requires an active connection." };
+  }
+
   async notifyActiveBackendReload() {
     if (this.phase !== "connected" || !this.sessionPort || !this.sessionSecret) {
       return false;
@@ -8478,6 +10557,86 @@ class RuntimeManager extends EventEmitter {
     } catch {
       return false;
     }
+  }
+
+  getSharesDirPath() {
+    return path.join(this.dataDir, ".mcp-artifacts", "shares");
+  }
+
+  async getPublicShareStats() {
+    if (this.phase === "connected" && this.sessionPort && this.sessionSecret) {
+      try {
+        const res = await fetch(`http://127.0.0.1:${this.sessionPort}/__local_admin/shares`, {
+          headers: { "x-secret-key": this.sessionSecret },
+          signal: AbortSignal.timeout(2500),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data && data.ok) {
+            return {
+              ok: true,
+              enabled: this.settings.allowPublicShare !== false,
+              activeCount: Number(data.activeCount || 0),
+              totalBlobBytes: Number(data.totalBlobBytes || 0),
+            };
+          }
+        }
+      } catch {}
+    }
+    const idxPath = path.join(this.getSharesDirPath(), "index.json");
+    let activeCount = 0;
+    let totalBlobBytes = 0;
+    if (fs.existsSync(idxPath)) {
+      try {
+        const idx = JSON.parse(fs.readFileSync(idxPath, "utf8"));
+        const nowMs = Date.now();
+        for (const rec of Object.values(idx?.shares || {})) {
+          if (!rec) continue;
+          if (rec.expiresAt && Date.parse(rec.expiresAt) <= nowMs) continue;
+          activeCount += 1;
+          totalBlobBytes += Number(rec.snapshotArtifactBytes || 0);
+        }
+      } catch {}
+    }
+    return {
+      ok: true,
+      enabled: this.settings.allowPublicShare !== false,
+      activeCount,
+      totalBlobBytes,
+    };
+  }
+
+  async revokeAllPublicShares() {
+    if (this.phase === "connected" && this.sessionPort && this.sessionSecret) {
+      try {
+        const res = await fetch(`http://127.0.0.1:${this.sessionPort}/__local_admin/shares/revoke-all`, {
+          method: "POST",
+          headers: { "x-secret-key": this.sessionSecret },
+          signal: AbortSignal.timeout(3000),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data && data.ok) {
+            return { ok: true, revokedCount: Number(data.revokedCount || 0) };
+          }
+        }
+      } catch {}
+    }
+    const sharesDir = this.getSharesDirPath();
+    let revokedCount = 0;
+    const idxPath = path.join(sharesDir, "index.json");
+    if (fs.existsSync(idxPath)) {
+      try {
+        const idx = JSON.parse(fs.readFileSync(idxPath, "utf8"));
+        revokedCount = Object.keys(idx?.shares || {}).length;
+      } catch {}
+    }
+    if (fs.existsSync(sharesDir)) {
+      try {
+        fs.rmSync(sharesDir, { recursive: true, force: true });
+      } catch {}
+    }
+    return { ok: true, revokedCount };
   }
 
   async updatePermission(key, enabled) {
@@ -8623,10 +10782,17 @@ class RuntimeManager extends EventEmitter {
     const on = Boolean(enabled);
     const { autoSyncMesh, cleanupOwnedMeshEverywhere } = await this.importAppModule("src", "core", "mesh.js");
     const { createDefaultProviders } = await this.importAppModule("src", "agents", "providers.js");
+    const { withExecutableLookupCache } = await this.importAppModule("src", "agents", "availability.js");
     const locale = this.settings.language || "auto";
     if (on) {
-      const agents = Array.from(createDefaultProviders().values(), (provider) => provider.probe());
-      const detectedEngines = new Set(agents.filter((a) => a.installed || a.running).map((a) => a.engine));
+      const cachedProbes = this._agentProbeCache.get(homedir);
+      const detectedEngines =
+        cachedProbes && Date.now() - cachedProbes.at < 30_000
+          ? cachedProbes.detectedEngines
+          : withExecutableLookupCache(() => {
+              const agents = Array.from(createDefaultProviders().values(), (provider) => provider.probe());
+              return new Set(agents.filter((a) => a.installed || a.running).map((a) => a.engine));
+            });
       const res = autoSyncMesh(this.settings.primarySkillDir, homedir, detectedEngines, locale, {
         version: this.appVersion,
         localPort: this.sessionPort || this.settings.preferredLocalPort || 0,
@@ -8639,9 +10805,12 @@ class RuntimeManager extends EventEmitter {
       cleanupOwnedMeshEverywhere(this.settings.meshDir || this.settings.primarySkillDir, homedir);
       this.saveSettings({ autoInjectMesh: false, meshDir: "" });
     }
+    const { invalidateDiscoveryCache } = await this.importAppModule("src", "core", "context-discovery.js");
+    invalidateDiscoveryCache();
+    this.invalidateDiscoverToolsCache({ includeAgentProbes: false });
     await this.notifyActiveBackendReload();
     this.emitState();
-    return await this.discoverLocalTools({ autoSync: false, homedir });
+    return await this.discoverLocalTools({ autoSync: false, homedir, reuseAgentProbes: true });
   }
 
   async setSkillPackEnabled(packId, enabled, { homedir = os.homedir() } = {}) {
@@ -8649,10 +10818,17 @@ class RuntimeManager extends EventEmitter {
     const on = Boolean(enabled);
     const { installSkillPack, uninstallSkillPack } = await this.importAppModule("src", "core", "skill-packs.js");
     const { createDefaultProviders } = await this.importAppModule("src", "agents", "providers.js");
+    const { withExecutableLookupCache } = await this.importAppModule("src", "agents", "availability.js");
     const current = new Set(Array.isArray(this.settings.enabledSkillPacks) ? this.settings.enabledSkillPacks : []);
     if (on) {
-      const agents = Array.from(createDefaultProviders().values(), (provider) => provider.probe());
-      const detectedEngines = new Set(agents.filter((a) => a.installed || a.running).map((a) => a.engine));
+      const cachedProbes = this._agentProbeCache.get(homedir);
+      const detectedEngines =
+        cachedProbes && Date.now() - cachedProbes.at < 30_000
+          ? cachedProbes.detectedEngines
+          : withExecutableLookupCache(() => {
+              const agents = Array.from(createDefaultProviders().values(), (provider) => provider.probe());
+              return new Set(agents.filter((a) => a.installed || a.running).map((a) => a.engine));
+            });
       installSkillPack(id, {
         primarySkillDir: this.settings.primarySkillDir,
         homedir,
@@ -8668,9 +10844,12 @@ class RuntimeManager extends EventEmitter {
       current.delete(id);
     }
     this.saveSettings({ enabledSkillPacks: Array.from(current) });
+    const { invalidateDiscoveryCache } = await this.importAppModule("src", "core", "context-discovery.js");
+    invalidateDiscoveryCache();
+    this.invalidateDiscoverToolsCache({ includeAgentProbes: false });
     await this.notifyActiveBackendReload();
     this.emitState();
-    return await this.discoverLocalTools({ autoSync: false, homedir });
+    return await this.discoverLocalTools({ autoSync: false, homedir, reuseAgentProbes: true });
   }
 
   async setSessionEngineEnabled(engine, enabled, { homedir = os.homedir() } = {}) {
@@ -8684,8 +10863,34 @@ class RuntimeManager extends EventEmitter {
     if (enabled) next.delete(clean);
     else next.add(clean);
     this.saveSettings({ disabledSessionEngines: Array.from(next) });
+    this.invalidateDiscoverToolsCache({ includeAgentProbes: false });
     this.emitState();
-    return await this.discoverLocalTools({ autoSync: false, homedir });
+    return await this.discoverLocalTools({ autoSync: false, homedir, reuseAgentProbes: true });
+  }
+
+  async launchAgentEngine(engine, { homedir = os.homedir() } = {}) {
+    const clean = String(engine || "").trim().toLowerCase();
+    if (!clean) throw new Error("Missing engine id.");
+    const { createDefaultProviders } = await this.importAppModule("src", "agents", "providers.js");
+    const { launchAgentEngine } = await this.importAppModule("src", "agents", "launch.js");
+    const providers = createDefaultProviders({ homeDir: homedir });
+    const provider = providers.get(clean) || null;
+    const res = await launchAgentEngine({
+      engine: clean,
+      provider,
+      homeDir: homedir,
+      waitReadyMs: 4500,
+    });
+    this.invalidateDiscoverToolsCache({ includeAgentProbes: true });
+    const library = await this.discoverLocalTools({ autoSync: false, homedir, force: true });
+    return {
+      ok: true,
+      engine: res.engine || clean,
+      launched: Boolean(res.launched),
+      alreadyRunning: Boolean(res.alreadyRunning),
+      ready: Boolean(res.ready),
+      library,
+    };
   }
 
   async setSkillExposed(name, exposed, { homedir = os.homedir() } = {}) {
@@ -8703,9 +10908,10 @@ class RuntimeManager extends EventEmitter {
     this.saveSettings({ disabledSkills: Array.from(next.values()) });
     const { invalidateDiscoveryCache } = await this.importAppModule("src", "core", "context-discovery.js");
     invalidateDiscoveryCache();
+    this.invalidateDiscoverToolsCache({ includeAgentProbes: false });
     await this.notifyActiveBackendReload();
     this.emitState();
-    return await this.discoverLocalTools({ autoSync: false, homedir });
+    return await this.discoverLocalTools({ autoSync: false, homedir, reuseAgentProbes: true });
   }
 
   async setSkillsExposedBatch(names, exposed, { homedir = os.homedir() } = {}) {
@@ -8726,9 +10932,10 @@ class RuntimeManager extends EventEmitter {
     this.saveSettings({ disabledSkills: Array.from(next.values()) });
     const { invalidateDiscoveryCache } = await this.importAppModule("src", "core", "context-discovery.js");
     invalidateDiscoveryCache();
+    this.invalidateDiscoverToolsCache({ includeAgentProbes: false });
     await this.notifyActiveBackendReload();
     this.emitState();
-    return await this.discoverLocalTools({ autoSync: false, homedir });
+    return await this.discoverLocalTools({ autoSync: false, homedir, reuseAgentProbes: true });
   }
 
   async setSkillPinned(name, pinned, { homedir = os.homedir() } = {}) {
@@ -8744,7 +10951,7 @@ class RuntimeManager extends EventEmitter {
     );
     if (pinned) {
       if (!next.has(key) && next.size >= maxPinned) {
-        const current = await this.discoverLocalTools({ autoSync: false, homedir });
+        const current = await this.discoverLocalTools({ autoSync: false, homedir, reuseAgentProbes: true });
         return { ...current, pinLimitReached: true, maxPinnedSkills: maxPinned };
       }
       next.set(key, clean);
@@ -8754,15 +10961,84 @@ class RuntimeManager extends EventEmitter {
     this.saveSettings({ pinnedSkills: Array.from(next.values()).slice(0, maxPinned) });
     const { invalidateDiscoveryCache } = await this.importAppModule("src", "core", "context-discovery.js");
     invalidateDiscoveryCache();
+    this.invalidateDiscoverToolsCache({ includeAgentProbes: false });
     await this.notifyActiveBackendReload();
     this.emitState();
-    return await this.discoverLocalTools({ autoSync: false, homedir });
+    return await this.discoverLocalTools({ autoSync: false, homedir, reuseAgentProbes: true });
   }
 
-  async discoverLocalTools({ autoSync = true, homedir = this.homedir, forceReloadMeshModule = false } = {}) {
-    const { discoverLocalSkills } = await this.importAppModule("src", "core", "context-discovery.js");
-    const { TOOL_CATALOG, resolveCatalogParentDir, resolveCatalogSkillDir } = await this.importAppModule("src", "core", "tool-catalog.js");
+  async discoverLocalTools({
+    autoSync = true,
+    homedir = this.homedir,
+    forceReloadMeshModule = false,
+    force = false,
+    reuseAgentProbes = false,
+  } = {}) {
+    const DISCOVER_CACHE_TTL_MS = 30_000;
+    const { autoSyncSig, settingsSig } = this._buildDiscoverToolsSignatures(homedir);
+    const now = Date.now();
+    const needsAutoSyncNow =
+      Boolean(autoSync) &&
+      (Boolean(force) ||
+        Boolean(forceReloadMeshModule) ||
+        now - (this._lastAutoSyncByKey.get(autoSyncSig) || 0) >= DISCOVER_CACHE_TTL_MS);
+
+    if (!force && !forceReloadMeshModule && !needsAutoSyncNow) {
+      const cached = this._discoverToolsCache.get(settingsSig);
+      if (cached && now - cached.at < DISCOVER_CACHE_TTL_MS && this._dirMtimesUnchanged(cached.dirMtimes)) {
+        return cached.value;
+      }
+    }
+
+    const flightKey = `${settingsSig}|${needsAutoSyncNow ? 1 : 0}`;
+    if (!force && !forceReloadMeshModule) {
+      const existingFlight =
+        this._discoverToolsInFlight.get(`${settingsSig}|1`) ||
+        (!needsAutoSyncNow ? this._discoverToolsInFlight.get(flightKey) : null);
+      if (existingFlight) {
+        return await existingFlight;
+      }
+    }
+
+    const runPromise = this._discoverLocalToolsInternal({
+      autoSync: needsAutoSyncNow,
+      autoSyncSig,
+      homedir,
+      forceReloadMeshModule,
+      force,
+      reuseAgentProbes,
+    });
+    this._discoverToolsInFlight.set(flightKey, runPromise);
+    try {
+      return await runPromise;
+    } finally {
+      if (this._discoverToolsInFlight.get(flightKey) === runPromise) {
+        this._discoverToolsInFlight.delete(flightKey);
+      }
+    }
+  }
+
+  async _discoverLocalToolsInternal({
+    autoSync = true,
+    autoSyncSig = "",
+    homedir = this.homedir,
+    forceReloadMeshModule = false,
+    force = false,
+    reuseAgentProbes = false,
+  } = {}) {
+    const DISCOVER_CACHE_TTL_MS = 30_000;
+    const { discoverLocalSkills, invalidateDiscoveryCache } = await this.importAppModule(
+      "src",
+      "core",
+      "context-discovery.js"
+    );
+    const { TOOL_CATALOG, resolveCatalogParentDir, resolveCatalogSkillDir } = await this.importAppModule(
+      "src",
+      "core",
+      "tool-catalog.js"
+    );
     const { createDefaultProviders } = await this.importAppModule("src", "agents", "providers.js");
+    const { withExecutableLookupCache } = await this.importAppModule("src", "agents", "availability.js");
     const meshModuleUrl = pathToFileURL(path.join(this.rootDir, "src", "core", "mesh.js")).href;
     const { autoSyncMesh, meshInstalled } = await import(
       forceReloadMeshModule ? `${meshModuleUrl}?reload=${Date.now()}` : meshModuleUrl
@@ -8770,20 +11046,73 @@ class RuntimeManager extends EventEmitter {
     const { listSkillPacks, syncEnabledSkillPacks } = await this.importAppModule("src", "core", "skill-packs.js");
     const { detectAllAcpAgents, enrichProbeWithAcp } = await this.importAppModule("src", "agents", "acp-registry.js");
 
-    const rawAgents = Array.from(createDefaultProviders().values(), (provider) => provider.probe());
-    const acpDetected = detectAllAcpAgents();
-    const acpByEngine = new Map(acpDetected.map((item) => [String(item.engine || "").toLowerCase(), item]));
-    const agents = rawAgents.map((probe) => enrichProbeWithAcp(probe));
-    const detectedEngines = new Set(
-      [
-        ...agents.filter((a) => a.installed || a.running).map((a) => a.engine),
-        ...acpDetected.filter((a) => a.acpSupported).map((a) => a.engine),
-      ].filter(Boolean)
-    );
+    if (force) {
+      invalidateDiscoveryCache();
+      this.invalidateDiscoverToolsCache({ includeAgentProbes: true });
+      try {
+        const { clearEcosystemScanCache } = await this.importAppModule("src", "agents", "ecosystem-discovery.js");
+        clearEcosystemScanCache?.();
+      } catch {}
+      try {
+        const { clearEmbeddedRuntimeCache } = await this.importAppModule("src", "agents", "embedded-runtimes.js");
+        clearEmbeddedRuntimeCache?.();
+      } catch {}
+    }
+
+    const canReuseProbeCache =
+      !force &&
+      !forceReloadMeshModule &&
+      (Boolean(reuseAgentProbes) || homedir === this.homedir);
+    const cachedProbes = canReuseProbeCache ? this._agentProbeCache.get(homedir) : null;
+    let agents;
+    let acpDetected;
+    let acpByEngine;
+    let detectedEngines;
+    if (cachedProbes && Date.now() - cachedProbes.at < DISCOVER_CACHE_TTL_MS) {
+      ({ agents, acpDetected, acpByEngine, detectedEngines } = cachedProbes);
+    } else {
+      const probed = withExecutableLookupCache(() => {
+        const rawAgents = Array.from(createDefaultProviders().values(), (provider) => provider.probe());
+        const nextAcpDetected = detectAllAcpAgents();
+        const nextAcpByEngine = new Map(
+          nextAcpDetected.map((item) => [String(item.engine || "").toLowerCase(), item])
+        );
+        const nextAgents = rawAgents.map((probe) =>
+          enrichProbeWithAcp(probe, { precomputedByEngine: nextAcpByEngine })
+        );
+        const nextDetectedEngines = new Set(
+          [
+            ...nextAgents.filter((a) => a.installed || a.running).map((a) => a.engine),
+            ...nextAcpDetected.filter((a) => a.acpSupported).map((a) => a.engine),
+          ].filter(Boolean)
+        );
+        return {
+          agents: nextAgents,
+          acpDetected: nextAcpDetected,
+          acpByEngine: nextAcpByEngine,
+          detectedEngines: nextDetectedEngines,
+        };
+      });
+      ({ agents, acpDetected, acpByEngine, detectedEngines } = probed);
+      this._agentProbeCache.set(homedir, {
+        at: Date.now(),
+        agents,
+        acpDetected,
+        acpByEngine,
+        detectedEngines,
+      });
+      if (this._agentProbeCache.size > 8) {
+        const oldestKey = this._agentProbeCache.keys().next().value;
+        if (oldestKey !== undefined) this._agentProbeCache.delete(oldestKey);
+      }
+    }
+
     const autoInject = this.settings.autoInjectMesh !== false;
     const locale = this.settings.language || "auto";
 
+    let didAutoSync = false;
     if (autoSync) {
+      didAutoSync = true;
       if (autoInject) {
         const syncRes = autoSyncMesh(this.settings.primarySkillDir, homedir, detectedEngines, locale, {
           version: this.appVersion,
@@ -8805,6 +11134,13 @@ class RuntimeManager extends EventEmitter {
         locale,
         detectedEngines,
       });
+      if (autoSyncSig) {
+        this._lastAutoSyncByKey.set(autoSyncSig, Date.now());
+        if (this._lastAutoSyncByKey.size > 16) {
+          const oldestKey = this._lastAutoSyncByKey.keys().next().value;
+          if (oldestKey !== undefined) this._lastAutoSyncByKey.delete(oldestKey);
+        }
+      }
     }
 
     const skills = discoverLocalSkills({
@@ -8813,6 +11149,7 @@ class RuntimeManager extends EventEmitter {
       disabledSkills: this.settings.disabledSkills || [],
       pinnedSkills: this.settings.pinnedSkills || [],
       includeDisabled: true,
+      useCache: !force && !didAutoSync,
     });
     const installed = meshInstalled(this.settings.meshDir || this.settings.primarySkillDir, homedir);
     const skillPacks = listSkillPacks({
@@ -8909,6 +11246,7 @@ class RuntimeManager extends EventEmitter {
         agentIssue: agentRecord?.issue || null,
         agentNextStep: agentRecord?.nextStep || "",
         agentActivationMode: agentRecord?.activationMode || (acpSupported ? "acp" : ""),
+        canLaunch: Boolean(agentRecord?.canLaunch),
         ...(hostId ? { hostId } : {}),
         ...(hostLabel ? { hostLabel } : {}),
         ...(embeddedHosts.length > 0 ? { embeddedHosts } : {}),
@@ -8963,7 +11301,7 @@ class RuntimeManager extends EventEmitter {
       return a.label.localeCompare(b.label);
     });
 
-    return {
+    const result = {
       ...skills,
       installed,
       autoInjectMesh: autoInject,
@@ -8975,19 +11313,45 @@ class RuntimeManager extends EventEmitter {
       agents,
       catalogRows,
     };
+
+    const primaryPath = path.resolve(this.settings.primarySkillDir || path.join(homedir, ".agents", "skills"));
+    const trackedDirs = new Set([primaryPath]);
+    for (const d of skills.directories || []) {
+      if (d?.path) trackedDirs.add(d.path);
+    }
+    const dirMtimes = Array.from(trackedDirs, (dirPath) => [dirPath, this._safeStatMtimeSize(dirPath).mtimeMs]);
+    const { settingsSig: finalSig } = this._buildDiscoverToolsSignatures(homedir);
+    this._discoverToolsCache.set(finalSig, {
+      at: Date.now(),
+      dirMtimes,
+      value: result,
+    });
+    if (this._discoverToolsCache.size > 12) {
+      const oldestKey = this._discoverToolsCache.keys().next().value;
+      if (oldestKey !== undefined) this._discoverToolsCache.delete(oldestKey);
+    }
+    return result;
   }
 
   async _ensureStandbyQuotaService() {
     if (this._quotaService) return this._quotaService;
     const { createQuotaService } = await this.importAppModule("src", "ui", "engine-quota.js");
     const { createDefaultProviders } = await this.importAppModule("src", "agents", "providers.js");
+    const { withExecutableLookupCache } = await this.importAppModule("src", "agents", "availability.js");
     const { enrichProbeWithAcp } = await this.importAppModule("src", "agents", "acp-registry.js");
     const providers = createDefaultProviders({ env: process.env, homeDir: this.homedir });
     const service = createQuotaService({
       homeDir: this.homedir,
       env: process.env,
-      getProbes: () =>
-        Array.from(providers.values(), (provider) => enrichProbeWithAcp(provider.probe(), { home: this.homedir })),
+      getProbes: () => {
+        const cached = this._agentProbeCache.get(this.homedir);
+        if (cached && Date.now() - cached.at < 30_000 && Array.isArray(cached.agents)) {
+          return cached.agents;
+        }
+        return withExecutableLookupCache(() =>
+          Array.from(providers.values(), (provider) => enrichProbeWithAcp(provider.probe(), { home: this.homedir }))
+        );
+      },
     });
     if (this.disposed) {
       service.close?.();
@@ -8998,48 +11362,112 @@ class RuntimeManager extends EventEmitter {
   }
 
   async getAgentQuotas({ forceRefresh = false } = {}) {
-    if (this.phase === "connected" && this.sessionPort && this.sessionSecret) {
-      try {
-        const res = await fetch(
-          `http://127.0.0.1:${this.sessionPort}/__local_admin/quota${forceRefresh ? "?refresh=1" : ""}`,
-          {
-            method: "GET",
-            headers: { "x-secret-key": this.sessionSecret },
-            signal: AbortSignal.timeout(forceRefresh ? 8000 : 4000),
+    const QUOTA_CACHE_TTL_MS = 15_000;
+    if (!forceRefresh && this._agentQuotasCache && Date.now() - this._agentQuotasCache.at < QUOTA_CACHE_TTL_MS) {
+      return this._agentQuotasCache.value;
+    }
+    if (!forceRefresh && this._agentQuotasInFlight) {
+      return await this._agentQuotasInFlight;
+    }
+
+    const fetchPromise = (async () => {
+      if (this.phase === "connected" && this.sessionPort && this.sessionSecret) {
+        try {
+          const res = await fetch(
+            `http://127.0.0.1:${this.sessionPort}/__local_admin/quota${forceRefresh ? "?refresh=1" : ""}`,
+            {
+              method: "GET",
+              headers: { "x-secret-key": this.sessionSecret },
+              signal: AbortSignal.timeout(forceRefresh ? 8000 : 4000),
+            }
+          );
+          if (res.ok) {
+            const data = await res.json();
+            if (data && Array.isArray(data.engines)) {
+              const payload = { ok: true, ...data };
+              this._agentQuotasCache = { at: Date.now(), value: payload };
+              return payload;
+            }
           }
-        );
-        if (res.ok) {
-          const data = await res.json();
-          if (data && Array.isArray(data.engines)) {
-            return { ok: true, ...data };
-          }
+        } catch {
+          // Fallback to local standby shared quota service
         }
-      } catch {
-        // Fallback to local standby shared quota service
+      }
+      const service = await this._ensureStandbyQuotaService();
+      if (!service) {
+        return { ok: true, generatedAt: new Date().toISOString(), engines: [] };
+      }
+      const overview = await service.getOverview({ forceRefresh: Boolean(forceRefresh) });
+      const payload = { ok: true, ...overview };
+      this._agentQuotasCache = { at: Date.now(), value: payload };
+      return payload;
+    })();
+
+    if (!forceRefresh) {
+      this._agentQuotasInFlight = fetchPromise;
+    }
+    try {
+      return await fetchPromise;
+    } finally {
+      if (this._agentQuotasInFlight === fetchPromise) {
+        this._agentQuotasInFlight = null;
       }
     }
-    const service = await this._ensureStandbyQuotaService();
-    if (!service) {
-      return { ok: true, generatedAt: new Date().toISOString(), engines: [] };
+  }
+
+  _readTailLinesForLogPage(file, size, safeLimit) {
+    const TAIL_THRESHOLD = 512 * 1024;
+    if (!size || size <= TAIL_THRESHOLD) {
+      const allLines = fs
+        .readFileSync(file, "utf8")
+        .split(/\r?\n/)
+        .filter(Boolean);
+      return {
+        lines: allLines.slice(-safeLimit),
+        totalCount: allLines.length,
+      };
     }
-    const overview = await service.getOverview({ forceRefresh: Boolean(forceRefresh) });
-    return { ok: true, ...overview };
+    const tailBytes = Math.min(size, Math.max(256 * 1024, safeLimit * 1024));
+    const startOffset = Math.max(0, size - tailBytes);
+    const fd = fs.openSync(file, "r");
+    try {
+      const buf = Buffer.allocUnsafe(tailBytes);
+      const readLen = fs.readSync(fd, buf, 0, tailBytes, startOffset);
+      let text = buf.subarray(0, readLen).toString("utf8");
+      if (startOffset > 0) {
+        const nl = text.indexOf("\n");
+        if (nl >= 0) text = text.slice(nl + 1);
+      }
+      const tailLines = text.split(/\r?\n/).filter(Boolean);
+      const lines = tailLines.slice(-safeLimit);
+      let approxTotal = tailLines.length;
+      if (startOffset > 0) {
+        const avgLineBytes = Math.max(48, Math.round(readLen / Math.max(1, tailLines.length)));
+        approxTotal = tailLines.length + Math.max(1, Math.round(startOffset / avgLineBytes));
+      }
+      return { lines, totalCount: approxTotal };
+    } finally {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
   }
 
   readLogsPage(source = "audit", limit = 300) {
     const safeLimit = Math.max(1, Number(limit) || 300);
+    const cacheKey = `${source}|${safeLimit}`;
     const redact = (text) =>
       String(text || "").replace(/(secret-key=|x-secret-key[=: ]+)[^\s&"']+/gi, "$1[REDACTED]");
 
     if (source === "audit") {
       const file = path.join(this.auditDir, "actions.jsonl");
       if (!fs.existsSync(file)) return { records: [], totalCount: 0, truncated: false, omittedCount: 0 };
-      const allLines = fs
-        .readFileSync(file, "utf8")
-        .split(/\r?\n/)
-        .filter(Boolean);
-      const totalCount = allLines.length;
-      const lines = allLines.slice(-safeLimit);
+      const st = this._safeStatMtimeSize(file);
+      const cached = this._logsPageCache.get(cacheKey);
+      if (cached && cached.file === file && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+        return cached.value;
+      }
+      const { lines, totalCount } = this._readTailLinesForLogPage(file, st.size, safeLimit);
       const records = lines.map((line, idx) => {
         try {
           const obj = JSON.parse(line);
@@ -9078,12 +11506,14 @@ class RuntimeManager extends EventEmitter {
           return { id: `raw-${idx}`, time: "", level: "info", tool: "call", message: redact(line), raw: redact(line) };
         }
       });
-      return {
+      const result = {
         records,
         totalCount,
         truncated: totalCount > records.length,
         omittedCount: Math.max(0, totalCount - records.length),
       };
+      this._logsPageCache.set(cacheKey, { file, mtimeMs: st.mtimeMs, size: st.size, value: result });
+      return result;
     }
 
     const file =
@@ -9094,12 +11524,12 @@ class RuntimeManager extends EventEmitter {
         : this.mainLogPath;
 
     if (!fs.existsSync(file)) return { records: [], totalCount: 0, truncated: false, omittedCount: 0 };
-    const allLines = fs
-      .readFileSync(file, "utf8")
-      .split(/\r?\n/)
-      .filter(Boolean);
-    const totalCount = allLines.length;
-    const lines = allLines.slice(-safeLimit);
+    const st = this._safeStatMtimeSize(file);
+    const cached = this._logsPageCache.get(cacheKey);
+    if (cached && cached.file === file && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      return cached.value;
+    }
+    const { lines, totalCount } = this._readTailLinesForLogPage(file, st.size, safeLimit);
 
     const records = lines.map((rawLine, idx) => {
       const clean = redact(rawLine);
@@ -9115,12 +11545,14 @@ class RuntimeManager extends EventEmitter {
         raw: clean,
       };
     });
-    return {
+    const result = {
       records,
       totalCount,
       truncated: totalCount > records.length,
       omittedCount: Math.max(0, totalCount - records.length),
     };
+    this._logsPageCache.set(cacheKey, { file, mtimeMs: st.mtimeMs, size: st.size, value: result });
+    return result;
   }
 
   readLogs(source = "audit", limit = 300) {
@@ -9128,6 +11560,9 @@ class RuntimeManager extends EventEmitter {
   }
 
   async clearLog(source = "audit") {
+    for (const k of Array.from(this._logsPageCache.keys())) {
+      if (k.startsWith(`${source}|`)) this._logsPageCache.delete(k);
+    }
     if (source === "audit") {
       this._cachedAuditCalls = 0;
       const f = path.join(this.auditDir, "actions.jsonl");
@@ -9201,6 +11636,10 @@ class RuntimeManager extends EventEmitter {
   async dispose() {
     this.disposed = true;
     try {
+      this.schedulePersistToolCalls({ immediate: true });
+    } catch {}
+    await this._disposeIdlePeerServices().catch(() => {});
+    try {
       flushUiEngagement({ artifactDir: this.artifactDir, dataDir: this.dataDir });
     } catch {}
     this._downloadSessionId = 0;
@@ -9211,6 +11650,7 @@ class RuntimeManager extends EventEmitter {
       } catch {}
     }
     this._downloadAbortController = null;
+    this.clearErrorRecovery();
     this.stopTunnelWatchdog();
     if (this.hotSwapTimer) {
       clearTimeout(this.hotSwapTimer);
@@ -9250,6 +11690,7 @@ module.exports = {
   isExcludedStickyPort,
   normalizePreferredLocalPort,
   hasActiveTunInterface,
+  pickPreferredLanIpv4,
   buildCleanTunnelEnv,
   isTunnelTransportError,
   parseCloudflaredMetricsOrigin,

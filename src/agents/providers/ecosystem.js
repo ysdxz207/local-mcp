@@ -10,8 +10,9 @@ import {
   inspectFactoryAuth,
   inspectHermesAuth,
   inspectOpenClawAuth,
+  withExecutableLookupCache,
 } from "../availability.js";
-import { launchProjectIdeWindow, pushViaCua } from "../cua-push.js";
+import { launchProjectIdeWindow, pushViaCua, stopViaCua } from "../cua-push.js";
 import { AGENT_ECOSYSTEM_CATALOG, resolveEcosystemDescriptor, scanAgentEcosystem } from "../ecosystem-discovery.js";
 import { scanAccioSessions } from "../../ui/sessions/accio.js";
 import { scanFactorySessions } from "../../ui/sessions/factory.js";
@@ -215,6 +216,7 @@ export function createEcosystemAppAdapter({
         cliReady: Boolean(cliExe && acpSupported),
         desktopInstalled,
         desktopRunning: windowDetected,
+        desktopExecutable: desktopExe || "",
         gatewayRunning: hasGateway,
         available,
         supportsPush: Boolean(acpSupported || windowDetected),
@@ -317,8 +319,30 @@ export function createEcosystemAppAdapter({
       }
       throw new Error(`${displayLabel} has no active ACP CLI or desktop window for push dispatch; sessions & skills remain readable.`);
     },
+    async steer(opts = {}) {
+      const { message, cwd, title = "", strictProjectWindow } = opts;
+      const acpInfo = resolvedAcpDef ? detectAcpAgent(resolvedAcpDef, { env, home: homeDir }) : null;
+      if (acpBase && acpInfo?.acpSupported) {
+        return { supported: false, reason: `${cleanEng}_acp_no_midturn_steer` };
+      }
+      const targetCwd = resolveCwdPath(cwd);
+      await winState.refresh();
+      if (winState.get().detected) {
+        return await pushViaCua({
+          engine: cleanEng,
+          message,
+          title,
+          cwd: targetCwd,
+          strictProjectWindow: Boolean(strictProjectWindow),
+          mode: "steer",
+          cuaClient,
+          openWindowWaitMs,
+        });
+      }
+      return { supported: false, reason: `${cleanEng}_window_not_running` };
+    },
     async pushMessage(opts = {}) {
-      const { targetId = "", message, cwd, title = "", strictProjectWindow } = opts;
+      const { targetId = "", message, cwd, title = "", strictProjectWindow, deliveryMode = "auto" } = opts;
       const acpInfo = resolvedAcpDef ? detectAcpAgent(resolvedAcpDef, { env, home: homeDir }) : null;
       if (acpBase && acpInfo?.acpSupported && acpManager && opts.task) {
         return await acpBase.dispatch({
@@ -341,6 +365,7 @@ export function createEcosystemAppAdapter({
           title,
           cwd: targetCwd,
           strictProjectWindow: Boolean(strictProjectWindow),
+          mode: deliveryMode === "interrupt" ? "interrupt" : deliveryMode === "steer" ? "steer" : "send",
           cuaClient,
           openWindowWaitMs,
           launchApp: desktopExe
@@ -349,6 +374,17 @@ export function createEcosystemAppAdapter({
         });
       }
       throw new Error(`${displayLabel} desktop window is not running and no active ACP CLI was found.`);
+    },
+    async cancel(task, reason = "") {
+      if (acpBase && typeof acpBase.cancel === "function" && (task?.transport === "acp" || acpManager?.hasSession?.(task?.sessionId))) {
+        return await acpBase.cancel(task, reason);
+      }
+      return await stopViaCua({
+        engine: cleanEng,
+        cwd: task?.cwd || "",
+        strictProjectWindow: Boolean(task?.strictProjectWindow),
+        cuaClient,
+      });
     },
   };
 }
@@ -399,32 +435,34 @@ export function registerEcosystemProviders(map, { env = process.env, homeDir = o
     );
   }
 
-  // 2. Also inspect all ACP catalog entries not yet in map
-  for (const def of ACP_AGENT_CATALOG) {
-    if (map.has(def.engine) || CORE_MANAGED_ENGINES.has(def.engine)) continue;
-    const isCoreAcp = def.engine === "kimi" || def.engine === "qwen-code";
-    const detected = isCoreAcp ? null : detectAcpAgent(def, { env, home: homeDir });
-    if (!isCoreAcp && !detected?.acpSupported) continue;
+  // 2. Also inspect all ACP catalog entries not yet in map (reuse single PATH lookup cache across all 50+ entries)
+  withExecutableLookupCache(() => {
+    for (const def of ACP_AGENT_CATALOG) {
+      if (map.has(def.engine) || CORE_MANAGED_ENGINES.has(def.engine)) continue;
+      const isCoreAcp = def.engine === "kimi" || def.engine === "qwen-code";
+      const detected = isCoreAcp ? null : detectAcpAgent(def, { env, home: homeDir });
+      if (!isCoreAcp && !detected?.acpSupported) continue;
 
-    // Enrich engines that have dedicated local disk session scanners
-    if (["factory-droid", "hermes", "openclaw", "moonclaw", "qoder", "copaw", "traecli"].includes(def.engine)) {
-      map.set(
-        def.engine,
-        createEcosystemAppAdapter({
-          engine: def.engine,
-          label: def.label,
-          acpDef: def,
-          descriptor: ecoScan.byEngine.get(def.engine) || null,
-          env,
-          homeDir,
-          acpManager,
-          cuaClient,
-        })
-      );
-    } else {
-      map.set(def.engine, createAcpProvider({ def, env, homeDir, acpManager }));
+      // Enrich engines that have dedicated local disk session scanners
+      if (["factory-droid", "hermes", "openclaw", "moonclaw", "qoder", "copaw", "traecli"].includes(def.engine)) {
+        map.set(
+          def.engine,
+          createEcosystemAppAdapter({
+            engine: def.engine,
+            label: def.label,
+            acpDef: def,
+            descriptor: ecoScan.byEngine.get(def.engine) || null,
+            env,
+            homeDir,
+            acpManager,
+            cuaClient,
+          })
+        );
+      } else {
+        map.set(def.engine, createAcpProvider({ def, env, homeDir, acpManager }));
+      }
     }
-  }
+  });
 
   return map;
 }

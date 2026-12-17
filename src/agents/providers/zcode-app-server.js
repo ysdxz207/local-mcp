@@ -1010,8 +1010,23 @@ export function syncZCodeTasksIndex({
       return { ok: true, action: "updated" };
     }
 
-    const effectiveWsPath = String(workspacePath || workspaceKey || homeDir).trim();
-    const effectiveWsKey = String(workspaceKey || effectiveWsPath).trim();
+    const rawWsPath = String(workspacePath || workspaceKey || homeDir).trim();
+    let effectiveWsPath = rawWsPath;
+    try {
+      effectiveWsPath = existsSync(rawWsPath)
+        ? realpathSync.native?.(rawWsPath) || realpathSync(rawWsPath)
+        : path.resolve(rawWsPath);
+    } catch {
+      effectiveWsPath = path.resolve(rawWsPath);
+    }
+    let effectiveWsKey = String(workspaceKey || effectiveWsPath).trim();
+    if (workspaceKey) {
+      try {
+        if (existsSync(workspaceKey)) {
+          effectiveWsKey = realpathSync.native?.(workspaceKey) || realpathSync(workspaceKey);
+        }
+      } catch {}
+    }
     const effectiveTitle = summarizeTaskTitle(title, prompt);
     const effectiveMode = String(mode || "build").trim() || "build";
 
@@ -1033,15 +1048,34 @@ export function syncZCodeTasksIndex({
         }
       }
       if (!projectId && PLATFORM === "win32") {
-        const normSet = new Set(wsCandidates.map((c) => c.toLowerCase()));
+        const normSet = new Set(wsCandidates.map((c) => c.replace(/[\\/]+$/, "").toLowerCase()));
         const rows = db.prepare("SELECT project_id, root_path FROM project_roots").all();
         for (const r of rows) {
           const rp = String(r?.root_path || "").trim();
           if (!rp) continue;
           const nativeRp = existsSync(rp) ? realpathSync.native?.(rp) || rp : rp;
-          if (normSet.has(rp.toLowerCase()) || normSet.has(nativeRp.toLowerCase())) {
+          if (
+            normSet.has(rp.replace(/[\\/]+$/, "").toLowerCase()) ||
+            normSet.has(nativeRp.replace(/[\\/]+$/, "").toLowerCase())
+          ) {
             projectId = String(r.project_id);
+            effectiveWsPath = nativeRp;
+            if (!workspaceKey) effectiveWsKey = nativeRp;
             break;
+          }
+        }
+        if (!workspaceKey) {
+          const existingWsRows = db
+            .prepare("SELECT DISTINCT workspace_key, workspace_path FROM tasks WHERE deleted = 0 LIMIT 200")
+            .all();
+          for (const wr of existingWsRows) {
+            const wk = String(wr?.workspace_key || "").trim();
+            const wp = String(wr?.workspace_path || "").trim();
+            if (wp && normSet.has(wp.replace(/[\\/]+$/, "").toLowerCase()) && wk) {
+              effectiveWsKey = wk;
+              effectiveWsPath = wp;
+              break;
+            }
           }
         }
       }
@@ -1185,6 +1219,52 @@ function sameModelSelection(a, b) {
  * Returns the spawned child immediately while driving the protocol session asynchronously and
  * streaming/persisting results into the LocalMCP task store + ZCode tasks-index.sqlite.
  */
+const activeZCodeTurnsByTaskId = new Map();
+const activeZCodeTurnsBySessionId = new Map();
+
+export function hasActiveZCodeTurn({ taskId = "", sessionId = "" } = {}) {
+  const tid = String(taskId || "").trim();
+  const sid = String(sessionId || "").trim();
+  if (tid && activeZCodeTurnsByTaskId.has(tid)) return true;
+  if (sid && activeZCodeTurnsBySessionId.has(sid)) return true;
+  return false;
+}
+
+export function getZCodeTurnStatus(sessionId = "") {
+  const sid = String(sessionId || "").trim();
+  if (!sid) return { status: "idle", busy: false, waiting: false };
+  const handle = activeZCodeTurnsBySessionId.get(sid);
+  if (handle && !handle.isSettled()) {
+    return {
+      status: "busy",
+      busy: true,
+      waiting: false,
+      taskId: handle.taskId || "",
+      reason: "ZCode app-server turn active",
+    };
+  }
+  return { status: "idle", busy: false, waiting: false };
+}
+
+export async function steerZCodeAppServerTurn({ sessionId = "", message = "" } = {}) {
+  const sid = String(sessionId || "").trim();
+  const handle = sid ? activeZCodeTurnsBySessionId.get(sid) : null;
+  if (!handle || handle.isSettled()) {
+    return { supported: false, reason: "no_active_zcode_app_server_turn" };
+  }
+  return await handle.steer(message);
+}
+
+export async function cancelZCodeAppServerTurn({ taskId = "", sessionId = "" } = {}, reason = "Cancelled by caller") {
+  const tid = String(taskId || "").trim();
+  const sid = String(sessionId || "").trim();
+  const handle = (tid && activeZCodeTurnsByTaskId.get(tid)) || (sid && activeZCodeTurnsBySessionId.get(sid)) || null;
+  if (!handle || handle.isSettled()) {
+    return { ok: false, processKilled: false, remoteStopSupported: true };
+  }
+  return await handle.cancel(reason);
+}
+
 export function runZCodeAppServerTurn({
   bin,
   env,
@@ -1199,6 +1279,7 @@ export function runZCodeAppServerTurn({
   accountAuth = null,
   title = "",
   mode = "",
+  explicitMode = "",
   surface = "desktop",
   taskId = "",
   store = null,
@@ -1273,6 +1354,73 @@ export function runZCodeAppServerTurn({
   const stateDonePromise = new Promise((resolve) => {
     stateDoneResolve = resolve;
   });
+  let registeredSid = activeSessionId || initialSessionId;
+  const unregisterActiveHandle = () => {
+    if (taskId && activeZCodeTurnsByTaskId.get(taskId) === activeHandle) {
+      activeZCodeTurnsByTaskId.delete(taskId);
+    }
+    if (registeredSid && activeZCodeTurnsBySessionId.get(registeredSid) === activeHandle) {
+      activeZCodeTurnsBySessionId.delete(registeredSid);
+    }
+    if (activeSessionId && activeZCodeTurnsBySessionId.get(activeSessionId) === activeHandle) {
+      activeZCodeTurnsBySessionId.delete(activeSessionId);
+    }
+  };
+  const registerSessionHandle = (sid) => {
+    const cleanSid = String(sid || "").trim();
+    if (!cleanSid) return;
+    if (registeredSid && registeredSid !== cleanSid && activeZCodeTurnsBySessionId.get(registeredSid) === activeHandle) {
+      activeZCodeTurnsBySessionId.delete(registeredSid);
+    }
+    registeredSid = cleanSid;
+    activeZCodeTurnsBySessionId.set(cleanSid, activeHandle);
+  };
+  const activeHandle = {
+    taskId,
+    isSettled: () => settled || child.exitCode !== null,
+    async steer(text) {
+      const sid = activeSessionId || registeredSid;
+      if (settled || !sid) {
+        return { supported: false, reason: "zcode_session_not_ready" };
+      }
+      await rpc(
+        "session/send",
+        {
+          sessionId: sid,
+          ...(modelSelection ? { modelSelection } : {}),
+          content: String(text || ""),
+        },
+        10_000
+      );
+      return {
+        delivered: true,
+        steered: true,
+        steerStrategy: "zcode_app_server",
+        targetTaskId: taskId || "",
+        sessionId: sid,
+        transport: "zcode_app_server",
+        foregroundVisible: false,
+        pid: child.pid || null,
+        remoteStopSupported: true,
+      };
+    },
+    async cancel(reason = "Cancelled by caller") {
+      const sid = activeSessionId || registeredSid;
+      if (sid && child.stdin && !child.stdin.destroyed && child.stdin.writable) {
+        await rpc("session/abort", { sessionId: sid }, 2500)
+          .catch(() => rpc("session/cancel", { sessionId: sid }, 2500))
+          .catch(() => {});
+      }
+      turnOutcome = { ok: false, error: reason };
+      turnDoneResolve?.(turnOutcome);
+      stateOutcome = { ok: false, error: reason };
+      stateDoneResolve?.(stateOutcome);
+      await cleanupProcess();
+      return { ok: true, processKilled: true, remoteStopSupported: true, transport: "zcode_app_server" };
+    },
+  };
+  if (taskId) activeZCodeTurnsByTaskId.set(taskId, activeHandle);
+  if (registeredSid) activeZCodeTurnsBySessionId.set(registeredSid, activeHandle);
 
   const flushLiveText = (candidateText, { trimEnd = false } = {}) => {
     if (!taskId || !store) return;
@@ -1465,6 +1613,7 @@ export function runZCodeAppServerTurn({
   });
 
   const cleanupProcess = async () => {
+    unregisterActiveHandle();
     if (overallTimer) {
       clearTimeout(overallTimer);
       overallTimer = null;
@@ -1572,6 +1721,7 @@ export function runZCodeAppServerTurn({
         const resumedSid = resumed?.session?.sessionId || resumed?.session?.id;
         if (typeof resumedSid === "string" && resumedSid.trim()) {
           activeSessionId = resumedSid.trim();
+          registerSessionHandle(activeSessionId);
         }
         if (Array.isArray(resumed?.messages)) {
           for (const m of resumed.messages) {
@@ -1587,6 +1737,13 @@ export function runZCodeAppServerTurn({
             persistAsWorkspaceLastUsed: false,
           });
         }
+        const restoredMode = String(resumed?.session?.mode || "").trim();
+        if (explicitMode && restoredMode !== explicitMode) {
+          await rpc("session/setMode", {
+            sessionId: activeSessionId,
+            mode: explicitMode,
+          }).catch(() => {});
+        }
       } else {
         const createParams = {
           ...(initialSessionId ? { sessionId: initialSessionId } : {}),
@@ -1601,6 +1758,7 @@ export function runZCodeAppServerTurn({
           throw new Error("ZCode app-server session/create did not return a sessionId");
         }
         activeSessionId = createdSid.trim();
+        registerSessionHandle(activeSessionId);
         if (taskId && store) {
           store.updateTask(taskId, { sessionId: activeSessionId });
         }

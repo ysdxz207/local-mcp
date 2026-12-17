@@ -9,8 +9,9 @@ import {
   evaluateEngineAvailability,
   inspectCodexAuth,
 } from "../availability.js";
-import { pushViaCua } from "../cua-push.js";
+import { pushViaCua, stopViaCua } from "../cua-push.js";
 import { normalizeEffortToken, resolveEngineDispatchDefaults } from "../model-catalog.js";
+import { resolveCodexApprovalPolicy } from "../permission-modes.js";
 import { resolveCliInvocation } from "../process-utils.js";
 import { ensureCodexProjectRegistered } from "../projects.js";
 import {
@@ -29,7 +30,7 @@ import {
   formatCuaDispatchResult,
   spawnAsyncCli,
 } from "./cli-runner.js";
-import { createCodexAppServerPool } from "./codex-rpc.js";
+import { createCodexAppServerPool, lookupCodexThreadMetadata } from "./codex-rpc.js";
 
 export function parseCodexLine(line, state) {
   try {
@@ -87,24 +88,30 @@ export function createCodexAdapter({
     onApprovalRequired,
   });
 
+  const forceProbeAppServer = appServerOption === "probe";
   let cachedAppServerBin = "";
   let cachedAppServerSupport = Boolean(appServerOption === true || typeof spawnAppServer === "function");
   const detectAppServerSupport = async (bin) => {
     if (appServerOption === true || typeof spawnAppServer === "function") return true;
-    if (appServerOption === false || hasLegacyOverrides || !bin) return false;
+    if (appServerOption === false || (hasLegacyOverrides && !forceProbeAppServer) || !bin) return false;
+    if (path.isAbsolute(bin) && !existsSync(bin)) return false;
     if (cachedAppServerBin === bin) return cachedAppServerSupport;
     let supported = false;
+    let ranCleanly = false;
     try {
       const { stdout, stderr } = await runExecCli(bin, ["app-server", "--help"], {
-        timeoutMs: 2500,
+        timeoutMs: 8000,
         env: effectiveEnv,
       });
+      ranCleanly = true;
       supported = /app-server|stdio|json-rpc/i.test(`${stdout}\n${stderr}`);
     } catch {
       supported = false;
     }
-    cachedAppServerBin = bin;
-    cachedAppServerSupport = supported;
+    if (supported || ranCleanly) {
+      cachedAppServerBin = bin;
+      cachedAppServerSupport = supported;
+    }
     return supported;
   };
 
@@ -148,8 +155,41 @@ export function createCodexAdapter({
     respondToPermission(opts) {
       return codexRpc.respondToPermission(opts);
     },
-    async refreshProbe(opts) {
-      await winState.refresh(opts);
+    async refreshProbe(opts = {}) {
+      const bin = findBin();
+      const skipWindowScan = Boolean(
+        opts?.fast &&
+          !opts?.force &&
+          bin &&
+          inspectCodexAuth({ home: effectiveHome, env: effectiveEnv }).loggedIn
+      );
+      const jobs = [];
+      if (!skipWindowScan) {
+        jobs.push(winState.refresh(opts));
+      }
+      if (appServerOption !== false && (!hasLegacyOverrides || forceProbeAppServer) && bin) {
+        jobs.push(detectAppServerSupport(bin).catch(() => {}));
+      }
+      if (jobs.length > 0) {
+        await Promise.all(jobs);
+      }
+    },
+    async prewarm({ cwd = "" } = {}) {
+      const bin = findBin();
+      if (!bin) return { ok: false, warmed: false };
+      const cliAuthed = Boolean(inspectCodexAuth({ home: effectiveHome, env: effectiveEnv }).loggedIn);
+      if (!cliAuthed) return { ok: false, warmed: false };
+      const wantRpc =
+        appServerOption === true ||
+        typeof spawnAppServer === "function" ||
+        (await detectAppServerSupport(bin));
+      if (!wantRpc) return { ok: false, warmed: false };
+      const resolvedCwd = cwd ? resolveCwdPath(cwd) : "";
+      return await codexRpc.prewarm({ bin, cwd: resolvedCwd || effectiveHome });
+    },
+    resolveSessionCwd(sessionId) {
+      const meta = lookupCodexThreadMetadata(sessionId, effectiveHome, { env: effectiveEnv });
+      return meta?.cwd || "";
     },
     probe() {
       const binRes = resolveCodexBin();
@@ -162,7 +202,7 @@ export function createCodexAdapter({
       const appServerReady = Boolean(
         appServerOption === true ||
           typeof spawnAppServer === "function" ||
-          (!hasLegacyOverrides && appServerOption !== false && bin && cachedAppServerBin === bin && cachedAppServerSupport)
+          ((!hasLegacyOverrides || forceProbeAppServer) && appServerOption !== false && bin && cachedAppServerBin === bin && cachedAppServerSupport)
       );
       const cachedQueue = bin && cachedQueueBin === bin ? cachedQueueSupport : null;
       const queueReady = cachedQueue === null ? Boolean(bin) : cachedQueue;
@@ -196,9 +236,11 @@ export function createCodexAdapter({
         cliReady,
         desktopInstalled,
         desktopRunning: windowDetected,
+        desktopExecutable: desktopExe || "",
         supportsPush: available,
         foregroundPush: Boolean((cliReady && (appServerReady || queueReady)) || windowDetected),
         queueSupported: Boolean(cliReady && (appServerReady || queueReady)),
+        steerSupported: Boolean((cliReady && appServerReady) || (!cliReady && windowDetected)),
         appServerSupported: appServerReady,
         bundledBin: Boolean(bin || desktopExe),
         windowDetected,
@@ -240,7 +282,7 @@ export function createCodexAdapter({
       });
       return applyAvailabilityToProbe(baseProbe, availability);
     },
-    async dispatch({ prompt, cwd, model, effort = "", title = "", profile = "", foreground = false, taskId, store }) {
+    async dispatch({ prompt, cwd, model, effort = "", mode = "", title = "", profile = "", foreground = false, taskId, store }) {
       const bin = findBin();
       const cliAuthed = Boolean(bin && inspectCodexAuth({ home: effectiveHome, env: effectiveEnv }).loggedIn);
       if (foreground || !bin || !cliAuthed) {
@@ -272,13 +314,20 @@ export function createCodexAdapter({
             bin,
             prompt,
             cwd: resolvedCwd || cwd,
+            title,
             model: effectiveModel,
             effort: effectiveEffort,
+            ...(mode ? { approvalPolicy: mode } : {}),
             taskId,
             store,
           });
         } catch (err) {
-          if (profile === "rpc" || appServerOption === true || typeof spawnAppServer === "function") {
+          if (
+            profile === "rpc" ||
+            appServerOption === true ||
+            typeof spawnAppServer === "function" ||
+            codexRpc.hasInitializedClient(bin)
+          ) {
             throw err;
           }
         }
@@ -287,6 +336,9 @@ export function createCodexAdapter({
       if (effectiveModel) args.push("-m", effectiveModel);
       const cleanEffort = normalizeEffortToken(effectiveEffort);
       if (cleanEffort) args.push("-c", `model_reasoning_effort=${JSON.stringify(cleanEffort)}`);
+      if (["untrusted", "on-failure", "on-request", "never"].includes(String(mode || "").trim())) {
+        args.push("-c", `approval_policy=${JSON.stringify(String(mode).trim())}`);
+      }
       if (resolvedCwd) args.push("-C", resolvedCwd);
       args.push(prompt);
       const child = runSpawnCli({ bin, args, cwd: resolvedCwd || cwd, env: effectiveEnv, taskId, store, parseLine: parseCodexLine });
@@ -299,13 +351,46 @@ export function createCodexAdapter({
         foregroundVisible: false,
       };
     },
-    async pushMessage({ targetId = "", message, title = "", cwd, model = "", effort = "", profile = "", foreground = false, taskId, store }) {
+    async getSessionStatus(sessionId) {
+      return codexRpc.getSessionStatus(sessionId);
+    },
+    async steer({ targetId = "", message, title = "", cwd, model = "", effort = "", mode = "", profile = "", taskId, store } = {}) {
+      const cleanSid = String(targetId || "").trim();
+      const resolvedSteerCwd = cwd ? resolveCwdPath(cwd) : "";
+      if (cleanSid && codexRpc.hasActiveSession(cleanSid)) {
+        return await codexRpc.steerTurn({
+          bin: findBin(),
+          prompt: message,
+          cwd: resolvedSteerCwd,
+          threadId: cleanSid,
+          taskId,
+          store,
+        });
+      }
+      const bin = findBin();
+      const cliAuthed = Boolean(bin && inspectCodexAuth({ home: effectiveHome, env: effectiveEnv }).loggedIn);
+      if (!bin || !cliAuthed || !cleanSid) {
+        await winState.refresh();
+        if (winState.get().detected) {
+          return await pushViaCua({ engine: "codex", message, title, cwd, mode: "steer", cuaClient });
+        }
+      }
+      return { supported: false, reason: "no_active_codex_rpc_turn" };
+    },
+    async pushMessage({ targetId = "", message, title = "", cwd, model = "", effort = "", mode = "", profile = "", deliveryMode = "auto", foreground = false, taskId, store }) {
       const bin = findBin();
       const cliAuthed = Boolean(bin && inspectCodexAuth({ home: effectiveHome, env: effectiveEnv }).loggedIn);
       if (foreground || !bin || !targetId || !cliAuthed) {
         await winState.refresh();
         if (winState.get().detected && (foreground || !bin || !targetId || !cliAuthed)) {
-          return await pushViaCua({ engine: "codex", message, title, cwd, cuaClient });
+          return await pushViaCua({
+            engine: "codex",
+            message,
+            title,
+            cwd,
+            mode: deliveryMode === "interrupt" ? "interrupt" : deliveryMode === "steer" ? "steer" : "send",
+            cuaClient,
+          });
         }
       }
       if (!bin) throw new Error("Codex CLI is not installed on this machine.");
@@ -321,6 +406,8 @@ export function createCodexAdapter({
       });
       if (guard.cuaResult) return guard.cuaResult;
 
+      const resolvedPushCwd = cwd ? resolveCwdPath(cwd) : "";
+      if (resolvedPushCwd) ensureCodexProjectRegistered(resolvedPushCwd, effectiveHome, { env: effectiveEnv });
       const wantRpc =
         profile === "rpc" ||
         appServerOption === true ||
@@ -331,25 +418,35 @@ export function createCodexAdapter({
           return await codexRpc.runTurn({
             bin,
             prompt: message,
-            cwd: cwd || effectiveHome,
+            cwd: resolvedPushCwd,
             threadId: targetId,
+            title,
             model,
             effort,
+            ...(mode ? { approvalPolicy: mode } : {}),
+            deliveryMode,
             taskId,
             store,
           });
         } catch (err) {
-          if (profile === "rpc" || appServerOption === true || typeof spawnAppServer === "function") {
+          if (
+            profile === "rpc" ||
+            appServerOption === true ||
+            typeof spawnAppServer === "function" ||
+            codexRpc.hasInitializedClient(bin)
+          ) {
             throw err;
           }
         }
       }
 
       const cleanEffort = normalizeEffortToken(effort);
+      const cleanApproval = resolveCodexApprovalPolicy(mode);
       if (detectQueueSupport(bin)) {
         const queueArgs = ["queue", "--thread", targetId, "--message", message, "--resume"];
         if (model) queueArgs.push("-c", `model=${JSON.stringify(model)}`);
         if (cleanEffort) queueArgs.push("-c", `model_reasoning_effort=${JSON.stringify(cleanEffort)}`);
+        if (cleanApproval) queueArgs.push("-c", `approval_policy=${JSON.stringify(cleanApproval)}`);
         if (cwd) queueArgs.push("-C", cwd);
         try {
           const { stdout, stderr } = await runExecCli(bin, queueArgs, { cwd, timeoutMs: 15_000, env: effectiveEnv });
@@ -377,6 +474,7 @@ export function createCodexAdapter({
       const args = ["exec", "resume", "--skip-git-repo-check"];
       if (model) args.push("-m", model);
       if (cleanEffort) args.push("-c", `model_reasoning_effort=${JSON.stringify(cleanEffort)}`);
+      if (cleanApproval) args.push("-c", `approval_policy=${JSON.stringify(cleanApproval)}`);
       args.push(targetId, "--json", message);
       const child = runSpawnCli({ bin, args, cwd, env: effectiveEnv, taskId, store, parseLine: parseCodexLine });
       return {
@@ -387,15 +485,36 @@ export function createCodexAdapter({
         pid: child.pid || null,
       };
     },
+    getLiveStatuses() {
+      return codexRpc.listActiveSessions();
+    },
     async inspect(task) {
-      if (task?.transport === "codex_app_server" || codexRpc.hasActiveTask(task?.taskId)) {
+      if (codexRpc.hasActiveTask(task?.taskId)) {
+        const live = task?.sessionId ? codexRpc.getSessionStatus(task.sessionId) : null;
+        if (live?.waiting) {
+          return {
+            status: "input_required",
+            statusMessage: task?.statusMessage || "Codex app-server waiting for user confirmation",
+            ...(task?.inputRequests ? { inputRequests: task.inputRequests } : {}),
+          };
+        }
+        return null;
+      }
+      if (task?.transport === "codex_app_server") {
         return null;
       }
       return await baseInspector(task);
     },
     async cancel(task, reason) {
-      if (task?.transport === "codex_app_server" || codexRpc.hasActiveTask(task?.taskId)) {
+      if (
+        task?.transport === "codex_app_server" ||
+        codexRpc.hasActiveTask(task?.taskId) ||
+        codexRpc.hasActiveSession(task?.sessionId)
+      ) {
         return await codexRpc.cancelTurn(task, reason);
+      }
+      if (task?.transport === "cua_ui") {
+        return await stopViaCua({ engine: "codex", cwd: task?.cwd || "", cuaClient });
       }
       return await baseCanceller(task, reason);
     },

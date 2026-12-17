@@ -3,6 +3,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { buildSilentCliEnv } from "../core/config.js";
 import { getAcpInstallHint } from "./acp-registry.js";
 import { resolveEcosystemPlatformRoots } from "./ecosystem-discovery.js";
 import {
@@ -17,6 +18,84 @@ const authStatusCache = new Map();
 const everythingCache = new Map();
 const globalBinDirsCache = new Map();
 const GLOBAL_BIN_DIRS_TTL_MS = 5000;
+let activeExecLookupBatch = null;
+let activeExecLookupDepth = 0;
+
+export function withExecutableLookupCache(fn) {
+  if (typeof fn !== "function") return undefined;
+  const isOuter = activeExecLookupDepth === 0;
+  if (isOuter) {
+    activeExecLookupBatch = {
+      dirEntries: new Map(),
+      npmRootEntries: new Map(),
+    };
+  }
+  activeExecLookupDepth += 1;
+  try {
+    return fn();
+  } finally {
+    activeExecLookupDepth -= 1;
+    if (activeExecLookupDepth === 0) {
+      activeExecLookupBatch = null;
+    }
+  }
+}
+
+export function getBatchDirEntryMap(dir, platform = PLATFORM) {
+  if (!activeExecLookupBatch || !dir) return undefined;
+  const cleanDir = String(dir).trim();
+  if (!cleanDir) return null;
+  const key = platform === "win32" ? cleanDir.toLowerCase() : cleanDir;
+  if (activeExecLookupBatch.dirEntries.has(key)) {
+    return activeExecLookupBatch.dirEntries.get(key);
+  }
+  try {
+    const names = readdirSync(cleanDir);
+    let entryMap;
+    if (platform === "win32") {
+      entryMap = new Map();
+      for (const name of names) {
+        const lower = name.toLowerCase();
+        if (!entryMap.has(lower)) entryMap.set(lower, name);
+      }
+    } else {
+      entryMap = new Set(names);
+    }
+    activeExecLookupBatch.dirEntries.set(key, entryMap);
+    return entryMap;
+  } catch (err) {
+    const code = err?.code;
+    const val = code === "ENOENT" || code === "ENOTDIR" ? null : "fallback";
+    activeExecLookupBatch.dirEntries.set(key, val);
+    return val;
+  }
+}
+
+function lookupExecutableInDir(dir, baseNames, exts, platform) {
+  const entryMap = getBatchDirEntryMap(dir, platform);
+  if (entryMap === null) return "";
+  if (entryMap && entryMap !== "fallback") {
+    for (const base of baseNames) {
+      for (const ext of exts) {
+        const target = base.endsWith(ext) ? base : `${base}${ext}`;
+        if (platform === "win32") {
+          const actual = entryMap.get(target.toLowerCase());
+          if (actual) return path.join(dir, actual);
+        } else if (entryMap.has(target)) {
+          return path.join(dir, target);
+        }
+      }
+    }
+    return "";
+  }
+  for (const base of baseNames) {
+    for (const ext of exts) {
+      const full = path.join(dir, base.endsWith(ext) ? base : `${base}${ext}`);
+      if (existsSync(full)) return full;
+    }
+  }
+  return "";
+}
 
 let cachedSqliteModule;
 function getSqliteSync() {
@@ -52,14 +131,15 @@ const OFFICIAL_INSTALL_HINTS = Object.freeze({
     "请先安装 Claude Code CLI：npm install -g @anthropic-ai/claude-code（参考官方文档 https://docs.anthropic.com/en/docs/claude-code ）。",
   codex:
     "请先安装 Codex CLI：npm install -g @openai/codex（或安装 Codex 桌面端 https://openai.com/codex ）。",
-  gemini: "请先安装 Gemini CLI：npm install -g @google/gemini-cli。",
+  gemini:
+    "请先打开 Google Gemini 桌面端（或浏览器 gemini.google.com 窗口）以通过 CUA 无障碍操控（agent_dispatch / agent_notify 或 desktop_inspect + desktop_act），或安装 Gemini CLI：npm install -g @google/gemini-cli。",
   opencode: "请先安装 OpenCode：npm install -g opencode-ai（参考 https://opencode.ai ）。",
   zcode:
     '请先安装 ZCode 桌面端（https://zcode.bigmodel.cn ）；安装后内置 CLI 入口通常位于 C:\\Program Files\\ZCode\\resources\\glm\\zcode.cjs 或 ~/.zcode/cli-shim/entry.cjs。',
   dsh: "请先安装 DeepSeek Harness（DSH）桌面端，或将其内置 CLI 目录加入 PATH。",
   antigravity: "请先安装并启动 Antigravity 桌面端（或安装 agy CLI）。",
   workbuddy: "请先安装并打开 WorkBuddy / CodeBuddy 桌面端。",
-  cursor: "请先安装 Cursor（https://www.cursor.com ）并打开桌面端。",
+  cursor: "请先安装 Cursor / Grok Build（https://www.cursor.com ）并打开桌面端。",
   windsurf: "请先安装 Windsurf（https://windsurf.com ）并打开桌面端。",
   trae: "请先安装 Trae 桌面端并打开窗口。",
   qoder: "请先安装 Qoder 桌面端并打开窗口。",
@@ -143,12 +223,8 @@ export function findExecutableOnPath(baseNames, { env = process.env, platform = 
     .filter(Boolean);
   const exts = platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
   for (const dir of dirs) {
-    for (const base of baseNames) {
-      for (const ext of exts) {
-        const full = path.join(dir, base.endsWith(ext) ? base : `${base}${ext}`);
-        if (existsSync(full)) return full;
-      }
-    }
+    const hit = lookupExecutableInDir(dir, baseNames, exts, platform);
+    if (hit) return hit;
   }
   return "";
 }
@@ -303,12 +379,8 @@ export function resolveExecutableWithOrigin(
   const exts = platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
   const fallbackDirs = findNvmAndNpmGlobalDirs({ env, home, platform });
   for (const dir of fallbackDirs) {
-    for (const base of baseNames) {
-      for (const ext of exts) {
-        const full = path.join(dir, base.endsWith(ext) ? base : `${base}${ext}`);
-        if (existsSync(full)) return { path: full, onPath: false, source: "nvm_npm" };
-      }
-    }
+    const hit = lookupExecutableInDir(dir, baseNames, exts, platform);
+    if (hit) return { path: hit, onPath: false, source: "nvm_npm" };
   }
 
   const targetEngine = engine || inferEngineFromBinNames(baseNames);
@@ -1356,7 +1428,7 @@ export function inspectClaudeAuth({
       timeout: 2500,
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
-      env,
+      env: buildSilentCliEnv(env),
     });
     const parsed = JSON.parse(String(out || "").trim());
     result = { loggedIn: Boolean(parsed?.loggedIn), reason: parsed?.loggedIn ? "auth_status" : "not_logged_in" };
@@ -1535,6 +1607,7 @@ export function applyAvailabilityToProbe(baseProbe, availability) {
       baseProbe?.desktopRunning !== undefined
         ? Boolean(baseProbe.desktopRunning)
         : Boolean(baseProbe?.windowDetected || baseProbe?.running),
+    desktopExecutable: String(baseProbe?.desktopExecutable || ""),
     issue: availability?.issue ?? null,
     nextStep: availability?.nextStep || "",
   };
@@ -1545,14 +1618,23 @@ export function applyAvailabilityToProbe(baseProbe, availability) {
     merged.queueSupported = false;
   }
   merged.activationMode = resolveActivationMode(merged, merged.issue);
+  merged.desktopLaunchable = Boolean(merged.desktopExecutable || merged.desktopInstalled);
+  merged.canLaunch = Boolean(
+    !merged.available &&
+      merged.installed &&
+      merged.desktopLaunchable &&
+      (merged.issue === ISSUE_CODES.NOT_RUNNING ||
+        merged.activationMode === ACTIVATION_MODES.NEEDS_DESKTOP_OPEN ||
+        Boolean(merged.desktopExecutable))
+  );
   return merged;
 }
 
 function buildDesktopOpenHint(engine, extraHint = "") {
   const label = DESKTOP_OPEN_LABELS[String(engine || "").toLowerCase()] || engine;
   return extraHint
-    ? `${label} 桌面版已安装但未运行，请手动打开 ${label} 桌面版（${extraHint}）。`
-    : `${label} 桌面版已安装但未运行，请手动打开 ${label} 桌面版以启用界面调度。`;
+    ? `${label} 桌面版已安装但未运行，可在工作台一键启动或手动打开 ${label} 桌面版（${extraHint}）。`
+    : `${label} 桌面版已安装但未运行，可在工作台一键启动或手动打开 ${label} 桌面版以启用界面调度。`;
 }
 
 function buildNotOnPathHint(engine, bin, hostLabel = "") {
@@ -1740,13 +1822,23 @@ export function evaluateEngineAvailability(
       const loginCmd = onPath ? "gemini" : `"${bin}"`;
       return {
         issue: ISSUE_CODES.NOT_LOGGED_IN,
-        nextStep: `Gemini CLI 尚未登录，请先交互运行 ${loginCmd} 完成登录，或配置环境变量 GEMINI_API_KEY。`,
+        nextStep: `Gemini CLI 尚未登录，请先交互运行 ${loginCmd} 完成登录（或配置环境变量 GEMINI_API_KEY），也可直接打开 Google Gemini 桌面端改走 CUA 无障碍通道调度。`,
       };
     }
     if (onPath === false) {
       return buildNotOnPathHint(probe.engine, bin, probe.hostLabel || "");
     }
     return { issue: null, nextStep: "" };
+  }
+
+  if (engine === "gemini" && probe?.desktopInstalled && !probe?.available && !probe?.cliInstalled) {
+    return {
+      issue: ISSUE_CODES.NOT_RUNNING,
+      nextStep: buildDesktopOpenHint(
+        "gemini",
+        "桌面端无 CLI/CDP 发消息接口，打开窗口后自动走 CUA 无障碍通道收发消息"
+      ),
+    };
   }
 
   if (engine === "pi" && bin && /^pi_/i.test(String(probe?.transport || ""))) {
@@ -1770,7 +1862,10 @@ export function evaluateEngineAvailability(
     return { issue: null, nextStep: "" };
   }
 
-  if (probe.transport === "acp") {
+  if (
+    probe.transport === "acp" ||
+    (!probe.desktopInstalled && !probe.cliInstalled && !probe.executable && !probe.running && !probe.windowDetected)
+  ) {
     return {
       issue: ISSUE_CODES.NOT_INSTALLED,
       nextStep:

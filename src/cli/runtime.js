@@ -11,6 +11,7 @@ import { createRequire } from "node:module";
 import dotenv from "dotenv";
 import { TUNNEL_PROVIDERS, startTunnel } from "./tunnel.js";
 import { isQuickTunnelMode } from "../core/config.js";
+import { isLinuxDesktopEnabled } from "../tools/linux-desktop.js";
 import { renderQrTerminal } from "../ui/qr.js";
 
 const require = createRequire(import.meta.url);
@@ -24,6 +25,56 @@ const {
 
 export const home = path.join(os.homedir(), ".local-mcp");
 export const entry = fileURLToPath(new URL("../../bin/cli.js", import.meta.url));
+export function resolveCliDesktopCapabilities({ platform = process.platform, mode = "read", env = process.env } = {}) {
+  const enabled = platform === "linux" && mode === "full" && isLinuxDesktopEnabled(env) ? "1" : "0";
+  return {
+    ALLOW_GUI: enabled,
+    ALLOW_SCREENSHOT: enabled,
+    ALLOW_OPEN: enabled,
+  };
+}
+export function buildCliRuntimeEnv({
+  mode = "read",
+  root = process.cwd(),
+  runtimeDir = home,
+  instanceId = "cli",
+  port = 8787,
+  connectionMode = "local",
+  tunnelMode = "",
+  publicMcpUrl = "",
+  secretKey = "",
+  cliManaged = "1",
+  uiLanguage = "",
+  platform = process.platform,
+  baseEnv = process.env,
+} = {}) {
+  const key = secretKey || randomUUID();
+  const full = mode === "full" ? "1" : "0";
+  const desktopCaps = resolveCliDesktopCapabilities({ platform, mode, env: baseEnv });
+  const envPatch = {
+    PORT: String(port),
+    CONNECTION_MODE: connectionMode,
+    MCP_PATH: "/mcp",
+    PUBLIC_MCP_URL: publicMcpUrl,
+    ...(tunnelMode ? { TUNNEL_MODE: tunnelMode } : {}),
+    DOTENV_CONFIG_PATH: path.join(runtimeDir, "unused-" + key),
+    SECRET_KEY: key,
+    LOCAL_CONTROL_ROOTS: root,
+    LOCALMCP_INSTANCE_ID: instanceId,
+    LOCAL_MCP_CLI_MANAGED: cliManaged,
+    LOCALMCP_RUNTIME_DIR: runtimeDir,
+    ALLOW_WRITES: mode === "read" ? "0" : "1",
+    ALLOW_SHELL: full,
+    ALLOW_UNSAFE_SHELL: full,
+    ALLOW_AGENTS: full,
+    ALLOW_APPLESCRIPT: "0",
+    ...desktopCaps,
+  };
+  if (uiLanguage) {
+    envPatch.UI_LANGUAGE = uiLanguage;
+  }
+  return { ...baseEnv, ...envPatch };
+}
 export function resolveCliHome(profile = "") {
   const slug = sanitizeProfileSlug(profile);
   return slug ? path.join(home, "profiles", slug) : home;
@@ -137,7 +188,7 @@ export async function start(config, lang, t) {
   fs.mkdirSync(profileHome, { recursive: true, mode: 0o700 });
   if (await state(config.profile)) throw Error(t("Already running", "已有实例运行中", "すでにインスタンスが稼働中です"));
   if (config.daemon && !process.send) {
-    const daemonArgs = [entry, "--lang", lang, ...(config.profile ? ["--profile", config.profile] : [])];
+    const daemonArgs = ["--optimize-for-size", entry, "--lang", lang, ...(config.profile ? ["--profile", config.profile] : [])];
     const child = spawn(process.execPath, daemonArgs, { cwd: process.cwd(), detached: true, windowsHide: true,
         stdio: ["ignore", "ignore", "ignore", "ipc"] });
     const waitMs = config.tunnel === "local" ? 30000 : config.tunnel === "tailscale_funnel" ? 180000 : 60000;
@@ -203,13 +254,22 @@ async function runServer(config, profileHome = home, instanceId = "cli", t = (en
 
   let isLocal = config.tunnel === "local";
   const key = config.secretKey || randomUUID();
-  const full = config.mode === "full" ? "1" : "0";
-  Object.assign(process.env, { PORT: String(boundPort), CONNECTION_MODE: isLocal ? "local" : "tunnel", MCP_PATH: "/mcp",
-    PUBLIC_MCP_URL: "", DOTENV_CONFIG_PATH: file("unused-" + key, profileHome), SECRET_KEY: key, LOCAL_CONTROL_ROOTS: config.root,
-    LOCALMCP_INSTANCE_ID: instanceId, LOCAL_MCP_CLI_MANAGED: "1",
-    ALLOW_WRITES: config.mode === "read" ? "0" : "1", ALLOW_SHELL: full, ALLOW_UNSAFE_SHELL: full,
-    ALLOW_AGENTS: full, ALLOW_APPLESCRIPT: "0", ALLOW_GUI: "0", ALLOW_SCREENSHOT: "0", ALLOW_OPEN: "0" });
-  process.env.LOCALMCP_RUNTIME_DIR = profileHome;
+  Object.assign(
+    process.env,
+    buildCliRuntimeEnv({
+      mode: config.mode,
+      root: config.root,
+      runtimeDir: profileHome,
+      instanceId,
+      port: boundPort,
+      connectionMode: isLocal ? "local" : "tunnel",
+      publicMcpUrl: "",
+      secretKey: key,
+      cliManaged: "1",
+      platform: process.platform,
+      baseEnv: process.env,
+    })
+  );
   process.chdir(config.root);
   const { httpServer, config: serverConfig } = await import("../server.js");
 

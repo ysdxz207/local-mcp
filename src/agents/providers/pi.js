@@ -8,6 +8,7 @@ import {
   inspectPiAuth,
 } from "../availability.js";
 import { normalizeEffortToken, resolveEngineDispatchDefaults } from "../model-catalog.js";
+import { resolvePiPermissionMode } from "../permission-modes.js";
 import { sanitizeSensitiveText } from "../store.js";
 import { createTaskDiskLogger } from "../task-log.js";
 import { createBinResolver, guardMacAppQuarantine, resolveCwdPath } from "./bin-resolve.js";
@@ -106,6 +107,7 @@ export function createPiAdapter({
       });
     }
     run.diskLogger?.logExit?.({ code: status === "failed" ? 1 : 0, status });
+    run.settleResolve?.(status);
     if (run.entry) touchIdleTimer(run.entry);
   }
 
@@ -129,6 +131,13 @@ export function createPiAdapter({
         return;
       }
       if (method === "notify" || method === "setStatus" || method === "setWidget") return;
+      if (entry.permissionMode === "auto" && method === "confirm") {
+        run.diskLogger?.logEvent?.("extension_ui_auto_approved", String(evt.title || evt.message || method));
+        try {
+          entry.rpc.sendRaw({ type: "extension_ui_response", id: reqId, confirmed: true });
+        } catch {}
+        return;
+      }
       const title = sanitizeSensitiveText(String(evt.title || evt.message || `Pi UI request (${method})`));
       const options = Array.isArray(evt.options) && evt.options.length > 0
         ? evt.options.map((opt) =>
@@ -229,15 +238,19 @@ export function createPiAdapter({
     }
   }
 
-  async function acquireSession({ bin, cwd, sessionId = "", model = "", effort = "" } = {}) {
+  async function acquireSession({ bin, cwd, sessionId = "", model = "", effort = "", mode = "" } = {}) {
     if (closing) throw new Error("Pi RPC provider is closed.");
     const cleanSid = String(sessionId || "").trim();
     const cleanModel = String(model || "").trim();
     const cleanEffort = normalizeEffortToken(effort);
+    const cleanMode = resolvePiPermissionMode(mode);
+    const wantReadOnlyTools = cleanMode === "read-only";
     const key = cleanSid ? `sid:${cleanSid}` : `cwd:${cwd}`;
     const existing = sessions.get(key);
-    if (existing && !existing.rpc.closed) {
+    const toolsChanged = Boolean(existing && cleanMode && Boolean(existing.readOnlyTools) !== wantReadOnlyTools);
+    if (existing && !existing.rpc.closed && !toolsChanged) {
       clearIdleTimer(existing);
+      if (cleanMode) existing.permissionMode = cleanMode;
       if (cleanModel && existing.lastModel !== cleanModel) {
         const slashIdx = cleanModel.indexOf("/");
         const setModelCmd =
@@ -268,6 +281,9 @@ export function createPiAdapter({
     if (cleanEffort) {
       args.push("--thinking", cleanEffort);
     }
+    if (wantReadOnlyTools) {
+      args.push("--tools", "read,grep,find,ls");
+    }
 
     const entry = {
       key,
@@ -275,6 +291,8 @@ export function createPiAdapter({
       sessionId: cleanSid,
       lastModel: cleanModel,
       lastEffort: cleanEffort,
+      permissionMode: cleanMode || "default",
+      readOnlyTools: wantReadOnlyTools,
       isStreaming: false,
       idleTimer: null,
       activeRun: null,
@@ -347,6 +365,8 @@ export function createPiAdapter({
         supportsPush: Boolean(bin),
         foregroundPush: false,
         queueSupported: Boolean(cliReady),
+        steerSupported: Boolean(bin),
+        interruptSupported: Boolean(bin),
         bundledBin: Boolean(bin),
         windowDetected: false,
         transport: bin ? "pi_rpc" : "none",
@@ -363,7 +383,7 @@ export function createPiAdapter({
       });
       return applyAvailabilityToProbe(baseProbe, availability);
     },
-    async dispatch({ prompt, cwd, model = "", effort = "", taskId, store } = {}) {
+    async dispatch({ prompt, cwd, model = "", effort = "", mode = "", taskId, store } = {}) {
       const bin = findBin();
       if (!bin) throw new Error("Pi CLI is not installed on this machine.");
       await guardMacAppQuarantine({ engine: "pi", bin, checkQuarantine, allowCuaFallback: false });
@@ -375,7 +395,7 @@ export function createPiAdapter({
         env: effectiveEnv,
         allowNativeFallback: true,
       });
-      const entry = await acquireSession({ bin, cwd: resolvedCwd, model: effectiveModel, effort: effectiveEffort });
+      const entry = await acquireSession({ bin, cwd: resolvedCwd, model: effectiveModel, effort: effectiveEffort, mode });
 
       const diskLogger =
         taskId && store
@@ -391,6 +411,10 @@ export function createPiAdapter({
           : null;
       diskLogger?.logStart?.({ pid: entry.rpc.pid || null });
 
+      let settleResolve = null;
+      const settlePromise = new Promise((r) => {
+        settleResolve = r;
+      });
       const run = {
         taskId: taskId || `pi_rpc_${Date.now()}`,
         sessionId: entry.sessionId,
@@ -401,6 +425,8 @@ export function createPiAdapter({
         hasStreamedDeltas: false,
         lastError: "",
         settled: false,
+        settleResolve,
+        settlePromise,
       };
       entry.activeRun = run;
       activeRunsByTaskId.set(run.taskId, run);
@@ -437,12 +463,56 @@ export function createPiAdapter({
         foregroundVisible: false,
       };
     },
-    async pushMessage({ targetId = "", message, cwd, model = "", effort = "", taskId, store } = {}) {
+    async getSessionStatus(sessionId) {
+      const cleanSid = String(sessionId || "").trim();
+      if (!cleanSid) return { status: "idle", busy: false, waiting: false };
+      for (const item of pendingUiRequests.values()) {
+        if (item.sessionId === cleanSid) {
+          return {
+            status: "waiting",
+            busy: true,
+            waiting: true,
+            taskId: item.taskId,
+            reason: "Pi RPC waiting for extension UI confirmation",
+          };
+        }
+      }
+      const entry = sessions.get(`sid:${cleanSid}`);
+      if (entry && !entry.rpc?.closed && (entry.isStreaming || (entry.activeRun && !entry.activeRun.settled))) {
+        return {
+          status: "busy",
+          busy: true,
+          waiting: false,
+          taskId: entry.activeRun?.taskId || "",
+          reason: "Pi RPC session is streaming",
+        };
+      }
+      return { status: "idle", busy: false, waiting: false };
+    },
+    async steer({ targetId = "", message, cwd, model = "", effort = "", mode = "", taskId, store } = {}) {
+      const cleanSid = String(targetId || "").trim();
+      const existing = cleanSid ? sessions.get(`sid:${cleanSid}`) : null;
+      if (!existing || existing.rpc?.closed || (!existing.isStreaming && (!existing.activeRun || existing.activeRun.settled))) {
+        return { supported: false, reason: "no_active_pi_rpc_turn" };
+      }
+      return await this.pushMessage({
+        targetId: cleanSid,
+        message,
+        cwd,
+        model,
+        effort,
+        mode,
+        deliveryMode: "steer",
+        taskId,
+        store,
+      });
+    },
+    async pushMessage({ targetId = "", message, cwd, model = "", effort = "", mode = "", deliveryMode = "auto", taskId, store } = {}) {
       const bin = findBin();
       if (!bin) throw new Error("Pi CLI is not installed on this machine.");
       await guardMacAppQuarantine({ engine: "pi", bin, checkQuarantine, allowCuaFallback: false });
       const resolvedCwd = resolveCwdPath(cwd) || effectiveHome;
-      const entry = await acquireSession({ bin, cwd: resolvedCwd, sessionId: targetId, model, effort });
+      const entry = await acquireSession({ bin, cwd: resolvedCwd, sessionId: targetId, model, effort, mode });
 
       const diskLogger =
         taskId && store
@@ -459,6 +529,43 @@ export function createPiAdapter({
       diskLogger?.logStart?.({ pid: entry.rpc.pid || null });
 
       if (entry.isStreaming && entry.activeRun && !entry.activeRun.settled) {
+        if (deliveryMode === "queue") {
+          try {
+            await entry.rpc.command({ type: "follow_up", message }, 10_000);
+          } catch {
+            await entry.rpc.command({ type: "prompt", message, streamingBehavior: "followUp" }, 10_000);
+          }
+          if (store && taskId) {
+            store.updateTask(taskId, {
+              sessionId: entry.sessionId,
+              status: "completed",
+              statusMessage: `Queued follow-up in Pi session (${entry.sessionId.slice(0, 8)})`,
+              transport: "pi_rpc",
+              foregroundVisible: false,
+              remoteStopSupported: true,
+              result: {
+                summary: `Queued follow-up on Pi session ${entry.sessionId}.`,
+                sessionId: entry.sessionId,
+                queued: true,
+                queueStrategy: "pi_follow_up",
+                targetTaskId: entry.activeRun.taskId,
+              },
+              ...(diskLogger?.logPath ? { logPath: diskLogger.logPath } : {}),
+            });
+          }
+          diskLogger?.logExit?.({ code: 0, status: "completed" });
+          return {
+            delivered: true,
+            steered: false,
+            queued: true,
+            queueStrategy: "pi_follow_up",
+            targetTaskId: entry.activeRun.taskId,
+            sessionId: entry.sessionId,
+            transport: "pi_rpc",
+            foregroundVisible: false,
+            pid: entry.rpc.pid || null,
+          };
+        }
         await entry.rpc.command({ type: "steer", message }, 10_000);
         if (store && taskId) {
           store.updateTask(taskId, {
@@ -468,7 +575,13 @@ export function createPiAdapter({
             transport: "pi_rpc",
             foregroundVisible: false,
             remoteStopSupported: true,
-            result: { summary: `Steered active Pi turn on ${entry.sessionId}.`, sessionId: entry.sessionId },
+            result: {
+              summary: `Steered active Pi turn on ${entry.sessionId}.`,
+              sessionId: entry.sessionId,
+              steered: true,
+              steerStrategy: "pi_steer",
+              targetTaskId: entry.activeRun.taskId,
+            },
             ...(diskLogger?.logPath ? { logPath: diskLogger.logPath } : {}),
           });
         }
@@ -476,6 +589,8 @@ export function createPiAdapter({
         return {
           delivered: true,
           steered: true,
+          steerStrategy: "pi_steer",
+          targetTaskId: entry.activeRun.taskId,
           queued: true,
           sessionId: entry.sessionId,
           transport: "pi_rpc",
@@ -484,6 +599,10 @@ export function createPiAdapter({
         };
       }
 
+      let settleResolve = null;
+      const settlePromise = new Promise((r) => {
+        settleResolve = r;
+      });
       const run = {
         taskId: taskId || `pi_rpc_${Date.now()}`,
         sessionId: entry.sessionId,
@@ -494,6 +613,8 @@ export function createPiAdapter({
         hasStreamedDeltas: false,
         lastError: "",
         settled: false,
+        settleResolve,
+        settlePromise,
       };
       entry.activeRun = run;
       activeRunsByTaskId.set(run.taskId, run);
@@ -569,13 +690,46 @@ export function createPiAdapter({
       };
     },
     async cancel(task, reason = "Cancelled by caller") {
-      const run = task?.taskId ? activeRunsByTaskId.get(task.taskId) : null;
+      let run = task?.taskId ? activeRunsByTaskId.get(task.taskId) : null;
+      const cleanSid = String(task?.sessionId || "").trim();
+      if (!run && cleanSid) {
+        const entry = sessions.get(`sid:${cleanSid}`);
+        if (entry?.activeRun && !entry.activeRun.settled) {
+          run = entry.activeRun;
+        } else {
+          for (const candidate of activeRunsByTaskId.values()) {
+            if (candidate.sessionId === cleanSid && !candidate.settled) {
+              run = candidate;
+              break;
+            }
+          }
+        }
+      }
+      const pending =
+        (task?.taskId ? pendingUiRequests.get(task.taskId) : null) ||
+        (cleanSid ? Array.from(pendingUiRequests.values()).find((item) => item.sessionId === cleanSid) : null);
+      if (pending) {
+        pendingUiRequests.delete(pending.taskId);
+        try {
+          pending.entry.rpc.sendRaw({ type: "extension_ui_response", id: pending.requestId, cancelled: true });
+        } catch {}
+      }
       if (!run || run.settled) {
+        const entry = cleanSid ? sessions.get(`sid:${cleanSid}`) : null;
+        if (entry && !entry.rpc?.closed && entry.isStreaming) {
+          await entry.rpc.command({ type: "abort" }, 5000).catch(() => {});
+          entry.isStreaming = false;
+          return { processKilled: true, remoteStopSupported: true, transport: "pi_rpc" };
+        }
         return { processKilled: false, remoteStopSupported: true };
       }
       await run.entry?.rpc?.command?.({ type: "abort" }, 5000).catch(() => {});
+      if (!run.settled && run.settlePromise) {
+        await Promise.race([run.settlePromise, new Promise((r) => setTimeout(r, 1500))]);
+      }
+      if (run.entry) run.entry.isStreaming = false;
       finishRun(run, { status: "cancelled", statusMessage: reason });
-      return { processKilled: true, remoteStopSupported: true };
+      return { processKilled: true, remoteStopSupported: true, transport: "pi_rpc" };
     },
     async close() {
       closing = true;

@@ -9,6 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import zlib from "node:zlib";
 
 import { createAgentHub } from "../../src/agents/hub.js";
 import { createAuditLogger } from "../../src/core/audit.js";
@@ -22,11 +23,13 @@ import {
   buildIceBindingRequest,
   buildIceBindingSuccess,
   classifyDirectRoute,
+  gatherLocalHostCandidates,
   isStunPacket,
   parseStunMessage,
   STUN_BINDING_REQUEST,
   STUN_BINDING_RESPONSE,
 } from "../../src/ui/webrtc/stun-ice.js";
+import { resolveFinalRouteKind } from "../../src/ui/public/webrtc-p2p.js";
 
 function resolvePythonPlaywrightBin() {
   const candidates = process.platform === "win32" ? ["python", "py"] : ["python3", "python"];
@@ -444,11 +447,31 @@ async function createNodeTestDataChannelClient({ serverAnswerSdp, clientCert, cl
 }
 
 test("WebRTC P2P security gate, STUN srflx classification, DataChannel cutover, terminal RPC, 0ms WS fallback, and clean UDP teardown", async (t) => {
-  // 1. Verify route classification covers LAN private IPv4/loopback vs global IPv6 / public STUN srflx P2P
+  // 1. Verify route classification covers loopback/same-host local vs LAN private IPv4 vs global IPv6 / public STUN srflx P2P
   assert.equal(classifyDirectRoute({ localAddress: "192.168.1.10", remoteAddress: "192.168.1.25", localType: "host", remoteType: "prflx" }), "lan");
-  assert.equal(classifyDirectRoute({ localAddress: "127.0.0.1", remoteAddress: "127.0.0.1", localType: "host", remoteType: "prflx" }), "lan");
+  assert.equal(classifyDirectRoute({ localAddress: "127.0.0.1", remoteAddress: "127.0.0.1", localType: "host", remoteType: "prflx" }), "local");
+  assert.equal(classifyDirectRoute({ localAddress: "::1", remoteAddress: "::1", localType: "host", remoteType: "prflx" }), "local");
+  assert.equal(
+    classifyDirectRoute({
+      localAddress: "192.168.1.10",
+      remoteAddress: "192.168.1.10",
+      localType: "host",
+      remoteType: "prflx",
+      localHostIps: new Set(["127.0.0.1", "192.168.1.10"]),
+    }),
+    "local"
+  );
   assert.equal(classifyDirectRoute({ localAddress: "192.168.1.10", remoteAddress: "203.0.113.45", localType: "srflx", remoteType: "srflx" }), "p2p");
   assert.equal(classifyDirectRoute({ localAddress: "2408:8207::1", remoteAddress: "2409:8a55::2", localType: "host", remoteType: "host" }), "p2p");
+  assert.equal(resolveFinalRouteKind("local", { localType: "host", remoteType: "host" }, { localIp: "127.0.0.1", remoteIp: "127.0.0.1" }), "local");
+  assert.equal(resolveFinalRouteKind("lan", { localType: "host", remoteType: "host", localIp: "192.168.1.10", remoteIp: "192.168.1.10" }, null), "local");
+  assert.equal(resolveFinalRouteKind("lan", { localType: "host", remoteType: "host", localIp: "192.168.1.10", remoteIp: "192.168.1.25" }, null), "lan");
+
+  const gathered = gatherLocalHostCandidates({ udp4Port: 45123, udp6Port: 0, includeLoopback: true });
+  assert.equal(gathered[0]?.ip, "127.0.0.1");
+  if (gathered.length > 1) {
+    assert.ok(gathered[0].priority >= gathered[1].priority);
+  }
 
   // 2. Local mock STUN server to deterministically verify server-reflexive (srflx) discovery over the bound ICE UDP socket
   const mockStun = dgram.createSocket("udp4");
@@ -598,7 +621,7 @@ test("WebRTC P2P security gate, STUN srflx classification, DataChannel cutover, 
   dcClient.sendJson({ type: "ping", ts: 101, probe: "p2p_verify" });
   const pongMsg = await dcClient.waitForJson((m) => m.type === "pong" && m.ts === 101);
   assert.equal(pongMsg.transport, "p2p");
-  assert.equal(pongMsg.routeKind, "lan");
+  assert.equal(pongMsg.routeKind, "local");
   assert.equal(router.getLiveClientCounts().webrtcOpen, 1);
 
   // Open a real shell and subscribe to it over DataChannel
@@ -685,6 +708,264 @@ test("WebRTC P2P security gate, STUN srflx classification, DataChannel cutover, 
 
   ws.close();
   ws2.close();
+  await delay(50);
+  assert.equal(router.webrtcMgr.getActiveCount(), 0);
+});
+
+function buildSolidTestPng(width = 64, height = 64) {
+  const crcTable = new Uint32Array(256);
+  for (let n = 0; n < 256; n += 1) {
+    let c = n;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    }
+    crcTable[n] = c >>> 0;
+  }
+  const crc32 = (buf) => {
+    let c = 0xffffffff;
+    for (let i = 0; i < buf.length; i += 1) {
+      c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+    }
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const makeChunk = (type, data) => {
+    const tBuf = Buffer.from(type, "ascii");
+    const lenBuf = Buffer.alloc(4);
+    lenBuf.writeUInt32BE(data.length, 0);
+    const crcBuf = Buffer.alloc(4);
+    crcBuf.writeUInt32BE(crc32(Buffer.concat([tBuf, data])), 0);
+    return Buffer.concat([lenBuf, tBuf, data, crcBuf]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // RGB
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+  const stride = 1 + width * 3;
+  const raw = Buffer.alloc(stride * height);
+  for (let y = 0; y < height; y += 1) {
+    raw[y * stride] = 0;
+    for (let x = 0; x < width; x += 1) {
+      const off = y * stride + 1 + x * 3;
+      raw[off] = (x * 7 + y * 3) & 0xff;
+      raw[off + 1] = (x * 5 + y * 11) & 0xff;
+      raw[off + 2] = (x * 13 + y * 2) & 0xff;
+    }
+  }
+  const idat = zlib.deflateSync(raw);
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    makeChunk("IHDR", ihdr),
+    makeChunk("IDAT", idat),
+    makeChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+async function fetchP2pHttpOverDc(dcClient, id, reqPath, timeoutMs = 8000) {
+  const t0 = performance.now();
+  dcClient.sendJson({ type: "p2p_http_req", id, path: reqPath });
+  const first = await dcClient.waitForJson(
+    (m) => (m.type === "p2p_http_head" || m.type === "p2p_http_err") && m.id === id,
+    timeoutMs
+  );
+  if (first.type === "p2p_http_err") {
+    return {
+      isError: true,
+      elapsedMs: Math.round((performance.now() - t0) * 10) / 10,
+      ...first,
+    };
+  }
+  const chunks = [];
+  let expectedSeq = 0;
+  while (true) {
+    const frame = await dcClient.waitForJson(
+      (m) =>
+        (m.type === "p2p_http_chunk" || m.type === "p2p_http_end" || m.type === "p2p_http_err") &&
+        m.id === id,
+      timeoutMs
+    );
+    if (frame.type === "p2p_http_err") {
+      return {
+        isError: true,
+        elapsedMs: Math.round((performance.now() - t0) * 10) / 10,
+        ...frame,
+      };
+    }
+    if (frame.type === "p2p_http_chunk") {
+      assert.equal(frame.seq, expectedSeq, `Expected sequential chunk seq=${expectedSeq}, got ${frame.seq}`);
+      expectedSeq += 1;
+      chunks.push(Buffer.from(String(frame.data || ""), "base64"));
+      continue;
+    }
+    const body = Buffer.concat(chunks);
+    assert.equal(body.length, first.totalBytes, "Reassembled P2P HTTP bytes must match head.totalBytes");
+    assert.equal(frame.totalChunks, expectedSeq, "End totalChunks must match received chunk count");
+    return {
+      isError: false,
+      elapsedMs: Math.round((performance.now() - t0) * 10) / 10,
+      status: first.status,
+      contentType: first.contentType,
+      headers: first.headers || {},
+      totalBytes: first.totalBytes,
+      chunkCount: expectedSeq,
+      body,
+    };
+  }
+}
+
+test("WebRTC P2P DataChannel direct file & image transport: JSON code file, binary image preview/raw, and strict allowlist rejection", async (t) => {
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "lmcp-webrtc-p2p-media-"));
+  const secret = "webrtc-p2p-media-secret-2026";
+  const { router, repo, hub } = createTestHarness({
+    tmpRoot,
+    secret,
+    webrtcOpts: { enableStun: false, enableIpv6: false },
+  });
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
+    const handled = await router.handle(req, res, url);
+    if (!handled && !res.headersSent) {
+      res.writeHead(404);
+      res.end("not found");
+    }
+  });
+  server.on("upgrade", (req, socket, head) => {
+    const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
+    if (!router.handleUpgrade(req, socket, head, url)) {
+      socket.destroy();
+    }
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const port = server.address().port;
+  const origin = `http://127.0.0.1:${port}`;
+  let ws = null;
+  let dcClient = null;
+  t.after(async () => {
+    try { dcClient?.close({ immediate: true }); } catch {}
+    try { ws?.close(); } catch {}
+    router.close();
+    await hub.close();
+    server.closeAllConnections?.();
+    await new Promise((r) => server.close(r));
+    await delay(80);
+    try {
+      rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 12, retryDelay: 100 });
+    } catch {}
+  });
+
+  // Seed a multi-chunk (~36 KB) code file and a real PNG image
+  const codeLines = [];
+  for (let i = 1; i <= 500; i += 1) {
+    codeLines.push(`export function p2pLine_${i}(x) { return x * ${i} + "P2P_DIRECT_MARKER_${i}"; }`);
+  }
+  const expectedCode = codeLines.join("\n") + "\n";
+  const codeFilePath = path.join(repo, "p2p-sample.js");
+  writeFileSync(codeFilePath, expectedCode, "utf8");
+
+  const pngBytes = buildSolidTestPng(128, 128);
+  const pngFilePath = path.join(repo, "p2p-sample.png");
+  writeFileSync(pngFilePath, pngBytes);
+
+  // Authenticate and open WebSocket + DTLS/SCTP DataChannel
+  const loginRes = await fetch(`${origin}/api/ui/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: origin },
+    body: JSON.stringify({ key: secret }),
+  });
+  assert.equal(loginRes.status, 200);
+  const cookie = loginRes.headers.get("set-cookie").split(";")[0];
+
+  ws = await openRawWebSocket({ port, reqPath: "/api/ui/ws", headers: { Cookie: cookie, Origin: origin } });
+  await ws.waitForFrame((f) => f.json?.type === "connected");
+
+  const clientCert = generateSelfSignedDtlsCert();
+  const clientUfrag = "m2uf";
+  const clientPwd = "m2pwd1234567890123456789";
+  const offerSdp = [
+    "v=0",
+    "o=- 12345 2 IN IP4 127.0.0.1",
+    "s=-",
+    "t=0 0",
+    "a=group:BUNDLE 0",
+    "m=application 9 UDP/DTLS/SCTP webrtc-datachannel",
+    "c=IN IP4 0.0.0.0",
+    `a=ice-ufrag:${clientUfrag}`,
+    `a=ice-pwd:${clientPwd}`,
+    `a=fingerprint:sha-256 ${clientCert.fingerprintSha256}`,
+    "a=setup:actpass",
+    "a=mid:0",
+    "a=sctp-port:5000",
+    "a=max-message-size:262144",
+    "",
+  ].join("\r\n");
+
+  ws.sendJson({ type: "webrtc_offer", attemptId: "att-media", sdp: offerSdp });
+  const ansFrame = await ws.waitForFrame((f) => f.json?.type === "webrtc_answer" && f.json?.attemptId === "att-media");
+  dcClient = await createNodeTestDataChannelClient({
+    serverAnswerSdp: ansFrame.json.sdp,
+    clientCert,
+    clientUfrag,
+    clientPwd,
+  });
+  dcClient.sendJson({ type: "ping", ts: 1 });
+  const pong = await dcClient.waitForJson((m) => m.type === "pong" && m.ts === 1);
+  assert.equal(pong.transport, "p2p");
+
+  // (a) Code file JSON over P2P DataChannel (/api/ui/workspace/file)
+  const filePathQuery = `/api/ui/workspace/file?path=${encodeURIComponent(codeFilePath)}&full=1`;
+  const p2pFileRes = await fetchP2pHttpOverDc(dcClient, "req-code-1", filePathQuery);
+  assert.equal(p2pFileRes.isError, false, `Expected success for code file, got: ${JSON.stringify(p2pFileRes)}`);
+  assert.equal(p2pFileRes.status, 200);
+  assert.ok(p2pFileRes.chunkCount >= 2, `Expected multi-chunk transfer for ~36 KB JSON, got ${p2pFileRes.chunkCount} chunks`);
+  const parsedFileJson = JSON.parse(p2pFileRes.body.toString("utf8"));
+  assert.equal(parsedFileJson.ok, true);
+  assert.equal(parsedFileJson.kind, "text");
+  assert.equal(parsedFileJson.content, expectedCode);
+
+  // (b) Image preview & raw binary bytes over P2P DataChannel (/api/ui/workspace/file-raw)
+  const previewPathQuery = `/api/ui/workspace/file-raw?path=${encodeURIComponent(pngFilePath)}&mode=preview&w=1600`;
+  const [p2pPreviewRes, httpPreviewRes] = await Promise.all([
+    fetchP2pHttpOverDc(dcClient, "req-img-preview", previewPathQuery),
+    fetch(`${origin}${previewPathQuery}`, { headers: { Cookie: cookie } }),
+  ]);
+  assert.equal(p2pPreviewRes.isError, false, `Expected success for image preview, got: ${JSON.stringify(p2pPreviewRes)}`);
+  assert.equal(p2pPreviewRes.status, 200);
+  const httpPreviewBytes = Buffer.from(await httpPreviewRes.arrayBuffer());
+  assert.ok(p2pPreviewRes.body.length > 0, "Image preview body must be non-empty");
+  assert.deepEqual(p2pPreviewRes.body, httpPreviewBytes, "P2P image preview bytes must match HTTP byte-for-byte");
+  assert.equal(Number(p2pPreviewRes.headers["x-original-size"]), pngBytes.length);
+
+  const rawPathQuery = `/api/ui/workspace/file-raw?path=${encodeURIComponent(pngFilePath)}&mode=raw`;
+  const p2pRawRes = await fetchP2pHttpOverDc(dcClient, "req-img-raw", rawPathQuery);
+  assert.equal(p2pRawRes.isError, false);
+  assert.equal(p2pRawRes.status, 200);
+  assert.deepEqual(p2pRawRes.body, pngBytes, "P2P raw PNG bytes must match source PNG byte-for-byte");
+
+  console.log(
+    `[p2p-media-bench] code(${p2pFileRes.totalBytes}B, ${p2pFileRes.chunkCount} chunks)=${p2pFileRes.elapsedMs}ms | preview(${p2pPreviewRes.totalBytes}B)=${p2pPreviewRes.elapsedMs}ms | rawPng(${p2pRawRes.totalBytes}B)=${p2pRawRes.elapsedMs}ms`
+  );
+
+  // (c) Strict read-only allowlist: reject mutations, non-allowlisted endpoints, and path traversal
+  const forbiddenPaths = [
+    "/api/ui/settings",
+    `/api/ui/workspace/delete?path=${encodeURIComponent(codeFilePath)}`,
+    "/api/ui/workspace/file/../../settings",
+    "/api/ui/shell/open",
+    "https://evil.example/api/ui/workspace/file?path=x",
+    "//evil.example/api/ui/workspace/file?path=x",
+  ];
+  for (let i = 0; i < forbiddenPaths.length; i += 1) {
+    const rej = await fetchP2pHttpOverDc(dcClient, `req-forbid-${i}`, forbiddenPaths[i]);
+    assert.equal(rej.isError, true, `Expected rejection for forbidden path: ${forbiddenPaths[i]}`);
+    assert.equal(rej.status, 403);
+    assert.equal(rej.code, "P2P_PATH_FORBIDDEN");
+  }
+
+  dcClient.close({ immediate: true });
+  ws.close();
   await delay(50);
   assert.equal(router.webrtcMgr.getActiveCount(), 0);
 });
@@ -831,24 +1112,27 @@ with sync_playwright() as p:
     page.wait_for_selector(".session-item", timeout=12000)
 
     # Wait for background WebRTC DataChannel upgrade to complete and pass first-frame ping/pong
-    page.wait_for_function("() => window.__lmcpNetMetrics && window.__lmcpNetMetrics.p2pActive === true && window.__lmcpNetMetrics.routeType === 'lan' && window.__lmcpNetMetrics.lastRttMs !== null", timeout=10000)
+    page.wait_for_function("() => window.__lmcpNetMetrics && window.__lmcpNetMetrics.p2pActive === true && window.__lmcpNetMetrics.routeType === 'local' && window.__lmcpNetMetrics.lastRttMs !== null", timeout=10000)
 
-    # Verify ... menu displays human-readable 局域网直连 (zero WebSocket/WebRTC jargon) + real ms latency
-    page.click('.topbar-actions [data-action="toggle-topbar-menu"]')
-    page.wait_for_selector('.topbar-more-net-card', timeout=3000)
+    # Verify Me -> Network displays human-readable 本机直连 (zero WebSocket/WebRTC jargon) + real ms latency
+    page.locator('[data-action="mobile-switch-tab"][data-mobile-tab="me"] >> visible=true').first.click()
+    page.wait_for_selector('[data-action="me-open-subview"][data-me-subview="network"]', timeout=5000)
+    page.click('[data-action="me-open-subview"][data-me-subview="network"]')
+    page.wait_for_selector('[data-net-card="me-network"]', timeout=3000)
     lan_card = page.evaluate("""() => {
-      const c = document.querySelector('.topbar-more-net-card');
+      const c = document.querySelector('[data-net-card="me-network"]');
       return {
-        proto: c?.querySelector('[data-net-field="proto"]')?.textContent?.trim() || '',
-        last: c?.querySelector('[data-net-field="last"]')?.textContent?.trim() || '',
+        proto: c?.querySelector('[data-net-diag="route"]')?.textContent?.trim() || '',
+        last: c?.querySelector('[data-net-diag="last"]')?.textContent?.trim() || '',
         metrics: window.__lmcpNetMetrics,
       };
     }""")
-    assert lan_card["proto"] == "局域网直连", f"Expected 局域网直连, got {lan_card}"
-    assert lan_card["last"].endswith("ms") and lan_card["metrics"]["lastRttMs"] < 150, f"Unexpected LAN RTT: {lan_card}"
+    assert lan_card["proto"] == "本机直连", f"Expected 本机直连, got {lan_card}"
+    assert lan_card["last"].endswith("ms") and lan_card["metrics"]["lastRttMs"] < 150, f"Unexpected local RTT: {lan_card}"
 
-    # Click session and verify P2P RPC + P2P live session_delta work end-to-end
-    page.click('.topbar-actions [data-action="toggle-topbar-menu"]')
+    # Switch back to messages, click session and verify P2P RPC + P2P live session_delta work end-to-end
+    page.locator('[data-action="mobile-switch-tab"][data-mobile-tab="messages"] >> visible=true').first.click()
+    page.wait_for_selector(f'.session-item[data-id="{sid}"]', timeout=5000)
     page.click(f'.session-item[data-id="{sid}"]')
     page.wait_for_selector("#timeline-region", timeout=6000)
     get_json(f"{ctrl}/append-delta?tag=PW_P2P_DIRECT_DELTA")
@@ -856,22 +1140,24 @@ with sync_playwright() as p:
     m_p2p = page.evaluate("() => window.__lmcpNetMetrics")
     assert m_p2p["p2pActive"] is True and m_p2p["p2pEventCount"] >= 1 and m_p2p["p2pRpcCount"] >= 1, f"Expected live event & RPC over P2P: {m_p2p}"
 
-    # Return to session list, trigger active link probe over P2P and verify it stays LAN Direct
+    # Return to session list, open Me -> Network, trigger active link probe over P2P and verify it stays LAN Direct
     page.click('#detail-header-region [data-action="back-list"]')
     page.wait_for_timeout(40)
-    page.click('.topbar-actions [data-action="toggle-topbar-menu"]')
-    page.wait_for_selector('.topbar-more-net-card [data-action="probe-link-rtt"]:not([disabled])', timeout=3000)
-    page.click('.topbar-more-net-card [data-action="probe-link-rtt"]')
-    page.wait_for_function("""() => { const b = document.querySelector('.topbar-more-net-card [data-action="probe-link-rtt"]'); return Boolean(b && !b.disabled); }""", timeout=5000)
+    page.locator('[data-action="mobile-switch-tab"][data-mobile-tab="me"] >> visible=true').first.click()
+    page.wait_for_selector('[data-action="me-open-subview"][data-me-subview="network"]', timeout=5000)
+    page.click('[data-action="me-open-subview"][data-me-subview="network"]')
+    page.wait_for_selector('[data-net-card="me-network"] [data-action="probe-link-rtt"]:not([disabled])', timeout=3000)
+    page.click('[data-net-card="me-network"] [data-action="probe-link-rtt"]')
+    page.wait_for_function("""() => { const b = document.querySelector('[data-net-card="me-network"] [data-action="probe-link-rtt"]'); return Boolean(b && !b.disabled); }""", timeout=5000)
 
     # Simulate sudden mobile network drop killing P2P DataChannel -> 0ms seamless downgrade to 云端中转 without alert or WS drop!
     ws_before = m_p2p["wsOpenCount"]
     get_json(f"{ctrl}/drop-p2p")
     page.wait_for_function("() => window.__lmcpNetMetrics && window.__lmcpNetMetrics.p2pActive === false && window.__lmcpNetMetrics.routeType === 'relay'", timeout=4000)
     downgraded = page.evaluate("""() => {
-      const c = document.querySelector('.topbar-more-net-card');
+      const c = document.querySelector('[data-net-card="me-network"]');
       return {
-        proto: c?.querySelector('[data-net-field="proto"]')?.textContent?.trim() || '',
+        proto: c?.querySelector('[data-net-diag="route"]')?.textContent?.trim() || '',
         metrics: window.__lmcpNetMetrics,
         alertCount: Array.from(document.querySelectorAll('.net-alert-pill')).filter(el => getComputedStyle(el).display !== 'none' && el.getBoundingClientRect().width > 0).length,
       };
@@ -881,21 +1167,43 @@ with sync_playwright() as p:
     assert downgraded["metrics"]["wsOpenCount"] == ws_before, f"Hot-standby WS must stay open without reconnecting: {downgraded}"
 
     # Verify live delta IMMEDIATELY arrives over hot-standby WS after P2P dropped (0 lost events)
-    page.click('.topbar-actions [data-action="toggle-topbar-menu"]')
+    page.locator('[data-action="mobile-switch-tab"][data-mobile-tab="messages"] >> visible=true').first.click()
+    page.wait_for_selector(f'.session-item[data-id="{sid}"]', timeout=5000)
     page.click(f'.session-item[data-id="{sid}"]')
     page.wait_for_selector("#timeline-region", timeout=6000)
     get_json(f"{ctrl}/append-delta?tag=PW_AFTER_DROP_WS_FALLBACK")
     page.wait_for_function("() => (document.getElementById('timeline-region')?.textContent || '').includes('PW_AFTER_DROP_WS_FALLBACK')", timeout=5000)
 
-    # Return to list & click Probe -> silently re-upgrades to 局域网直连!
+    # Return to list & open Me -> Network -> click Probe -> silently re-upgrades to 本机直连!
     page.click('#detail-header-region [data-action="back-list"]')
     page.wait_for_timeout(40)
-    page.click('.topbar-actions [data-action="toggle-topbar-menu"]')
-    page.wait_for_selector('.topbar-more-net-card [data-action="probe-link-rtt"]:not([disabled])', timeout=3000)
-    page.click('.topbar-more-net-card [data-action="probe-link-rtt"]')
-    page.wait_for_function("() => window.__lmcpNetMetrics && window.__lmcpNetMetrics.p2pActive === true && window.__lmcpNetMetrics.p2pUpgradeCount >= 2", timeout=8000)
-    reupgraded_proto = page.evaluate("""() => document.querySelector('.topbar-more-net-card [data-net-field="proto"]')?.textContent?.trim() || ''""")
-    assert reupgraded_proto == "局域网直连", f"Expected re-upgrade to 局域网直连, got {reupgraded_proto}"
+    page.locator('[data-action="mobile-switch-tab"][data-mobile-tab="me"] >> visible=true').first.click()
+    page.wait_for_selector('[data-action="me-open-subview"][data-me-subview="network"]', timeout=5000)
+    page.click('[data-action="me-open-subview"][data-me-subview="network"]')
+    page.wait_for_selector('[data-net-card="me-network"] [data-action="probe-link-rtt"]:not([disabled])', timeout=3000)
+    page.click('[data-net-card="me-network"] [data-action="probe-link-rtt"]')
+    page.wait_for_function("() => window.__lmcpNetMetrics && window.__lmcpNetMetrics.p2pActive === true && window.__lmcpNetMetrics.routeType === 'local' && window.__lmcpNetMetrics.p2pUpgradeCount >= 2", timeout=8000)
+    reupgraded_proto = page.evaluate("""() => document.querySelector('[data-net-card="me-network"] [data-net-diag="route"]')?.textContent?.trim() || ''""")
+    assert reupgraded_proto == "本机直连", f"Expected re-upgrade to 本机直连, got {reupgraded_proto}"
+
+    # Verify Network & Route sub-view in Me tab: lastDowngradeReason visible + relay_only cleanly drops P2P
+    net_diag_before = page.evaluate("""() => ({
+      route: document.querySelector('[data-net-diag="route"]')?.textContent?.trim() || '',
+      downgrade: document.querySelector('[data-net-diag="downgrade"]')?.textContent?.trim() || '',
+      pref: localStorage.getItem('lmcp_ui_route_pref') || 'auto',
+    })""")
+    assert net_diag_before["route"] == "本机直连", f"Expected 本机直连 in Network subview, got {net_diag_before}"
+    assert net_diag_before["downgrade"] and net_diag_before["downgrade"] != "无", f"Expected recorded last downgrade reason, got {net_diag_before}"
+
+    # Switch to relay_only -> cleanly disconnects P2P and disables Reconnect P2P button
+    page.click('[data-action="me-set-route-pref"][data-route-pref="relay_only"]')
+    page.wait_for_function("() => window.__lmcpNetMetrics && window.__lmcpNetMetrics.p2pActive === false && window.__lmcpNetMetrics.routePref === 'relay_only'", timeout=5000)
+    relay_state = page.evaluate("""() => ({
+      stored: localStorage.getItem('lmcp_ui_route_pref'),
+      route: document.querySelector('[data-net-diag="route"]')?.textContent?.trim() || '',
+      reconnectDisabled: Boolean(document.querySelector('[data-action="force-reconnect-p2p"]')?.disabled),
+    })""")
+    assert relay_state["stored"] == "relay_only" and relay_state["route"] == "云端中转" and relay_state["reconnectDisabled"], f"Expected relay_only active: {relay_state}"
     ctx.close()
 
     # Part 2: Strict NAT / WebRTC blocked scenario -> silently stays on 云端中转 with ZERO errors or banners
@@ -932,4 +1240,24 @@ with sync_playwright() as p:
   assert.equal(pyRes.status, 0, `Playwright WebRTC E2E failed:\nSTDOUT:\n${pyRes.stdout}\nSTDERR:\n${pyRes.stderr}`);
   assert.match(pyRes.stdout, /PW_WEBRTC_E2E_OK /);
   console.log(`  [webrtc-e2e] ${pyRes.stdout.trim()}`);
+});
+
+test("Browser P2P client respects relay_only gate and custom retry backoff", async () => {
+  const { createBrowserWebRtcP2pClient } = await import("../../src/ui/public/webrtc-p2p.js");
+
+  let canUp = false;
+  let customDelaysCalled = false;
+  const client = createBrowserWebRtcP2pClient({
+    sendSignal: () => true,
+    canUpgrade: () => canUp,
+    getRetryDelaysMs: () => {
+      customDelaysCalled = true;
+      return [1500, 4000];
+    },
+  });
+  const started = await client.startUpgrade({ iceServers: [] });
+  assert.equal(started, false);
+  assert.equal(client.isActive(), false);
+  assert.equal(customDelaysCalled, false);
+  client.destroy();
 });

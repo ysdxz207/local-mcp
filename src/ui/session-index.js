@@ -26,12 +26,28 @@ function getSqliteSync() {
 
 function summarizeQuickTitle(text, fallback = "") {
   const clean = String(text || "")
+    .replace(/^#\s*AGENTS\.md instructions(?:\s+for[^\n]*)?\s*\n[\s\S]*?<\/INSTRUCTIONS>\s*/i, " ")
+    .replace(/<INSTRUCTIONS>[\s\S]*?<\/INSTRUCTIONS>/gi, " ")
     .replace(/<[^>]+>[\s\S]*?<\/[^>]+>/g, " ")
     .replace(/<[^>]+>/g, " ")
     .replace(/\s+/g, " ")
     .trim();
   if (!clean) return fallback;
   return clean.length > 54 ? `${clean.slice(0, 54)}...` : clean;
+}
+
+export function isCodexSubagentSource(rawSource) {
+  if (!rawSource) return false;
+  if (typeof rawSource === "object") return Boolean(rawSource.subagent);
+  const s = String(rawSource).trim();
+  if (!s) return false;
+  return /^\{[\s\S]*"subagent"\s*:/i.test(s) || /^subagent$/i.test(s);
+}
+
+export function isCodexInternalDir(cwd) {
+  const fwd = stripExtendedPathPrefix(cwd || "").replaceAll("\\", "/").replace(/\/+$/, "");
+  if (!fwd) return false;
+  return /(?:^|\/)\.codex(?:\/|$)/i.test(fwd) || /(?:^|\/)\.chatgpt-projects(?:\/|$)/i.test(fwd);
 }
 
 function fileMtimeSig(filePath) {
@@ -118,6 +134,7 @@ export function readCodexSqliteThreads(homeDir = os.homedir(), { limit = 800 } =
       cols.has("archived") ? "archived" : "0 AS archived",
       cols.has("model") ? "model" : "'' AS model",
       cols.has("tokens_used") ? "tokens_used" : "0 AS tokens_used",
+      cols.has("source") ? "source AS thread_source" : "'' AS thread_source",
     ];
     const whereClause = cols.has("archived") ? "WHERE COALESCE(archived, 0) = 0" : "";
     const sql = `SELECT ${selectFields.join(", ")} FROM threads ${whereClause} ORDER BY ${orderExpr} DESC LIMIT ?`;
@@ -127,7 +144,9 @@ export function readCodexSqliteThreads(homeDir = os.homedir(), { limit = 800 } =
       .map((r) => {
         const sid = String(r.id || "").trim();
         if (!sid) return null;
+        if (isCodexSubagentSource(r.thread_source)) return null;
         const cwd = stripExtendedPathPrefix(r.cwd || "");
+        if (isCodexInternalDir(cwd)) return null;
         const rolloutPath = stripExtendedPathPrefix(r.rollout_path || "");
         const updatedMs =
           Number(r.updated_at_ms) > 0
@@ -258,13 +277,17 @@ function readDshProjCacheFile(cacheFile) {
     const pendingQuestions = Array.isArray(rows?.userQuestions?.val?.pending)
       ? rows.userQuestions.val.pending.length > 0
       : Boolean(rows?.userQuestions?.val?.hasPending);
+    const subagentIdentity = rows?.subagent?.val?.identity || null;
+    const isSubagent = Boolean(subagentIdentity);
+    const effTitle = title || summarizeQuickTitle(subagentIdentity?.label || "", "");
 
     const summary = {
       cwd,
       openTurn,
-      title,
+      title: effTitle,
       preview,
       waiting: pendingApproval || pendingQuestions,
+      isSubagent,
       hasCache: true,
     };
     if (dshProjCacheMemo.size > 2500) dshProjCacheMemo.clear();
@@ -337,6 +360,22 @@ export function buildFastDshIndexEntries(homeDir, { limit = 800, eagerCacheLimit
     dshIndexCache.set(homeDir, { at: now, limit, entries: [] });
     return [];
   }
+  const archivedIds = new Set();
+  const wsPath = path.join(homeDir, ".dsh", "storages", "workspace.json");
+  if (existsSync(wsPath)) {
+    try {
+      const wsData = JSON.parse(readFileSync(wsPath, "utf8"));
+      if (Array.isArray(wsData?.global?.archivedSessionIds)) {
+        for (const aid of wsData.global.archivedSessionIds) {
+          const cleanAid = String(aid || "").trim();
+          if (cleanAid) archivedIds.add(cleanAid);
+        }
+      }
+    } catch {}
+  }
+  const activeCandidates = archivedIds.size > 0
+    ? candidates.filter((c) => !archivedIds.has(c.sessionId))
+    : candidates;
   const cacheRoot = path.join(homeDir, ".dsh", "storages", "session_projcache", "sessions");
   let cacheFilesSet = null;
   if (existsSync(cacheRoot)) {
@@ -345,7 +384,7 @@ export function buildFastDshIndexEntries(homeDir, { limit = 800, eagerCacheLimit
     } catch {}
   }
 
-  const entries = candidates.map((c, idx) => {
+  const entries = activeCandidates.map((c, idx) => {
     const cacheName = cacheFilesSet?.has(`${c.sessionId}.json`)
       ? `${c.sessionId}.json`
       : cacheFilesSet?.has(`${c.dirName}.json`)
@@ -382,6 +421,7 @@ export function buildFastDshIndexEntries(homeDir, { limit = 800, eagerCacheLimit
       updatedAt: new Date(c.mtimeMs).toISOString(),
       mtimeMs: c.mtimeMs,
       preview: meta.preview || "",
+      ...(meta.isSubagent ? { isSubagent: true } : {}),
       canReply: false,
       canStop: status === "running",
       _dshMeta: {
@@ -409,6 +449,7 @@ export function buildFastDshIndexEntries(homeDir, { limit = 800, eagerCacheLimit
           if (summary.cwd) entry.projectName = path.basename(summary.cwd);
           if (summary.title) entry.title = summary.title;
           if (summary.preview) entry.preview = summary.preview;
+          if (summary.isSubagent) entry.isSubagent = true;
           entry._dshMeta.hydrated = true;
         }
       }
@@ -469,6 +510,7 @@ export function annotateSessionsWithProjects(sessions, projects = []) {
 function matchesSearchQuery(s, qLower) {
   if (!qLower) return true;
   return (
+    String(s.id || "").toLowerCase().includes(qLower) ||
     String(s.title || "").toLowerCase().includes(qLower) ||
     String(s.cwd || "").toLowerCase().includes(qLower) ||
     String(s.projectName || "").toLowerCase().includes(qLower) ||
@@ -478,6 +520,25 @@ function matchesSearchQuery(s, qLower) {
   );
 }
 
+function normalizePinnedIndexMap(rawPinned) {
+  const out = new Map();
+  if (!rawPinned) return out;
+  const entries = rawPinned instanceof Map ? rawPinned.entries() : Object.entries(rawPinned);
+  for (const [id, val] of entries) {
+    const cleanId = String(id || "").trim();
+    if (!cleanId) continue;
+    if (val && typeof val === "object") {
+      const pinnedAt = Number(val.pinnedAt ?? val.ts ?? 0) || 0;
+      const scope = String(val.scope ?? val.pinScope ?? "global").trim().toLowerCase() === "project" ? "project" : "global";
+      if (pinnedAt > 0) out.set(cleanId, { pinnedAt, scope });
+    } else {
+      const pinnedAt = Number(val) || 0;
+      if (pinnedAt > 0) out.set(cleanId, { pinnedAt, scope: "global" });
+    }
+  }
+  return out;
+}
+
 export function paginateSessionsIndex(
   allSessions,
   projects = [],
@@ -485,6 +546,7 @@ export function paginateSessionsIndex(
     engineFilter = "",
     engineFilters = null,
     runningOnly = false,
+    statusFilter = "",
     projectFilter = "",
     projectFilters = null,
     q = "",
@@ -495,6 +557,7 @@ export function paginateSessionsIndex(
     recentDays = 7,
     ungroupedLimit = 20,
     nowMs = Date.now(),
+    pinnedSessions = null,
   } = {}
 ) {
   const annotated = annotateSessionsWithProjects(allSessions, projects);
@@ -505,9 +568,40 @@ export function paginateSessionsIndex(
     if (k && !projByKey.has(k)) projByKey.set(k, p);
   }
 
-  const baseList = runningOnly
-    ? annotated.filter((s) => s.status === "running" || s.status === "waiting")
-    : annotated;
+  const qLower = String(q || "").trim().toLowerCase();
+  const annotatedById = new Map();
+  for (const s of annotated) {
+    if (s?.id && !annotatedById.has(s.id)) annotatedById.set(s.id, s);
+  }
+  const isFoldedSubagent = (session) => {
+    if (!session?.isSubagent || session._nativeTopLevel) return false;
+    const seen = new Set([session.id]);
+    let cur = session;
+    while (cur && cur.isSubagent && !cur._nativeTopLevel) {
+      const pid = String(cur.parentSessionId || "").trim();
+      if (!pid || seen.has(pid)) return false;
+      const parent = annotatedById.get(pid);
+      if (!parent) return false;
+      seen.add(pid);
+      cur = parent;
+    }
+    return Boolean(cur && !cur.isSubagent);
+  };
+  const topLevelOrSearch = qLower ? annotated : annotated.filter((s) => !isFoldedSubagent(s));
+  const cleanStatusFilter = ["running", "waiting", "ready", "error", "active"].includes(
+    String(statusFilter || "").trim().toLowerCase()
+  )
+    ? String(statusFilter || "").trim().toLowerCase()
+    : runningOnly
+    ? "active"
+    : "";
+  const matchesStatus = (s) => {
+    const st = String(s?.status || "ready");
+    if (!cleanStatusFilter) return true;
+    if (cleanStatusFilter === "active") return st === "running" || st === "waiting";
+    return st === cleanStatusFilter;
+  };
+  const baseList = cleanStatusFilter ? topLevelOrSearch.filter(matchesStatus) : topLevelOrSearch;
 
   // Exact engine counts across the FULL index (never capped at 24!)
   const engineCounts = { all: baseList.length };
@@ -515,13 +609,38 @@ export function paginateSessionsIndex(
     engineCounts[s.engine] = (engineCounts[s.engine] || 0) + 1;
   }
 
+  const engineStatusCounts = {};
+  for (const s of topLevelOrSearch) {
+    const eng = String(s.engine || "");
+    if (!eng) continue;
+    let bucket = engineStatusCounts[eng];
+    if (!bucket) {
+      bucket = { all: 0, running: 0, waiting: 0, active: 0, ready: 0, error: 0 };
+      engineStatusCounts[eng] = bucket;
+    }
+    const st = String(s.status || "ready");
+    bucket.all += 1;
+    if (st === "running") {
+      bucket.running += 1;
+      bucket.active += 1;
+    } else if (st === "waiting") {
+      bucket.waiting += 1;
+      bucket.active += 1;
+    } else if (st === "error") {
+      bucket.error += 1;
+    } else {
+      bucket.ready += 1;
+    }
+  }
+
   const engineSet = new Set(parseSessionFilterValues(engineFilters ?? engineFilter, { splitComma: true }));
   const afterEngine = engineSet.size > 0 ? baseList.filter((s) => engineSet.has(s.engine)) : baseList;
+  const afterEngineScope = engineSet.size > 0 ? topLevelOrSearch.filter((s) => engineSet.has(s.engine)) : topLevelOrSearch;
 
-  const qLower = String(q || "").trim().toLowerCase();
   const afterQuery = qLower ? afterEngine.filter((s) => matchesSearchQuery(s, qLower)) : afterEngine;
+  const afterQueryScope = qLower ? afterEngineScope.filter((s) => matchesSearchQuery(s, qLower)) : afterEngineScope;
 
-  // Build project group stats across ALL sessions matching current engine + runningOnly + q
+  // Build project group stats across ALL sessions matching current engine + status + q
   const recentCutoffMs = nowMs - Math.max(1, Number(recentDays) || 7) * DAY_MS;
   const groupMap = new Map();
   for (const s of afterQuery) {
@@ -539,30 +658,45 @@ export function paginateSessionsIndex(
         totalCount: 0,
         recentCount: 0,
         runningCount: 0,
+        waitingCount: 0,
+        activeCount: 0,
+        readyCount: 0,
+        errorCount: 0,
         lastActiveMs: 0,
         items: [],
       };
       groupMap.set(key, g);
     }
     const ts = Number(s.mtimeMs) || Date.parse(s.updatedAt || 0) || 0;
+    const st = String(s.status || "ready");
     g.totalCount += 1;
     if (ts >= recentCutoffMs) g.recentCount += 1;
-    if (s.status === "running" || s.status === "waiting") g.runningCount += 1;
+    if (st === "running") {
+      g.runningCount += 1;
+      g.activeCount += 1;
+    } else if (st === "waiting") {
+      g.waitingCount += 1;
+      g.activeCount += 1;
+    } else if (st === "error") {
+      g.errorCount += 1;
+    } else {
+      g.readyCount += 1;
+    }
     if (ts > g.lastActiveMs) g.lastActiveMs = ts;
     g.items.push(s);
   }
 
   const sortedGroups = Array.from(groupMap.values()).sort((a, b) => {
     if (a.isUngrouped !== b.isUngrouped) return a.isUngrouped ? 1 : -1;
-    if ((a.runningCount > 0) !== (b.runningCount > 0)) return a.runningCount > 0 ? -1 : 1;
+    if ((a.activeCount > 0) !== (b.activeCount > 0)) return a.activeCount > 0 ? -1 : 1;
     if (b.lastActiveMs !== a.lastActiveMs) return b.lastActiveMs - a.lastActiveMs;
     return b.totalCount - a.totalCount;
   });
 
   // Apply explicit projectFilter(s) if set (supports single or multi-select)
   const projList = parseSessionFilterValues(projectFilters ?? projectFilter, { splitComma: false });
-  let matching = afterQuery;
-  if (projList.length > 0) {
+  const filterByProjectList = (list) => {
+    if (projList.length === 0) return list;
     const matchers = projList.map((rawProj) => {
       if (rawProj === "__ungrouped__") return { ungrouped: true };
       return {
@@ -571,7 +705,7 @@ export function paginateSessionsIndex(
         lowerFilter: rawProj.toLowerCase(),
       };
     });
-    matching = afterQuery.filter((s) =>
+    return list.filter((s) =>
       matchers.some((m) => {
         if (m.ungrouped) return !s.projectKey;
         if (s.projectKey && s.projectKey === m.targetKey) return true;
@@ -580,6 +714,24 @@ export function paginateSessionsIndex(
         return Boolean(bn && bn.toLowerCase() === m.lowerFilter);
       })
     );
+  };
+  const matching = filterByProjectList(afterQuery);
+  const statusScopeList = filterByProjectList(afterQueryScope);
+  const statusCounts = { all: 0, running: 0, waiting: 0, active: 0, ready: 0, error: 0 };
+  for (const s of statusScopeList) {
+    const st = String(s.status || "ready");
+    statusCounts.all += 1;
+    if (st === "running") {
+      statusCounts.running += 1;
+      statusCounts.active += 1;
+    } else if (st === "waiting") {
+      statusCounts.waiting += 1;
+      statusCounts.active += 1;
+    } else if (st === "error") {
+      statusCounts.error += 1;
+    } else {
+      statusCounts.ready += 1;
+    }
   }
 
   const safeOffset = Math.max(0, Number(offset) || 0);
@@ -588,21 +740,56 @@ export function paginateSessionsIndex(
   let hasMore = false;
   const loadedByGroup = new Map();
 
+  const pinnedMap = normalizePinnedIndexMap(pinnedSessions);
+  const sortWithPinnedElevation = (list, { includeProjectScope = false } = {}) => {
+    if (pinnedMap.size === 0 || list.length <= 1) return list;
+    const rankOf = (s) => {
+      const meta = pinnedMap.get(s?.id);
+      if (!meta) return 0;
+      if (meta.scope === "global") return 2;
+      return includeProjectScope ? 1 : 0;
+    };
+    if (!list.some((s) => rankOf(s) > 0)) return list;
+    return [...list].sort((a, b) => {
+      const ra = rankOf(a);
+      const rb = rankOf(b);
+      if (ra !== rb) return rb - ra;
+      if (ra > 0 && rb > 0) {
+        const diff = (pinnedMap.get(b.id)?.pinnedAt || 0) - (pinnedMap.get(a.id)?.pinnedAt || 0);
+        if (diff !== 0) return diff;
+      }
+      return 0;
+    });
+  };
+
   if (cleanView === "projects" && projList.length === 0 && !qLower) {
     // Windowed project-partitioned loading:
-    // - Named projects: all active/running + up to `perProject` (5) sessions within `recentDays` (7d)
-    // - Ungrouped sessions: default `ungroupedLimit` (20) most recent
+    // - Named projects: all pinned (global + project) + all active/running + up to `perProject` (5) sessions within `recentDays` (7d)
+    // - Ungrouped sessions: all pinned + default `ungroupedLimit` (20) most recent
     const maxPerProj = Math.max(1, Number(perProject) || 5);
     const maxUngrouped = Math.max(1, Number(ungroupedLimit) || 20);
 
     for (const g of sortedGroups) {
       let picked = [];
+      const pickedIds = new Set();
       if (g.isUngrouped) {
-        picked = g.items.slice(0, maxUngrouped);
-      } else {
-        const pickedIds = new Set();
         for (const s of g.items) {
-          if (s.status === "running" || s.status === "waiting") {
+          if (pinnedMap.has(s.id)) {
+            picked.push(s);
+            pickedIds.add(s.id);
+          }
+        }
+        let regularTaken = 0;
+        for (const s of g.items) {
+          if (pickedIds.has(s.id)) continue;
+          if (regularTaken >= maxUngrouped) break;
+          picked.push(s);
+          pickedIds.add(s.id);
+          regularTaken += 1;
+        }
+      } else {
+        for (const s of g.items) {
+          if (pinnedMap.has(s.id) || s.status === "running" || s.status === "waiting") {
             picked.push(s);
             pickedIds.add(s.id);
           }
@@ -624,8 +811,11 @@ export function paginateSessionsIndex(
     }
   } else if (cleanView === "recent" || cleanView === "projects") {
     const pageLimit = Math.max(1, Number(limit) || (qLower ? 60 : 20));
-    selected = matching.slice(safeOffset, safeOffset + pageLimit);
-    hasMore = safeOffset + selected.length < matching.length;
+    const orderedMatching = qLower
+      ? matching
+      : sortWithPinnedElevation(matching, { includeProjectScope: projList.length > 0 });
+    selected = orderedMatching.slice(safeOffset, safeOffset + pageLimit);
+    hasMore = safeOffset + selected.length < orderedMatching.length;
     for (const s of selected) {
       const k = s.projectKey || "__ungrouped__";
       loadedByGroup.set(k, (loadedByGroup.get(k) || 0) + 1);
@@ -633,8 +823,11 @@ export function paginateSessionsIndex(
   } else {
     // Legacy compatibility mode (no pagination params passed by API/tests)
     const effectiveLimit = Number(limit) > 0 ? Number(limit) : 0;
-    selected = effectiveLimit > 0 ? matching.slice(safeOffset, safeOffset + effectiveLimit) : matching;
-    hasMore = effectiveLimit > 0 && safeOffset + selected.length < matching.length;
+    const orderedMatching = qLower
+      ? matching
+      : sortWithPinnedElevation(matching, { includeProjectScope: projList.length > 0 });
+    selected = effectiveLimit > 0 ? orderedMatching.slice(safeOffset, safeOffset + effectiveLimit) : orderedMatching;
+    hasMore = effectiveLimit > 0 && safeOffset + selected.length < orderedMatching.length;
     for (const s of selected) {
       const k = s.projectKey || "__ungrouped__";
       loadedByGroup.set(k, (loadedByGroup.get(k) || 0) + 1);
@@ -654,6 +847,10 @@ export function paginateSessionsIndex(
       recentCount: g.recentCount,
       loadedCount,
       runningCount: g.runningCount,
+      waitingCount: g.waitingCount,
+      activeCount: g.activeCount,
+      readyCount: g.readyCount,
+      errorCount: g.errorCount,
       hasMore: loadedCount < g.totalCount,
       lastActiveAt: g.lastActiveMs ? new Date(g.lastActiveMs).toISOString() : "",
     };
@@ -669,6 +866,8 @@ export function paginateSessionsIndex(
       totalCount: baseList.length,
       filteredTotal: matching.length,
       engineCounts,
+      statusCounts,
+      engineStatusCounts,
       projectGroups,
       recentDays: Math.max(1, Number(recentDays) || 7),
       perProject: Math.max(1, Number(perProject) || 5),

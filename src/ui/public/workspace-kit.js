@@ -1,5 +1,7 @@
 export {
+  clearWorkspaceImageBlobCache,
   disposeWorkspaceMediaState,
+  getWorkspaceMediaHeaderMeta,
   initWorkspaceMediaPreview,
   renderWorkspaceEntryIcon,
   renderWorkspaceMediaBody,
@@ -14,6 +16,7 @@ export {
   EDITOR_HIGHLIGHT_DEBOUNCE_LINES,
   EDITOR_HIGHLIGHT_DEBOUNCE_MS,
   getGutterDigitWidth,
+  mergeFileWindowSlice,
   renderCodeEditorMarkup,
   renderCodePreviewMarkup,
   renderEditorHighlightHtml,

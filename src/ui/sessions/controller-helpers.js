@@ -7,12 +7,19 @@ import {
 } from "../../agents/providers/antigravity.js";
 import { isUuid } from "../../agents/providers/bin-resolve.js";
 import { isPidAlive } from "../../agents/process-utils.js";
+import { resolveSessionControlCapabilities } from "../../agents/session-control.js";
 import { sanitizeSensitiveText } from "../../agents/store.js";
-import { buildFastDshIndexEntries } from "../session-index.js";
+import { buildFastDshIndexEntries, listAllCodexRolloutFiles } from "../session-index.js";
 import { loadAccioSessionDetail } from "./accio.js";
 import { loadAntigravitySessionDetail } from "./antigravity.js";
 import { loadClaudeSessionDetail } from "./claude.js";
 import { loadCodexSessionDetail } from "./codex.js";
+import {
+  isCursorCloudAgentId,
+  loadCursorSessionDetail,
+  parseCursorDeepLink,
+  resolveCursorStoragePaths,
+} from "./cursor.js";
 import { loadDshSessionDetail } from "./dsh.js";
 import {
   loadEcosystemSessionDetail,
@@ -25,13 +32,11 @@ import { loadHermesSessionDetail } from "./hermes.js";
 import { MAX_SESSIONS_PER_ENGINE, normalizeToolStep } from "./io-cache.js";
 import { loadOpenClawSessionDetail } from "./openclaw.js";
 import { loadOpenCodeSessionDetail } from "./opencode.js";
+import { loadWorkBuddySessionDetail } from "./workbuddy.js";
 import { loadZCodeSessionDetail } from "./zcode.js";
 
-export function isFallbackSessionTitle(title) {
-  const s = String(title || "").trim();
-  if (!s) return true;
-  return /^(?:会话\s+[0-9a-f]{6,}|(?:Codex|Claude)\s+[0-9a-z_-]{6,})$/i.test(s) || /\s·\s*[0-9a-f]{8}$/i.test(s);
-}
+import { isFallbackSessionTitle } from "../ui-db.js";
+export { isFallbackSessionTitle };
 
 export function sanitizeTaskTimelineOutput(rawText) {
   const text = String(rawText || "");
@@ -83,7 +88,56 @@ export function mapTaskStatusToUi(task) {
   return "ready";
 }
 
-export const SQLITE_FILE_RE = /\.(?:sqlite|sqlite3|db)$/i;
+export const SQLITE_FILE_RE = /\.(?:sqlite|sqlite3|db|vscdb)$/i;
+
+const SESSION_LOOKUP_ENGINE_ALIASES = Object.freeze({
+  ag: "antigravity",
+  agy: "antigravity",
+  "antigravity-acp": "antigravity",
+  antigravity_acp: "antigravity",
+  "claude-code": "claude",
+  claude_code: "claude",
+  claudecode: "claude",
+  "claude-cli": "claude",
+  claude_cli: "claude",
+  "codex-cli": "codex",
+  codex_cli: "codex",
+  "openai-codex": "codex",
+  "gemini-cli": "gemini",
+  gemini_cli: "gemini",
+  "cursor-agent": "cursor",
+  "cursor-cloud": "cursor",
+  grokbuild: "cursor",
+  "grok-build": "cursor",
+  grok_build: "cursor",
+  "opencode-v2": "opencode",
+  "opencode-ai": "opencode",
+  codebuddy: "workbuddy",
+  "codebuddy-code": "workbuddy",
+  cbc: "workbuddy",
+  factory: "factory-droid",
+  "factory-desktop": "factory-droid",
+  moltbot: "openclaw",
+  clawdbot: "openclaw",
+  "ali-accio": "accio",
+  "alibaba-accio": "accio",
+});
+
+export function normalizeSessionLookupId(rawId) {
+  const clean = String(rawId || "").trim();
+  if (!clean) return "";
+  const cursorLink = parseCursorDeepLink(clean);
+  if (cursorLink?.sessionId) return `cursor:${cursorLink.sessionId}`;
+  const colonIdx = clean.indexOf(":");
+  if (colonIdx > 0) {
+    const rawPrefix = clean.slice(0, colonIdx).trim().toLowerCase();
+    const rest = clean.slice(colonIdx + 1).trim();
+    const mapped = SESSION_LOOKUP_ENGINE_ALIASES[rawPrefix];
+    if (mapped && rest) return `${mapped}:${rest}`;
+  }
+  if (isCursorCloudAgentId(clean)) return `cursor:${clean}`;
+  return clean;
+}
 
 export const NON_STOPPABLE_TRANSPORTS = new Set([
   "codex_queue",
@@ -143,6 +197,9 @@ export function resolveEngineStopCapability(probe) {
   if (transport === "acp" || probe.acpSupported) {
     return { stopMode: "hard", remoteStopSupported: true };
   }
+  if (transport === "opencode_http" && probe.sseSupported === true) {
+    return { stopMode: "hard", remoteStopSupported: true };
+  }
   if (NON_STOPPABLE_TRANSPORTS.has(transport)) {
     return { stopMode: "unsupported", remoteStopSupported: false };
   }
@@ -167,8 +224,10 @@ export function resolveEngineStopCapability(probe) {
     transport === "codex_exec" ||
     transport === "codex_app_server" ||
     transport === "pi_rpc" ||
+    transport === "claude_stream_json" ||
     transport === "claude_cli" ||
     transport === "zcode_cli" ||
+    transport === "zcode_app_server" ||
     transport === "opencode_cli" ||
     transport === "gemini_cli" ||
     transport === "codebuddy_cli" ||
@@ -207,11 +266,13 @@ export function resolveSessionStopCapability({
     normTransport === "acp" ||
     normTransport === "codex_app_server" ||
     normTransport === "pi_rpc" ||
+    normTransport === "claude_stream_json" ||
+    normTransport === "zcode_app_server" ||
     normTransport.endsWith("_rpc")
   ) {
     supportsHardStop = true;
   } else if (normTransport === "opencode_http") {
-    supportsHardStop = activeTask?.remoteStopSupported === true;
+    supportsHardStop = activeTask?.remoteStopSupported === true || probe?.sseSupported === true;
   } else if (NON_STOPPABLE_TRANSPORTS.has(normTransport)) {
     supportsHardStop = false;
   } else if (normEngine === "antigravity") {
@@ -266,18 +327,38 @@ export function resolveSessionStopCapability({
 export function formatEngineViews(probes) {
   return probes.map((p) => {
     const stopCap = resolveEngineStopCapability(p);
+    const controlCaps = resolveSessionControlCapabilities({ engine: p.engine, probe: p });
+    const steerSupported =
+      typeof p.steerSupported === "boolean" ? p.steerSupported : controlCaps.steerSupported;
+    const interruptSupported =
+      typeof p.interruptSupported === "boolean" ? p.interruptSupported : controlCaps.interruptSupported;
     return {
       engine: p.engine,
       installed: Boolean(p.installed),
       available: Boolean(p.available),
+      running: Boolean(p.running),
       cliInstalled: Boolean(p.cliInstalled),
       cliReady: Boolean(p.cliReady),
       desktopInstalled: Boolean(p.desktopInstalled),
       desktopRunning: Boolean(p.desktopRunning),
+      desktopLaunchable: Boolean(p.desktopLaunchable || p.desktopExecutable || p.desktopInstalled),
+      remoteLaunched: Boolean(p.remoteLaunched),
+      canStopDesktop: Boolean(p.desktopRunning && (p.remoteLaunched || p.transport === "cua_ui")),
+      canLaunch: Boolean(
+        p.canLaunch !== undefined
+          ? p.canLaunch
+          : !p.available &&
+              p.installed &&
+              Boolean(p.desktopExecutable || p.desktopInstalled) &&
+              (p.issue === "not_running" || p.activationMode === "needs_desktop_open")
+      ),
       activationMode: p.activationMode || (p.available ? "cli_ready" : "not_installed"),
       supportsPush: Boolean(p.supportsPush),
       foregroundPush: Boolean(p.foregroundPush),
       queueSupported: Boolean(p.queueSupported),
+      steerSupported: Boolean(steerSupported),
+      steerStrategy: controlCaps.steerStrategy,
+      interruptSupported: Boolean(interruptSupported),
       bundledBin: Boolean(p.bundledBin),
       ...(p.hostId ? { hostId: p.hostId } : {}),
       ...(p.hostLabel ? { hostLabel: p.hostLabel } : {}),
@@ -359,23 +440,48 @@ export function attachReplyCapabilities(items, probeMap, registered) {
       item.acpSupported = true;
       item.foregroundPush = false;
       item.queueSupported = true;
+      item.steerSupported = false;
     } else if (item.engine === "zcode" || item.engine === "claude") {
       if (item.inboxArmed) {
         item.canReply = true;
         item.foregroundPush = true;
         item.queueSupported = true;
+        item.steerSupported = true;
         item.transport = `${item.engine}_inbox`;
       } else if (p?.available && p?.supportsPush) {
         item.canReply = true;
-        item.foregroundPush = Boolean(p.windowDetected);
-        item.queueSupported = false;
-        item.transport = p.windowDetected ? "cua_ui" : p.bundledBin ? `${item.engine}_cli` : "inbox";
+        if (item.engine === "claude" && p.streamRpcSupported) {
+          item.foregroundPush = Boolean(p.foregroundPush);
+          item.queueSupported = Boolean(p.queueSupported);
+          item.steerSupported = true;
+          item.transport = p.transport || "claude_stream_json";
+        } else if (item.engine === "zcode" && p.appServerSupported) {
+          item.foregroundPush = Boolean(p.foregroundPush);
+          item.queueSupported = Boolean(p.queueSupported);
+          item.steerSupported = true;
+          item.transport = p.transport || "zcode_app_server";
+        } else {
+          item.foregroundPush = Boolean(p.windowDetected);
+          item.queueSupported = false;
+          item.transport = p.windowDetected ? "cua_ui" : p.bundledBin ? `${item.engine}_cli` : "inbox";
+          item.steerSupported = Boolean(
+            typeof p.steerSupported === "boolean"
+              ? p.steerSupported
+              : item.transport === "cua_ui" || (!p.cliReady && p.windowDetected)
+          );
+        }
       }
     } else if (p?.available && p?.supportsPush) {
       item.canReply = true;
       item.foregroundPush = Boolean(p.foregroundPush);
       item.queueSupported = Boolean(p.queueSupported);
       item.transport = p.transport || "";
+      const caps = resolveSessionControlCapabilities({
+        engine: item.engine,
+        probe: p,
+        transport: item.transport,
+      });
+      item.steerSupported = Boolean(typeof p.steerSupported === "boolean" ? p.steerSupported : caps.steerSupported);
     } else if (item.engine === "dsh") {
       const reg = registered.find(
         (r) => r.engine === "dsh" && (!item.cwd || !r.workspace || path.resolve(r.workspace) === path.resolve(item.cwd))
@@ -383,17 +489,19 @@ export function attachReplyCapabilities(items, probeMap, registered) {
       if (reg) {
         item.canReply = true;
         item.registeredAgentId = reg.agentId;
+        item.steerSupported = Boolean(p?.steerSupported ?? p?.transport === "dsh_http");
       }
     } else if (item.engine === "antigravity" && p?.acpSupported) {
       item.canReply = true;
       item.acpSupported = true;
+      item.steerSupported = false;
     }
   }
 }
 
 export function stripInternalSession(s) {
   if (!s) return s;
-  const { mtimeMs, _dshMeta, _openCodeMeta, _logTerminalDone, rolloutPath, source, sourcePath, sourceMtimeMs, sourceSize, ...rest } = s;
+  const { mtimeMs, _dshMeta, _openCodeMeta, _cursorMeta, _logTerminalDone, rolloutPath, source, sourcePath, sourceMtimeMs, sourceSize, ...rest } = s;
   if (typeof rest.preview === "string" && rest.preview.length > 140) {
     rest.preview = rest.preview.slice(0, 140);
   }
@@ -413,11 +521,22 @@ export function mergeCollabSummaries(hubSum, hintSum) {
     peers.push(p);
     if (peers.length >= 4) break;
   }
+  const subagents = Array.isArray(hubSum.subagents) && hubSum.subagents.length > 0
+    ? hubSum.subagents
+    : Array.isArray(hintSum.subagents)
+    ? hintSum.subagents
+    : undefined;
+  const subagentCount = Math.max(Number(hubSum.subagentCount || 0), Number(hintSum.subagentCount || 0));
+  const runningSubagentCount = Math.max(
+    Number(hubSum.runningSubagentCount || 0),
+    Number(hintSum.runningSubagentCount || 0)
+  );
   return {
     dispatchedCount: Math.max(Number(hubSum.dispatchedCount || 0), Number(hintSum.dispatchedCount || 0)),
-    runningCount: Math.max(Number(hubSum.runningCount || 0), Number(hintSum.runningCount || 0)),
+    runningCount: Math.max(Number(hubSum.runningCount || 0), Number(hintSum.runningCount || 0), runningSubagentCount),
     receivedCount: Math.max(Number(hubSum.receivedCount || 0), Number(hintSum.receivedCount || 0)),
     peers,
+    ...(subagents ? { subagents, subagentCount, runningSubagentCount } : {}),
   };
 }
 
@@ -511,7 +630,7 @@ export function resolveSessionTaskCalibration(agentHub, scheduleTaskInspectRecon
     if (!authTask.interruptedTaskIds?.includes?.(older.taskId) && older.status === "input_required") continue;
     const olderAlive = Boolean((older.pid && isPidAlive(older.pid)) || agentHub.acpManager?.hasTask?.(older.taskId));
     if (!olderAlive) {
-      const newerDone = authTask.status === "completed";
+      const newerDone = authTask.status === "completed" && !authTask.result?.steered;
       if (newerDone) {
         scheduleTaskInspectReconcile(older, {
           markDone: true,
@@ -524,12 +643,17 @@ export function resolveSessionTaskCalibration(agentHub, scheduleTaskInspectRecon
 
   const hasAlivePid = Boolean(authTask.pid && isPidAlive(authTask.pid));
   const hasDeadPid = Boolean(authTask.pid && !isPidAlive(authTask.pid));
+  const rawUiStatus = mapTaskStatusToUi(authTask);
   const isLiveAcp = Boolean(agentHub.acpManager?.hasTask?.(authTask.taskId));
-  const isOrphanAcp = Boolean(authTask.transport === "acp" && agentHub.acpManager && !isLiveAcp);
+  const isOrphanAcp = Boolean(
+    (rawUiStatus === "running" || rawUiStatus === "waiting") &&
+      authTask.transport === "acp" &&
+      agentHub.acpManager &&
+      !isLiveAcp
+  );
   const taskCreatedMs = Date.parse(authTask.createdAt || authTask.lastUpdatedAt || "") || 0;
   const taskUpdatedMs = Date.parse(authTask.lastUpdatedAt || authTask.createdAt || "") || taskCreatedMs;
   const diskMtimeMs = Number(existing?.sourceMtimeMs || existing?.mtimeMs || 0);
-  const rawUiStatus = mapTaskStatusToUi(authTask);
 
   let effStatus = existing?.status || "ready";
   let showPendingPermission = false;
@@ -581,7 +705,10 @@ export function resolveSessionTaskCalibration(agentHub, scheduleTaskInspectRecon
         ((nowMs - taskUpdatedMs > 10 * 60_000 && !probe?.desktopRunning && Boolean(existing)) ||
           (Boolean(existing) && quietSinceMs > 30 * 60_000));
 
-      if (completedOnDisk) {
+      if (existing?._liveAuthoritative && existing?.status === "waiting") {
+        effStatus = "waiting";
+        showPendingPermission = true;
+      } else if (completedOnDisk) {
         effStatus = "ready";
         scheduleTaskInspectReconcile(authTask, {
           markDone: true,
@@ -602,18 +729,66 @@ export function resolveSessionTaskCalibration(agentHub, scheduleTaskInspectRecon
   } else if (rawUiStatus === "error") {
     effStatus = nowMs - taskUpdatedMs < 300_000 ? "error" : existing?.status || "ready";
   } else {
-    const newerDiskWait = Boolean(
-      authTask.transport !== "acp" &&
-        existing?.status === "waiting" &&
-        existing?.sourcePath &&
-        diskMtimeMs > taskUpdatedMs + 1000
+    const isCompletedSteerOnly = Boolean(
+      authTask.status === "completed" && authTask.result?.steered
     );
-    effStatus = newerDiskWait ? "waiting" : "ready";
+    if (isCompletedSteerOnly) {
+      if (existing?.status === "waiting") {
+        effStatus = "waiting";
+      } else if (existing?._logTerminalDone && existing?.status === "ready") {
+        effStatus = "ready";
+      } else if (existing?.status === "running" || (nowMs - taskUpdatedMs < 30_000 && !existing?._logTerminalDone)) {
+        effStatus = "running";
+      } else {
+        effStatus = existing?.status || "ready";
+      }
+    } else {
+      const newerDiskActive = Boolean(
+        authTask.transport !== "acp" &&
+          existing &&
+          (existing.status === "waiting" || (existing.status === "running" && !existing._logTerminalDone)) &&
+          (existing._liveAuthoritative || (existing.sourcePath && diskMtimeMs > taskUpdatedMs + 1000))
+      );
+      effStatus = newerDiskActive ? existing.status : "ready";
+    }
   }
 
   const acpTimeline = authTask.transport === "acp" ? agentHub.acpManager?.readTaskTimeline?.(authTask.taskId) : null;
+  const rawDshApproval = authTask.inputRequests?.dsh_approval || null;
+  const normalizedDshPerm = rawDshApproval
+    ? {
+        engine: "dsh",
+        requestId: String(rawDshApproval.requestId || authTask.taskId || "dsh_approval"),
+        kind: String(rawDshApproval.kind || "approval"),
+        title: String(rawDshApproval.summary || "DSH waiting for approval"),
+        command: String(rawDshApproval.command || ""),
+        locations: [],
+        allowDenyInstruction: true,
+        options: [
+          { optionId: "allow_once", kind: "allow_once", allow: true, labelKey: "permissionAllowOnce", name: "Allow Once" },
+          { optionId: "deny", kind: "reject_once", allow: false, labelKey: "permissionRejectOnce", name: "Reject" },
+        ],
+      }
+    : null;
+  const pendingQuestion = showPendingPermission
+    ? authTask.inputRequests?.codex_question ||
+      authTask.inputRequests?.antigravity_question ||
+      existing?.pendingQuestion ||
+      null
+    : effStatus === "waiting"
+    ? existing?.pendingQuestion || null
+    : null;
   const pendingPermission = showPendingPermission
-    ? authTask.inputRequests?.acp_permission || acpTimeline?.pendingPermission || null
+    ? (pendingQuestion
+        ? null
+        : authTask.inputRequests?.acp_permission ||
+          authTask.inputRequests?.antigravity_permission ||
+          normalizedDshPerm ||
+          acpTimeline?.pendingPermission ||
+          existing?.pendingPermission ||
+          null)
+    : effStatus === "waiting" && !pendingQuestion
+    ? existing?.pendingPermission || null
     : null;
 
   const stopCap = resolveSessionStopCapability({
@@ -640,6 +815,7 @@ export function resolveSessionTaskCalibration(agentHub, scheduleTaskInspectRecon
     hasAlivePid,
     isLiveAcp,
     pendingPermission,
+    pendingQuestion,
     canStop: stopCap.canStop,
     stopMode: stopCap.stopMode,
     remoteStopSupported: stopCap.remoteStopSupported,
@@ -650,13 +826,54 @@ export function resolveSessionTaskCalibration(agentHub, scheduleTaskInspectRecon
   };
 }
 
-export function resolveSourceFingerprint(homeDir, engine, sid, existing) {
+export function resolveSourceFingerprint(homeDir, engine, sid, existing, { env = process.env } = {}) {
   let sourcePath = String(existing?.sourcePath || existing?.rolloutPath || existing?._dshMeta?.zstdFile || "");
+  if (engine === "cursor") {
+    const storage = resolveCursorStoragePaths({ homeDir, env });
+    const candidates = new Set();
+    if (sourcePath && existsSync(sourcePath)) candidates.add(sourcePath);
+    if (existing?._cursorMeta?.globalDbPath && existsSync(existing._cursorMeta.globalDbPath)) {
+      candidates.add(existing._cursorMeta.globalDbPath);
+    }
+    if (existing?._cursorMeta?.searchDbPath && existsSync(existing._cursorMeta.searchDbPath)) {
+      candidates.add(existing._cursorMeta.searchDbPath);
+    }
+    if (existing?._cursorMeta?.transcriptPath && existsSync(existing._cursorMeta.transcriptPath)) {
+      candidates.add(existing._cursorMeta.transcriptPath);
+    }
+    for (const p of storage.globalDbPaths) candidates.add(p);
+    for (const p of storage.searchDbPaths) candidates.add(p);
+    let maxMtime = Number(existing?.sourceMtimeMs || existing?.mtimeMs || 0);
+    let totalSize = 0;
+    let firstPath = sourcePath;
+    for (const p of candidates) {
+      const st = statSourceFingerprint(p);
+      if (!st.exists) continue;
+      if (!firstPath) firstPath = p;
+      if (st.mtimeMs > maxMtime) maxMtime = st.mtimeMs;
+      totalSize += st.size;
+    }
+    if (firstPath) {
+      return {
+        sourcePath: firstPath,
+        isSqlite: SQLITE_FILE_RE.test(firstPath),
+        isDirectory: false,
+        mtimeMs: maxMtime,
+        size: totalSize,
+      };
+    }
+  }
   if (engine === "antigravity" && (!sourcePath || !existsSync(sourcePath))) {
     const full = path.join(homeDir, ".gemini", "antigravity", "brain", sid);
     const c1 = path.join(full, ".system_generated", "logs", "transcript.jsonl");
     const c2 = path.join(full, ".system_generated", "logs", "transcript_full.jsonl");
     sourcePath = existsSync(c1) ? c1 : existsSync(c2) ? c2 : "";
+  } else if (engine === "codex" && (!sourcePath || !existsSync(sourcePath))) {
+    const codexRoot = path.join(homeDir, ".codex", "sessions");
+    if (sid && existsSync(codexRoot)) {
+      const match = listAllCodexRolloutFiles(codexRoot).find((f) => f.name.includes(sid));
+      if (match) sourcePath = match.full;
+    }
   } else if (engine === "dsh" && (!sourcePath || !existsSync(sourcePath))) {
     const found = buildFastDshIndexEntries(homeDir, { limit: MAX_SESSIONS_PER_ENGINE }).find((x) => x.sessionId === sid);
     if (found?._dshMeta?.zstdFile) sourcePath = found._dshMeta.zstdFile;
@@ -740,6 +957,8 @@ export function loadFullParsedDetailByEngine(
   if (engine === "claude") return loadClaudeSessionDetail(homeDir, sid, existing, { collabCtx, tailOnly, tailLimit, allowIncremental });
   if (engine === "opencode") return loadOpenCodeSessionDetail(homeDir, sid, existing, { collabCtx, env });
   if (engine === "zcode") return loadZCodeSessionDetail(homeDir, sid, existing, { collabCtx });
+  if (engine === "workbuddy") return loadWorkBuddySessionDetail(homeDir, sid, existing, { collabCtx });
+  if (engine === "cursor") return loadCursorSessionDetail(homeDir, sid, existing, { collabCtx, env });
   if (engine === "gemini") return loadGeminiSessionDetail(homeDir, sid, existing);
   if (engine === "accio") return loadAccioSessionDetail(homeDir, sid, existing);
   if (engine === "factory-droid") return loadFactorySessionDetail(homeDir, sid, existing);

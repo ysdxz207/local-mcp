@@ -1,10 +1,44 @@
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 8000;
 const DEFAULT_PING_TIMEOUT_MS = 3000;
+const DEFAULT_QUICK_PROBE_TIMEOUT_MS = 1200;
 const DEFAULT_RPC_TIMEOUT_MS = 4500;
+const DEFAULT_P2P_HTTP_TIMEOUT_MS = 4000;
+const CONSECUTIVE_TIMEOUT_DOWNGRADE_THRESHOLD = 2;
+const MAX_P2P_HTTP_CLIENT_BYTES = 10 * 1024 * 1024;
 const RETRY_DELAYS_MS = [4500, 12000, 28000];
 
 function nowMs() {
   return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
+}
+
+function base64ToUint8Array(b64) {
+  const str = String(b64 || "");
+  if (!str) return new Uint8Array(0);
+  if (typeof atob === "function") {
+    const bin = atob(str);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  }
+  if (typeof Buffer !== "undefined") {
+    const buf = Buffer.from(str, "base64");
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  }
+  return new Uint8Array(0);
+}
+
+function concatUint8Arrays(chunks, totalBytes) {
+  if (chunks.length === 0) return new Uint8Array(0);
+  if (chunks.length === 1) return chunks[0];
+  const out = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (let i = 0; i < chunks.length; i += 1) {
+    out.set(chunks[i], offset);
+    offset += chunks[i].byteLength;
+  }
+  return out;
 }
 
 function normalizeIp(raw) {
@@ -14,10 +48,16 @@ function normalizeIp(raw) {
   return s;
 }
 
+function isLoopbackIp(raw) {
+  const ip = normalizeIp(raw);
+  if (!ip) return false;
+  return ip === "::1" || ip.startsWith("127.");
+}
+
 function isPrivateOrLocalIp(raw) {
   const ip = normalizeIp(raw);
   if (!ip) return false;
-  if (ip === "::1" || ip.startsWith("127.")) return true;
+  if (isLoopbackIp(ip)) return true;
   if (/^\d+\.\d+\.\d+\.\d+$/.test(ip)) {
     const [a, b] = ip.split(".").map((n) => Number(n));
     if (a === 10) return true;
@@ -78,9 +118,22 @@ async function readBrowserSelectedPair(pc) {
 }
 
 export function resolveFinalRouteKind(serverRouteKind, browserPair, serverPair) {
-  const srvKind = serverRouteKind === "lan" ? "lan" : serverRouteKind === "p2p" ? "p2p" : "";
+  const srvKind =
+    serverRouteKind === "local"
+      ? "local"
+      : serverRouteKind === "lan"
+        ? "lan"
+        : serverRouteKind === "p2p"
+          ? "p2p"
+          : "";
   const remIp = normalizeIp(serverPair?.remoteIp || browserPair?.remoteIp || "");
   const locIp = normalizeIp(serverPair?.localIp || browserPair?.localIp || "");
+  if (srvKind === "local" || isLoopbackIp(remIp) || isLoopbackIp(locIp)) {
+    return "local";
+  }
+  if (locIp && remIp && locIp === remIp && isPrivateOrLocalIp(remIp)) {
+    return "local";
+  }
   if (
     (browserPair?.localType === "srflx" || browserPair?.remoteType === "srflx") &&
     remIp &&
@@ -98,6 +151,7 @@ export function resolveFinalRouteKind(serverRouteKind, browserPair, serverPair) 
 export function createBrowserWebRtcP2pClient({
   sendSignal,
   canUpgrade = () => true,
+  getRetryDelaysMs = null,
   onActivated = null,
   onRouteChanged = null,
   onDowngraded = null,
@@ -124,8 +178,12 @@ export function createBrowserWebRtcP2pClient({
   let disconnectProbeTimer = null;
   let pingSeq = 0;
   let rpcSeq = 0;
+  let httpReqSeq = 0;
+  let consecutiveTimeouts = 0;
+  let quickProbePromise = null;
   const pendingPings = new Map();
   const pendingRpcs = new Map();
+  const pendingHttpReqs = new Map();
 
   function setState(nextState) {
     if (state === nextState) return;
@@ -163,6 +221,14 @@ export function createBrowserWebRtcP2pClient({
       } catch {}
     }
     pendingRpcs.clear();
+
+    for (const [, entry] of pendingHttpReqs.entries()) {
+      entry.cleanup?.();
+      try {
+        entry.reject(err);
+      } catch {}
+    }
+    pendingHttpReqs.clear();
   }
 
   function closePeerObjects({ notifyServer = false } = {}) {
@@ -206,8 +272,11 @@ export function createBrowserWebRtcP2pClient({
 
   function scheduleQuietRetry() {
     clearRetryTimer();
-    if (retryAttempt >= RETRY_DELAYS_MS.length) return;
-    const waitMs = RETRY_DELAYS_MS[retryAttempt];
+    const delays =
+      typeof getRetryDelaysMs === "function" ? getRetryDelaysMs() : RETRY_DELAYS_MS;
+    const list = Array.isArray(delays) && delays.length > 0 ? delays : RETRY_DELAYS_MS;
+    if (retryAttempt >= list.length) return;
+    const waitMs = Math.max(250, Number(list[retryAttempt]) || RETRY_DELAYS_MS[0]);
     retryAttempt += 1;
     retryTimer = setTimeout(() => {
       retryTimer = null;
@@ -219,6 +288,8 @@ export function createBrowserWebRtcP2pClient({
   function downgrade(reason = "closed", { notifyServer = true, scheduleRetry = true } = {}) {
     const wasActive = active;
     active = false;
+    consecutiveTimeouts = 0;
+    quickProbePromise = null;
     routeKind = "relay";
     pairSummary = null;
     rejectPendingRequests(reason);
@@ -230,6 +301,38 @@ export function createBrowserWebRtcP2pClient({
     if (scheduleRetry && canUpgrade()) {
       scheduleQuietRetry();
     }
+  }
+
+  function triggerQuickLossProbe(reason = "p2p_loss_timeout") {
+    if (!isActive()) return Promise.resolve(false);
+    if (quickProbePromise) return quickProbePromise;
+    quickProbePromise = (async () => {
+      try {
+        const res = await measurePing(DEFAULT_QUICK_PROBE_TIMEOUT_MS, { probe: "loss_check" });
+        if (!res && isActive()) {
+          downgrade(reason, { notifyServer: true, scheduleRetry: true });
+          return false;
+        }
+        return Boolean(res);
+      } finally {
+        quickProbePromise = null;
+      }
+    })();
+    return quickProbePromise;
+  }
+
+  function noteTransferTimeout(source = "p2p_timeout") {
+    if (!active) return;
+    consecutiveTimeouts += 1;
+    if (consecutiveTimeouts >= CONSECUTIVE_TIMEOUT_DOWNGRADE_THRESHOLD) {
+      downgrade(source, { notifyServer: true, scheduleRetry: true });
+      return;
+    }
+    void triggerQuickLossProbe("ping_timeout");
+  }
+
+  function noteTransferAlive() {
+    consecutiveTimeouts = 0;
   }
 
   function isActive() {
@@ -282,6 +385,7 @@ export function createBrowserWebRtcP2pClient({
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         pendingRpcs.delete(reqId);
+        noteTransferTimeout("p2p_timeout");
         const err = new Error("P2P RPC timeout");
         err.code = "P2P_TIMEOUT";
         reject(err);
@@ -290,6 +394,91 @@ export function createBrowserWebRtcP2pClient({
       if (!sendJson({ type: "rpc", reqId, method, params })) {
         clearTimeout(timer);
         pendingRpcs.delete(reqId);
+        const err = new Error("P2P send failed");
+        err.code = "P2P_UNAVAILABLE";
+        reject(err);
+      }
+    });
+  }
+
+  function fetchViaP2p(
+    path,
+    { timeoutMs = DEFAULT_P2P_HTTP_TIMEOUT_MS, responseType = "json", signal = null } = {}
+  ) {
+    if (signal?.aborted) {
+      const abortErr = new Error("Aborted");
+      abortErr.name = "AbortError";
+      return Promise.reject(abortErr);
+    }
+    if (!isActive()) {
+      const err = new Error("P2P channel not active");
+      err.code = "P2P_UNAVAILABLE";
+      return Promise.reject(err);
+    }
+    const cleanPath = String(path || "").trim();
+    if (!cleanPath || !cleanPath.startsWith("/")) {
+      const err = new Error("Invalid P2P HTTP path");
+      err.code = "P2P_INVALID_PATH";
+      return Promise.reject(err);
+    }
+    const id = `h${++httpReqSeq}`;
+    const effTimeout = Math.max(500, Number(timeoutMs) || DEFAULT_P2P_HTTP_TIMEOUT_MS);
+
+    return new Promise((resolve, reject) => {
+      const entry = {
+        id,
+        responseType: responseType === "blob" || responseType === "bytes" ? responseType : "json",
+        status: 200,
+        contentType: "",
+        headers: {},
+        totalBytes: 0,
+        receivedBytes: 0,
+        chunks: [],
+        headReceived: false,
+        timer: null,
+        resolve,
+        reject,
+        cleanup: null,
+        armTimer: null,
+      };
+
+      const onAbort = () => {
+        pendingHttpReqs.delete(id);
+        entry.cleanup?.();
+        const abortErr = new Error("Aborted");
+        abortErr.name = "AbortError";
+        reject(abortErr);
+      };
+
+      entry.cleanup = () => {
+        clearTimeout(entry.timer);
+        entry.timer = null;
+        if (signal && typeof signal.removeEventListener === "function") {
+          signal.removeEventListener("abort", onAbort);
+        }
+      };
+
+      entry.armTimer = () => {
+        clearTimeout(entry.timer);
+        entry.timer = setTimeout(() => {
+          pendingHttpReqs.delete(id);
+          entry.cleanup?.();
+          noteTransferTimeout("p2p_timeout");
+          const err = new Error("P2P HTTP transfer timeout");
+          err.code = "P2P_TIMEOUT";
+          reject(err);
+        }, effTimeout);
+      };
+
+      if (signal && typeof signal.addEventListener === "function") {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      entry.armTimer();
+      pendingHttpReqs.set(id, entry);
+
+      if (!sendJson({ type: "p2p_http_req", id, path: cleanPath })) {
+        pendingHttpReqs.delete(id);
+        entry.cleanup?.();
         const err = new Error("P2P send failed");
         err.code = "P2P_UNAVAILABLE";
         reject(err);
@@ -320,6 +509,8 @@ export function createBrowserWebRtcP2pClient({
     const rttMs = Math.max(1, Math.round(pong.rttMs || nowMs() - t0));
     clearTimers();
     active = true;
+    consecutiveTimeouts = 0;
+    quickProbePromise = null;
     retryAttempt = 0;
     routeKind = finalRoute;
     pairSummary = mergedPair;
@@ -421,6 +612,7 @@ export function createBrowserWebRtcP2pClient({
       if (!msg || typeof msg !== "object") return;
 
       if (msg.type === "pong") {
+        noteTransferAlive();
         const entry = msg.ts !== undefined && msg.ts !== null ? pendingPings.get(msg.ts) : null;
         if (entry) {
           clearTimeout(entry.timer);
@@ -432,6 +624,7 @@ export function createBrowserWebRtcP2pClient({
       }
 
       if (msg.type === "rpc_res") {
+        noteTransferAlive();
         const entry = msg.reqId ? pendingRpcs.get(msg.reqId) : null;
         if (entry) {
           clearTimeout(entry.timer);
@@ -441,6 +634,105 @@ export function createBrowserWebRtcP2pClient({
             ok: Boolean(msg.ok),
             data: msg.data ?? {},
           });
+        }
+        return;
+      }
+
+      if (msg.type === "p2p_http_head") {
+        noteTransferAlive();
+        const entry = msg.id ? pendingHttpReqs.get(msg.id) : null;
+        if (entry) {
+          entry.headReceived = true;
+          entry.status = Number(msg.status || 200);
+          entry.contentType = String(msg.contentType || "");
+          entry.headers = msg.headers && typeof msg.headers === "object" ? msg.headers : {};
+          entry.totalBytes = Math.max(0, Number(msg.totalBytes || 0));
+          entry.armTimer?.();
+        }
+        return;
+      }
+
+      if (msg.type === "p2p_http_chunk") {
+        noteTransferAlive();
+        const entry = msg.id ? pendingHttpReqs.get(msg.id) : null;
+        if (entry) {
+          const bytes = base64ToUint8Array(msg.data);
+          entry.receivedBytes += bytes.byteLength;
+          if (entry.receivedBytes > MAX_P2P_HTTP_CLIENT_BYTES) {
+            pendingHttpReqs.delete(msg.id);
+            entry.cleanup?.();
+            const err = new Error("P2P payload exceeded client cap");
+            err.code = "P2P_TOO_LARGE";
+            entry.reject(err);
+            return;
+          }
+          if (bytes.byteLength > 0) {
+            entry.chunks.push(bytes);
+          }
+          entry.armTimer?.();
+        }
+        return;
+      }
+
+      if (msg.type === "p2p_http_end") {
+        noteTransferAlive();
+        const entry = msg.id ? pendingHttpReqs.get(msg.id) : null;
+        if (entry) {
+          pendingHttpReqs.delete(msg.id);
+          entry.cleanup?.();
+          const ok = entry.status >= 200 && entry.status < 300;
+          if (entry.responseType === "blob") {
+            const blob = new Blob(entry.chunks, {
+              type: entry.contentType || "application/octet-stream",
+            });
+            entry.resolve({
+              ok,
+              status: entry.status,
+              contentType: entry.contentType,
+              headers: entry.headers,
+              blob,
+              bytes: entry.receivedBytes,
+            });
+          } else if (entry.responseType === "bytes") {
+            entry.resolve({
+              ok,
+              status: entry.status,
+              contentType: entry.contentType,
+              headers: entry.headers,
+              bytes: concatUint8Arrays(entry.chunks, entry.receivedBytes),
+            });
+          } else {
+            try {
+              const raw = concatUint8Arrays(entry.chunks, entry.receivedBytes);
+              const text = new TextDecoder("utf-8").decode(raw);
+              const data = text ? JSON.parse(text) : {};
+              entry.resolve({
+                ok,
+                status: entry.status,
+                contentType: entry.contentType,
+                headers: entry.headers,
+                data,
+                bytes: entry.receivedBytes,
+              });
+            } catch (parseErr) {
+              const err = new Error(`Invalid P2P JSON payload: ${parseErr?.message || parseErr}`);
+              err.code = "P2P_PARSE_ERROR";
+              entry.reject(err);
+            }
+          }
+        }
+        return;
+      }
+
+      if (msg.type === "p2p_http_err") {
+        const entry = msg.id ? pendingHttpReqs.get(msg.id) : null;
+        if (entry) {
+          pendingHttpReqs.delete(msg.id);
+          entry.cleanup?.();
+          const err = new Error(String(msg.error || "P2P HTTP error"));
+          err.code = String(msg.code || "P2P_HTTP_ERROR");
+          err.status = Number(msg.status || 0);
+          entry.reject(err);
         }
         return;
       }
@@ -567,7 +859,9 @@ export function createBrowserWebRtcP2pClient({
     isActive,
     sendJson,
     sendRpc,
+    fetchViaP2p,
     measurePing,
+    triggerQuickLossProbe,
     downgrade,
     resetRetries,
     destroy,
@@ -577,6 +871,7 @@ export function createBrowserWebRtcP2pClient({
       routeKind,
       peerId,
       pair: pairSummary,
+      consecutiveTimeouts,
     }),
   };
 }

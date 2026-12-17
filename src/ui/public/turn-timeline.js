@@ -1,6 +1,28 @@
 import { escHtml as esc, renderDiffLines, renderMarkdown } from "/assets/markdown.js";
 
 const FOLD_LINE_LIMIT = 14;
+const COMMENTARY_MD_CACHE = new Map();
+const MAX_COMMENTARY_MD_CACHE = 240;
+
+function renderCommentaryMarkdownCached(text, copyCodeLabel) {
+  const src = String(text || "");
+  if (!src) return "";
+  const label = String(copyCodeLabel || "");
+  const key = `${label}\u0000${src}`;
+  const hit = COMMENTARY_MD_CACHE.get(key);
+  if (hit !== undefined) {
+    COMMENTARY_MD_CACHE.delete(key);
+    COMMENTARY_MD_CACHE.set(key, hit);
+    return hit;
+  }
+  const html = renderMarkdown(src, { copyCodeLabel: label });
+  COMMENTARY_MD_CACHE.set(key, html);
+  if (COMMENTARY_MD_CACHE.size > MAX_COMMENTARY_MD_CACHE) {
+    const oldest = COMMENTARY_MD_CACHE.keys().next().value;
+    if (oldest !== undefined) COMMENTARY_MD_CACHE.delete(oldest);
+  }
+  return html;
+}
 
 export function formatCategorySummary(categories, { UI_COPY }) {
   const tplMap = UI_COPY?.session?.categorySummaries || {};
@@ -110,6 +132,22 @@ function renderCollapsibleCodeHtml({
   `;
 }
 
+function resolveStepToolMeta(rawName, UI_COPY, localizeToolMeta) {
+  const raw = String(rawName || "").trim();
+  if (!raw) return { id: "", raw: "", name: "", description: "", known: false };
+  if (typeof localizeToolMeta === "function") {
+    return localizeToolMeta(raw, UI_COPY);
+  }
+  const fallback = UI_COPY?.desktop?.toolNames?.[raw] || "";
+  return {
+    id: raw.toLowerCase(),
+    raw,
+    name: fallback || raw,
+    description: "",
+    known: Boolean(fallback && fallback !== raw),
+  };
+}
+
 function renderStepDetailDrawer({
   detailId,
   step,
@@ -118,6 +156,7 @@ function renderStepDetailDrawer({
   expandedCodeBlocks,
   renderAnsiHtml,
   UI_COPY,
+  localizeToolMeta,
 }) {
   const sessCopy = UI_COPY?.session || {};
   if (detailEntry?.loading) {
@@ -165,13 +204,22 @@ function renderStepDetailDrawer({
     return `<div class="tool-details">${itemsHtml}</div>`;
   }
 
+  const toolMeta = resolveStepToolMeta(step.name, UI_COPY, localizeToolMeta);
+  const toolDisplay =
+    toolMeta.known && toolMeta.name && toolMeta.name !== step.name
+      ? `${toolMeta.name} (${step.name})`
+      : step.name || "";
+  const toolDescHtml = toolMeta.description
+    ? `<div class="tool-detail-desc">${esc(toolMeta.description)}</div>`
+    : "";
+
   const sections = [];
   if (inputText) {
     const headLabel = step.variant === "bash" ? "SHELL" : step.isDiff ? "DIFF" : sessCopy.toolInputLabel;
     sections.push(`
       <div class="tool-detail-section">
         <div class="tool-detail-head">
-          <span>${esc(headLabel)} · ${esc(step.name || "")}</span>
+          <span>${esc(headLabel)}${toolDisplay ? ` · ${esc(toolDisplay)}` : ""}</span>
           <button type="button" class="md-copy-btn" data-action="copy-raw" data-copy="${esc(inputText)}">${esc(sessCopy.copyText)}</button>
         </div>
         ${renderCollapsibleCodeHtml({
@@ -206,9 +254,9 @@ function renderStepDetailDrawer({
     `);
   }
   if (sections.length === 0) {
-    return `<div class="tool-details"><div class="tool-detail-empty">${esc(sessCopy.toolNoDetail || "No output")}</div></div>`;
+    return `<div class="tool-details">${toolDescHtml}<div class="tool-detail-empty">${esc(sessCopy.toolNoDetail || "No output")}</div></div>`;
   }
-  return `<div class="tool-details">${sections.join("")}</div>`;
+  return `<div class="tool-details">${toolDescHtml}${sections.join("")}</div>`;
 }
 
 export function renderCollabNodeMarkup(detailId, step, stepKey, stateCtx) {
@@ -305,6 +353,7 @@ export function renderToolStepMarkup(detailId, step, stepKey, stateCtx) {
     ICONS,
     toolVariantIcon,
     toolVerbLabel,
+    localizeToolMeta,
     formatDurationMs,
     expandedStepDetails,
     stepDetailCache,
@@ -356,7 +405,15 @@ export function renderToolStepMarkup(detailId, step, stepKey, stateCtx) {
     );
   }
 
-  const targetText = step.target || step.summary || step.name;
+  const toolMeta = resolveStepToolMeta(step.name, UI_COPY, localizeToolMeta);
+  const localizedToolTitle = toolMeta.description
+    ? `${toolMeta.name}${step.name && toolMeta.name !== step.name ? ` (${step.name})` : ""} — ${toolMeta.description}`
+    : toolMeta.name || step.name || "";
+  const fallbackToolDisplay =
+    toolMeta.known && toolMeta.name && toolMeta.name !== step.name
+      ? `${toolMeta.name} (${step.name})`
+      : step.name;
+  const targetText = step.target || step.summary || fallbackToolDisplay;
   const canOpenFile = Boolean(step.openFilePath && (step.variant === "read" || step.variant === "image" || step.variant === "edit" || step.variant === "write"));
 
   const targetHtml = canOpenFile
@@ -377,6 +434,7 @@ export function renderToolStepMarkup(detailId, step, stepKey, stateCtx) {
         expandedCodeBlocks,
         renderAnsiHtml,
         UI_COPY,
+        localizeToolMeta,
       })
     : "";
 
@@ -387,6 +445,7 @@ export function renderToolStepMarkup(detailId, step, stepKey, stateCtx) {
           <button
             type="button"
             class="tool-row-lead"
+            ${localizedToolTitle ? `title="${esc(localizedToolTitle)}"` : ""}
             ${hasDetail ? `data-action="toggle-step" data-key="${esc(stepKey)}" data-session-id="${esc(detailId)}" data-step-id="${esc(stepId)}" data-needs-fetch="${needsFetch ? "1" : "0"}"` : "disabled"}
           >
             <span class="tool-icon">${toolVariantIcon(step.variant)}</span>
@@ -406,6 +465,7 @@ export function renderToolStepMarkup(detailId, step, stepKey, stateCtx) {
       <button
         type="button"
         class="tool-row${hasDetail ? " is-expandable" : ""}${stateCls}${variantCls}"
+        ${localizedToolTitle ? `title="${esc(localizedToolTitle)}"` : ""}
         ${hasDetail ? `data-action="toggle-step" data-key="${esc(stepKey)}" data-session-id="${esc(detailId)}" data-step-id="${esc(stepId)}" data-needs-fetch="${needsFetch ? "1" : "0"}"` : "disabled"}
       >
         <span class="tool-icon">${toolVariantIcon(step.variant)}</span>
@@ -520,7 +580,7 @@ export function renderProcessGroupMarkup(detailId, group, idx, stateCtx) {
                     return `
                       <div class="stage-commentary-row${isFolded ? " is-folded" : ""}" data-step-key="${esc(stepKey)}">
                         <div class="stage-commentary-wrap${isFolded ? " is-folded" : ""}">
-                          <div class="stage-commentary-body${isFolded ? " is-folded" : ""}">${renderMarkdown(body, { copyCodeLabel: sessCopy.copyCode })}</div>
+                          <div class="stage-commentary-body${isFolded ? " is-folded" : ""}">${renderCommentaryMarkdownCached(body, sessCopy.copyCode)}</div>
                           ${isFolded ? '<div class="stage-commentary-fade" aria-hidden="true"></div>' : ""}
                         </div>
                         ${
@@ -567,23 +627,17 @@ export function renderInboundCollabMarkup(inboundCollab, { UI_COPY, ICONS, engin
 export function renderSessionCollabBadge(session, { UI_COPY }) {
   const sum = session?.collabSummary;
   if (!sum) return "";
-  const dispatched = Number(sum.dispatchedCount || 0);
-  const running = Number(sum.runningCount || 0);
-  const received = Number(sum.receivedCount || 0);
-  if (dispatched <= 0 && received <= 0) return "";
+  const running = Number(sum.runningSubagentCount ?? sum.runningCount ?? 0);
+  if (running <= 0) return "";
   const cCopy = UI_COPY?.session?.collab || {};
-  const peerNames = (sum.peers || []).map((p) => p.title || p.engine).filter(Boolean).join(", ");
-
-  if (running > 0) {
-    const label = String(cCopy.sidebarRunning || "{n} running").replace("{n}", String(running));
-    return `<span class="collab-sidebar-badge is-running" title="${esc(peerNames || label)}">↳ ${esc(label)}</span>`;
-  }
-  if (dispatched > 0) {
-    const label = String(cCopy.sidebarDispatched || "{n} collab").replace("{n}", String(dispatched));
-    return `<span class="collab-sidebar-badge" title="${esc(peerNames || label)}">↳ ${esc(label)}</span>`;
-  }
-  const label = cCopy.sidebarReceived || "Cross-session";
-  return `<span class="collab-sidebar-badge is-inbound" title="${esc(peerNames || label)}">⇄ ${esc(label)}</span>`;
+  const sourcePeers = Array.isArray(sum.subagents) && sum.subagents.length > 0 ? sum.subagents : sum.peers || [];
+  const runningPeers = sourcePeers.filter((p) => p?.status === "running" || p?.status === "waiting");
+  const peerNames = (runningPeers.length > 0 ? runningPeers : sourcePeers)
+    .map((p) => p?.title || p?.engine)
+    .filter(Boolean)
+    .join(", ");
+  const label = String(cCopy.sidebarRunning || "{n} running").replace("{n}", String(running));
+  return `<span class="collab-sidebar-badge is-running" title="${esc(peerNames || label)}">↳ ${esc(label)}</span>`;
 }
 
 function shortenRunningToolName(rawName) {
@@ -599,17 +653,25 @@ function shortenRunningToolName(rawName) {
   return short.length > 28 ? `${short.slice(0, 27)}…` : short;
 }
 
-function classifyRunningToolStep(step, sessCopy) {
+function classifyRunningToolStep(step, sessCopy, { UI_COPY, localizeToolMeta } = {}) {
   const variant = String(step?.variant || step?.category || "").toLowerCase();
   const rawName = String(step?.name || "").trim();
   const lowName = rawName.toLowerCase();
   const shortTool = shortenRunningToolName(rawName);
+  const toolMeta = shortTool ? resolveStepToolMeta(rawName, UI_COPY, localizeToolMeta) : null;
+  const toolDisplayName =
+    toolMeta?.known && toolMeta.name && toolMeta.name !== shortTool
+      ? `${toolMeta.name} · ${shortTool}`
+      : shortTool;
+  const toolDescription = toolMeta?.description || "";
 
   if (variant === "bash" || /(?:shell|command|cmd|bash|pwsh|powershell|exec|terminal|run_checks|run_code)/i.test(lowName)) {
     return {
       phase: "command",
       label: sessCopy.runningCommand || "执行命令中…",
       toolName: shortTool,
+      toolDisplayName,
+      toolDescription,
     };
   }
   if (variant === "read" || variant === "image" || /(?:read|view|list|cat|head|tail|outline|slices|\bls\b)/i.test(lowName)) {
@@ -617,6 +679,8 @@ function classifyRunningToolStep(step, sessCopy) {
       phase: "read",
       label: sessCopy.runningRead || "读取文件中…",
       toolName: shortTool,
+      toolDisplayName,
+      toolDescription,
     };
   }
   if (variant === "edit" || variant === "write" || /(?:edit|write|patch|replace|delete_file|move_file|create_file)/i.test(lowName)) {
@@ -624,6 +688,8 @@ function classifyRunningToolStep(step, sessCopy) {
       phase: "edit",
       label: sessCopy.runningEdit || "编辑文件中…",
       toolName: shortTool,
+      toolDisplayName,
+      toolDescription,
     };
   }
   if (variant === "search" || (variant !== "web" && /(?:search|grep|glob|find|ripgrep|\brg\b)/i.test(lowName))) {
@@ -631,27 +697,52 @@ function classifyRunningToolStep(step, sessCopy) {
       phase: "search",
       label: sessCopy.runningSearch || "搜索代码中…",
       toolName: shortTool,
+      toolDisplayName,
+      toolDescription,
     };
   }
   return {
     phase: "tool",
     label: sessCopy.runningTool || "调用工具中…",
     toolName: shortTool,
+    toolDisplayName,
+    toolDescription,
   };
 }
 
 /**
  * Infer the current live running phase label from the last active timeline item.
  */
-export function resolveRunningPhaseInfo(detail, { UI_COPY } = {}) {
+export function resolveRunningPhaseInfo(detail, { UI_COPY, localizeToolMeta } = {}) {
   if (!detail || detail.status !== "running") return null;
   const sessCopy = UI_COPY?.session || {};
+  const roomsCopy = UI_COPY?.workbench?.rooms || {};
+  const optHandoff = detail._optimisticHandoff;
+  if (optHandoff && typeof optHandoff === "object") {
+    const targetLabel = String(optHandoff.targetLabel || optHandoff.targetEngine || "Next Agent").trim();
+    const isStarting = optHandoff.stage === "starting_engine";
+    const tpl = isStarting
+      ? roomsCopy.handoffRunningStartingTpl || "Prior context attached, starting {target}…"
+      : roomsCopy.handoffRunningPreparingTpl || "Packaging context & switching to {target}…";
+    const shortId = String(optHandoff.shortId || "").trim();
+    const badge = shortId ? `@handoff/${shortId}` : "";
+    return {
+      phase: "handoff",
+      label: String(tpl).replace("{target}", targetLabel),
+      toolName: badge,
+      toolDisplayName: badge,
+      toolDescription: "",
+    };
+  }
+  const toolOpts = { UI_COPY, localizeToolMeta };
   const items = Array.isArray(detail.timeline) ? detail.timeline : [];
   if (items.length === 0) {
     return {
       phase: "waiting",
       label: sessCopy.runningWaiting || "等待响应中…",
       toolName: "",
+      toolDisplayName: "",
+      toolDescription: "",
     };
   }
   const lastItem = items[items.length - 1];
@@ -660,6 +751,8 @@ export function resolveRunningPhaseInfo(detail, { UI_COPY } = {}) {
       phase: "waiting",
       label: sessCopy.runningWaiting || "等待响应中…",
       toolName: "",
+      toolDisplayName: "",
+      toolDescription: "",
     };
   }
   if (lastItem.kind === "assistant") {
@@ -667,6 +760,8 @@ export function resolveRunningPhaseInfo(detail, { UI_COPY } = {}) {
       phase: "generating",
       label: sessCopy.runningGenerating || "生成中…",
       toolName: "",
+      toolDisplayName: "",
+      toolDescription: "",
     };
   }
   if (lastItem.kind === "thinking" || lastItem.kind === "thought") {
@@ -674,6 +769,8 @@ export function resolveRunningPhaseInfo(detail, { UI_COPY } = {}) {
       phase: "thinking",
       label: sessCopy.runningThinking || "思考中…",
       toolName: "",
+      toolDisplayName: "",
+      toolDescription: "",
     };
   }
   if (lastItem.kind === "process_group" || lastItem.kind === "tool_group") {
@@ -688,6 +785,8 @@ export function resolveRunningPhaseInfo(detail, { UI_COPY } = {}) {
           phase: "thinking",
           label: sessCopy.runningThinking || "思考中…",
           toolName: "",
+          toolDisplayName: "",
+          toolDescription: "",
         };
       }
       if (sk === "commentary") {
@@ -695,21 +794,26 @@ export function resolveRunningPhaseInfo(detail, { UI_COPY } = {}) {
           phase: "generating",
           label: sessCopy.runningGenerating || "生成中…",
           toolName: "",
+          toolDisplayName: "",
+          toolDescription: "",
         };
       }
       if (sk === "collab") {
+        const peerShort = shortenRunningToolName(activeStep.collab?.peerTitle || activeStep.name || "");
         return {
           phase: "tool",
           label: sessCopy.runningTool || "调用工具中…",
-          toolName: shortenRunningToolName(activeStep.collab?.peerTitle || activeStep.name || ""),
+          toolName: peerShort,
+          toolDisplayName: peerShort,
+          toolDescription: "",
         };
       }
-      return classifyRunningToolStep(activeStep, sessCopy);
+      return classifyRunningToolStep(activeStep, sessCopy, toolOpts);
     }
     const legacyTools = Array.isArray(lastItem.tools) ? lastItem.tools : [];
     if (legacyTools.length > 0) {
       const lastTool = legacyTools[legacyTools.length - 1];
-      return classifyRunningToolStep({ name: lastTool?.name || "" }, sessCopy);
+      return classifyRunningToolStep({ name: lastTool?.name || "" }, sessCopy, toolOpts);
     }
     const latestVar = String(lastItem.latestSummary?.variant || "").toLowerCase();
     if (latestVar === "thinking") {
@@ -717,6 +821,8 @@ export function resolveRunningPhaseInfo(detail, { UI_COPY } = {}) {
         phase: "thinking",
         label: sessCopy.runningThinking || "思考中…",
         toolName: "",
+        toolDisplayName: "",
+        toolDescription: "",
       };
     }
     if (latestVar === "commentary") {
@@ -724,16 +830,20 @@ export function resolveRunningPhaseInfo(detail, { UI_COPY } = {}) {
         phase: "generating",
         label: sessCopy.runningGenerating || "生成中…",
         toolName: "",
+        toolDisplayName: "",
+        toolDescription: "",
       };
     }
     if (latestVar) {
-      return classifyRunningToolStep({ variant: latestVar, name: lastItem.latestSummary?.text || "" }, sessCopy);
+      return classifyRunningToolStep({ variant: latestVar, name: lastItem.latestSummary?.text || "" }, sessCopy, toolOpts);
     }
   }
   return {
     phase: "waiting",
     label: sessCopy.runningWaiting || "等待响应中…",
     toolName: "",
+    toolDisplayName: "",
+    toolDescription: "",
   };
 }
 
@@ -906,6 +1016,10 @@ export function renderPendingAskCardMarkup(
         </div>`
       : "";
 
+  const customInputHtml = canReply
+    ? `<input type="text" id="ask-custom-input" class="permission-deny-input" data-ask-custom-session="${esc(detail.id || "")}" placeholder="${esc(sessCopy.askCustomPlaceholder || "Optional: type a custom answer or note")}" autocomplete="off" />`
+    : "";
+
   return `
     <section class="ask-question-card" data-ask-session="${esc(detail.id || "")}" role="region" aria-label="${esc(title)}">
       <div class="ask-card-head">
@@ -914,6 +1028,7 @@ export function renderPendingAskCardMarkup(
         ${questions.length > 1 ? `<span class="ask-card-count">${questions.length}</span>` : ""}
       </div>
       <div class="ask-card-questions">${questionsHtml}</div>
+      ${customInputHtml}
       <div class="ask-card-foot">
         <span class="ask-card-hint">${esc(hintText)}</span>
         ${actionsHtml}
@@ -922,9 +1037,13 @@ export function renderPendingAskCardMarkup(
   `;
 }
 
-export function renderTimelineRunningBarMarkup(detail, { UI_COPY } = {}) {
-  const info = resolveRunningPhaseInfo(detail, { UI_COPY });
+export function renderTimelineRunningBarMarkup(detail, { UI_COPY, localizeToolMeta } = {}) {
+  const info = resolveRunningPhaseInfo(detail, { UI_COPY, localizeToolMeta });
   if (!info) return "";
-  const toolHtml = info.toolName ? `<span class="timeline-running-tool">${esc(info.toolName)}</span>` : "";
-  return `<div class="timeline-running-bar" role="status" aria-live="polite" data-phase="${esc(info.phase)}" data-tool="${esc(info.toolName)}"><span class="timeline-running-dot" aria-hidden="true"></span><span class="timeline-running-label">${esc(info.label)}</span>${toolHtml}</div>`;
+  const toolDisplay = info.toolDisplayName || info.toolName;
+  const toolTitle = info.toolDescription || info.toolName;
+  const toolHtml = toolDisplay
+    ? `<span class="timeline-running-tool" title="${esc(toolTitle)}">${esc(toolDisplay)}</span>`
+    : "";
+  return `<div class="timeline-running-bar" role="status" aria-live="polite" data-phase="${esc(info.phase)}" data-tool="${esc(info.toolName)}" data-tool-display="${esc(toolDisplay)}"><span class="timeline-running-dot" aria-hidden="true"></span><span class="timeline-running-label">${esc(info.label)}</span>${toolHtml}</div>`;
 }

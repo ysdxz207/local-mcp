@@ -7,12 +7,13 @@ import {
   evaluateEngineAvailability,
   inspectZCodeCliAuth,
 } from "../availability.js";
-import { pushViaCua } from "../cua-push.js";
+import { pushViaCua, stopViaCua } from "../cua-push.js";
 import {
   normalizeEffortToken,
   resolveEngineDefaultEffortOverride,
   resolveEngineDefaultModelOverride,
 } from "../model-catalog.js";
+import { resolveZCodePermissionMode } from "../permission-modes.js";
 import {
   deliverZCodeInboxMessage,
   listArmedZCodeSessions,
@@ -35,10 +36,14 @@ import {
 } from "./cli-runner.js";
 import {
   buildZCodeOverlayConfig,
+  cancelZCodeAppServerTurn,
   generateZCodeSessionId,
+  getZCodeTurnStatus,
+  hasActiveZCodeTurn,
   lookupZCodeSessionMeta,
   prepareZCodeCliRuntime,
   runZCodeAppServerTurn,
+  steerZCodeAppServerTurn,
   supportsZCodeAppServer,
   syncZCodeTasksIndex,
 } from "./zcode-app-server.js";
@@ -184,6 +189,7 @@ export function createZCodeAdapter({
         cliReady,
         desktopInstalled,
         desktopRunning: windowDetected,
+        desktopExecutable: desktopExe || "",
         supportsPush: available,
         foregroundPush: Boolean(inboxArmed || windowDetected),
         queueSupported: Boolean(inboxArmed),
@@ -229,7 +235,7 @@ export function createZCodeAdapter({
       });
       return applyAvailabilityToProbe(baseProbe, availability);
     },
-    async dispatch({ prompt, cwd, model, effort = "", title = "", foreground = false, headless = false, taskId, store }) {
+    async dispatch({ prompt, cwd, model, effort = "", mode = "", title = "", foreground = false, headless = false, taskId, store }) {
       const bin = findBin();
       const targetCwd = resolveCwdPath(cwd);
       const cliAuth = bin ? inspectZCodeCliAuth({ home: effectiveHome, env: effectiveEnv }) : null;
@@ -247,6 +253,7 @@ export function createZCodeAdapter({
       const useAppServer = typeof spawnCliOverride !== "function" && supportsZCodeAppServer(bin);
       const effectiveModel = String(model || "").trim() || resolveEngineDefaultModelOverride("zcode", effectiveEnv);
       const effectiveEffort = normalizeEffortToken(effort) || resolveEngineDefaultEffortOverride("zcode", effectiveEnv);
+      const cleanMode = resolveZCodePermissionMode(mode);
       const cliRuntime = prepareZCodeCliRuntime({
         bin,
         home: effectiveHome,
@@ -271,6 +278,8 @@ export function createZCodeAdapter({
           desktopModel: cliRuntime.desktopModel,
           accountAuth: cliRuntime.accountAuth,
           title,
+          mode: cleanMode,
+          explicitMode: cleanMode,
           surface: !headless && (desktopExe || winState.get().detected) ? "desktop" : "",
           taskId,
           store,
@@ -294,6 +303,7 @@ export function createZCodeAdapter({
         args.push("--surface", "desktop");
       }
       if (effectiveModel && !cliRuntime.usesConfigModelSelection) args.push("--model", effectiveModel);
+      if (cleanMode) args.push("--mode", cleanMode);
       args.push("-p", prompt);
       const child = runSpawnCli({
         bin,
@@ -315,7 +325,52 @@ export function createZCodeAdapter({
         foregroundVisible: false,
       };
     },
-    async pushMessage({ targetId = "", message, title = "", cwd, model = "", effort = "", foreground = false, fromAgent = "", taskId, store }) {
+    async getSessionStatus(sessionId) {
+      return getZCodeTurnStatus(sessionId);
+    },
+    async steer({ targetId = "", message, title = "", cwd, fromAgent = "", taskId, store } = {}) {
+      const cleanSid = String(targetId || "").trim();
+      if (cleanSid && hasActiveZCodeTurn({ sessionId: cleanSid })) {
+        return await steerZCodeAppServerTurn({ sessionId: cleanSid, message });
+      }
+      if (effectiveInboxRoot && cleanSid) {
+        const armed = readArmedZCodeSession(cleanSid, { inboxRoot: effectiveInboxRoot });
+        if (armed) {
+          const delivered = await deliverZCodeInboxMessage({
+            sessionId: armed.session,
+            from: fromAgent || "localmcp",
+            title: title || "Agent Steer",
+            body: message,
+            mode: "steer",
+            inboxRoot: effectiveInboxRoot,
+            ...(inboxWaitMs !== undefined ? { waitMs: inboxWaitMs } : {}),
+          });
+          if (delivered.ok) {
+            return {
+              delivered: true,
+              steered: true,
+              steerStrategy: "zcode_inbox",
+              queued: true,
+              sessionId: delivered.sessionId,
+              transport: "zcode_inbox",
+              foregroundVisible: true,
+              output: `Steered via zcode_inbox (${delivered.status}) to ${delivered.sessionId} (watcherPid=${delivered.watcherPid})`,
+            };
+          }
+        }
+      }
+      const bin = findBin();
+      const cliAuth = bin ? inspectZCodeCliAuth({ home: effectiveHome, env: effectiveEnv }) : null;
+      const cliReady = Boolean(cliAuth?.loggedIn && cliAuth?.configured);
+      if (!bin || !cliReady || !cleanSid) {
+        await winState.refresh();
+        if (winState.get().detected) {
+          return await pushViaCua({ engine: "zcode", message, title, cwd, mode: "steer", cuaClient });
+        }
+      }
+      return { supported: false, reason: "no_active_zcode_stream_or_inbox" };
+    },
+    async pushMessage({ targetId = "", message, title = "", cwd, model = "", effort = "", mode = "", deliveryMode = "auto", foreground = false, fromAgent = "", taskId, store }) {
       if (effectiveInboxRoot) {
         let armed = targetId
           ? readArmedZCodeSession(targetId, { inboxRoot: effectiveInboxRoot })
@@ -337,6 +392,7 @@ export function createZCodeAdapter({
             from: fromAgent || "localmcp",
             title: title || "Agent Notification",
             body: message,
+            mode: deliveryMode === "steer" || deliveryMode === "interrupt" ? deliveryMode : "send",
             inboxRoot: effectiveInboxRoot,
             ...(inboxWaitMs !== undefined ? { waitMs: inboxWaitMs } : {}),
           });
@@ -350,6 +406,7 @@ export function createZCodeAdapter({
             }
             return {
               delivered: true,
+              ...(deliveryMode === "steer" ? { steered: true, steerStrategy: "zcode_inbox" } : {}),
               queued: true,
               sessionId: delivered.sessionId,
               transport: "zcode_inbox",
@@ -366,7 +423,14 @@ export function createZCodeAdapter({
       if (foreground || !bin || !cliReady || !targetId) {
         await winState.refresh();
         if (winState.get().detected && (foreground || !bin || !cliReady || !targetId)) {
-          return await pushViaCua({ engine: "zcode", message, title, cuaClient });
+          return await pushViaCua({
+            engine: "zcode",
+            message,
+            title,
+            cwd,
+            mode: deliveryMode === "interrupt" ? "interrupt" : deliveryMode === "steer" ? "steer" : "send",
+            cuaClient,
+          });
         }
       }
       if (!bin) throw new Error("ZCode runtime is not installed and no ZCode window is open.");
@@ -384,7 +448,7 @@ export function createZCodeAdapter({
 
       const desktopExe = typeof findBinOverride === "function" ? "" : findBundledAppExecutable("zcode", { home: effectiveHome, env: effectiveEnv });
       const sessionMeta = targetId ? lookupZCodeSessionMeta(effectiveHome, targetId) : null;
-      const effectiveCwd = sessionMeta?.workspacePath || cwd || "";
+      const effectiveCwd = resolveCwdPath(sessionMeta?.workspacePath || cwd || "") || sessionMeta?.workspacePath || cwd || "";
       const useAppServer = typeof spawnCliOverride !== "function" && supportsZCodeAppServer(bin);
       const cliRuntime = prepareZCodeCliRuntime({
         bin,
@@ -396,6 +460,7 @@ export function createZCodeAdapter({
         preferNativeAccountAuth: useAppServer,
         skipOverlay: typeof findBinOverride === "function" && !homeDirOverride && !envOverride,
       });
+      const cleanMode = resolveZCodePermissionMode(mode);
       if (useAppServer) {
         const child = runZCodeAppServerTurn({
           bin,
@@ -409,7 +474,8 @@ export function createZCodeAdapter({
           desktopModel: cliRuntime.desktopModel,
           accountAuth: cliRuntime.accountAuth,
           title: title || sessionMeta?.title || "",
-          mode: sessionMeta?.mode || "",
+          mode: cleanMode || sessionMeta?.mode || "",
+          explicitMode: cleanMode,
           surface: desktopExe || winState.get().detected ? "desktop" : "",
           taskId,
           store,
@@ -429,6 +495,7 @@ export function createZCodeAdapter({
       const args = ["--output-format", "stream-json", "--resume", targetId];
       if (effectiveCwd) args.push("--cwd", effectiveCwd);
       if (model && !cliRuntime.usesConfigModelSelection) args.push("--model", model);
+      if (cleanMode) args.push("--mode", cleanMode);
       args.push("-p", message);
       const child = runSpawnCli({
         bin,
@@ -449,6 +516,14 @@ export function createZCodeAdapter({
       };
     },
     inspect: createCliProcessInspector("ZCode process"),
-    cancel: createCliProcessCanceller({ remoteStopFromPid: false }),
+    async cancel(task, reason = "") {
+      if (hasActiveZCodeTurn({ taskId: task?.taskId, sessionId: task?.sessionId })) {
+        return await cancelZCodeAppServerTurn({ taskId: task?.taskId, sessionId: task?.sessionId }, reason);
+      }
+      if (task?.transport === "cua_ui") {
+        return await stopViaCua({ engine: "zcode", cwd: task?.cwd || "", cuaClient });
+      }
+      return await createCliProcessCanceller({ remoteStopFromPid: false })(task, reason);
+    },
   };
 }

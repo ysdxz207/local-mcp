@@ -18,6 +18,14 @@ function extractOpenCodeModel(model) {
   return providerID && modelID ? { providerID, modelID } : undefined;
 }
 
+export function buildOpenCodeAuthHeaders(env = process.env) {
+  const password = String(env?.OPENCODE_SERVER_PASSWORD || "").trim();
+  if (!password) return {};
+  const username = String(env?.OPENCODE_SERVER_USERNAME || "opencode").trim() || "opencode";
+  const token = Buffer.from(`${username}:${password}`, "utf8").toString("base64");
+  return { authorization: `Basic ${token}` };
+}
+
 /**
  * Manage a persistent `opencode serve` process, SSE `/event` stream consumer,
  * async prompt dispatch, and bidirectional `/permission/:id/reply` resolution.
@@ -95,6 +103,7 @@ export function createOpenCodeRpcRuntime({
       });
     }
     run.diskLogger?.logExit?.({ code: status === "failed" ? 1 : 0, status });
+    run.settleResolve?.(status);
   }
 
   function handleSseEvent(rawEvent) {
@@ -151,6 +160,30 @@ export function createOpenCodeRpcRuntime({
       const permTitle = sanitizeSensitiveText(
         String(props.title || props.permission || props.message || "OpenCode permission requested")
       );
+      if (run.permissionMode === "auto") {
+        const dirQuery = run.cwd ? `?directory=${encodeURIComponent(run.cwd)}` : "";
+        run.diskLogger?.logEvent?.("approval_auto_approved", permTitle);
+        void runFetch(`${run.baseUrl}/permission/${encodeURIComponent(requestId)}/reply${dirQuery}`, {
+          method: "POST",
+          headers: { "content-type": "application/json", accept: "application/json", ...buildOpenCodeAuthHeaders(env) },
+          body: JSON.stringify({ reply: "once" }),
+        })
+          .then((res) => {
+            if (res && (res.status === 404 || res.status === 405)) {
+              return runFetch(
+                `${run.baseUrl}/session/${encodeURIComponent(run.sessionId)}/permissions/${encodeURIComponent(requestId)}${dirQuery}`,
+                {
+                  method: "POST",
+                  headers: { "content-type": "application/json", accept: "application/json", ...buildOpenCodeAuthHeaders(env) },
+                  body: JSON.stringify({ response: "once" }),
+                }
+              );
+            }
+            return res;
+          })
+          .catch(() => {});
+        return;
+      }
       const patterns = Array.isArray(props.patterns)
         ? props.patterns.map((p) => sanitizeSensitiveText(String(p)))
         : props.pattern
@@ -233,7 +266,7 @@ export function createOpenCodeRpcRuntime({
     try {
       res = await runFetch(`${cleanUrl}/event`, {
         method: "GET",
-        headers: { accept: "text/event-stream" },
+        headers: { accept: "text/event-stream", ...buildOpenCodeAuthHeaders(env) },
         signal: controller.signal,
       });
     } catch {
@@ -399,15 +432,19 @@ export function createOpenCodeRpcRuntime({
     title = "",
     cwd = "",
     model = "",
+    mode = "",
+    deliveryMode = "auto",
     taskId = "",
     store = null,
     bin = "",
   } = {}) {
     const cleanUrl = String(baseUrl || "").replace(/\/+$/, "");
+    const cleanMode = String(mode || "").trim();
     const dirQuery = cwd ? `?directory=${encodeURIComponent(cwd)}` : "";
     const headers = {
       "content-type": "application/json",
       accept: "application/json",
+      ...buildOpenCodeAuthHeaders(env),
       ...(cwd ? { "x-opencode-directory": cwd } : {}),
     };
 
@@ -446,16 +483,85 @@ export function createOpenCodeRpcRuntime({
     const matchedServer = findServerByUrl(cleanUrl);
     diskLogger?.logStart?.({ pid: matchedServer?.child?.pid || null });
 
+    const existingRun = sid ? activeRunsBySessionId.get(sid) : null;
+    if (existingRun && cleanMode) {
+      existingRun.permissionMode = cleanMode;
+    }
+    const ocModelObj = extractOpenCodeModel(model);
+    const body = JSON.stringify({
+      parts: [{ type: "text", text: prompt }],
+      ...(ocModelObj ? { model: ocModelObj } : {}),
+      ...(cleanMode === "plan" ? { agent: "plan" } : {}),
+    });
+
+    if (existingRun && !existingRun.settled && deliveryMode !== "queue") {
+      let msgRes = await runFetch(`${cleanUrl}/session/${encodeURIComponent(sid)}/prompt_async${dirQuery}`, {
+        method: "POST",
+        headers,
+        body,
+      });
+      if (msgRes.status === 404 || msgRes.status === 405) {
+        msgRes = await runFetch(`${cleanUrl}/session/${encodeURIComponent(sid)}/message${dirQuery}`, {
+          method: "POST",
+          headers,
+          body,
+        });
+      }
+      if (!msgRes.ok) {
+        const errText = sanitizeSensitiveText(await msgRes.text().catch(() => "")).slice(0, 300);
+        throw new Error(errText || `OpenCode steer prompt failed (HTTP ${msgRes.status}).`);
+      }
+      if (store && taskId) {
+        store.updateTask(taskId, {
+          sessionId: sid,
+          pid: matchedServer?.child?.pid || null,
+          status: "completed",
+          statusMessage: `Steered active OpenCode session (${sid.slice(0, 8)})`,
+          transport: "opencode_http",
+          foregroundVisible: !matchedServer,
+          remoteStopSupported: true,
+          result: {
+            summary: `Steered active OpenCode turn on ${sid}.`,
+            sessionId: sid,
+            steered: true,
+            steerStrategy: "opencode_prompt_async",
+            targetTaskId: existingRun.taskId,
+          },
+          ...(diskLogger?.logPath ? { logPath: diskLogger.logPath } : {}),
+        });
+      }
+      diskLogger?.logExit?.({ code: 0, status: "completed" });
+      return {
+        sessionId: sid,
+        targetTaskId: existingRun.taskId,
+        status: "completed",
+        statusMessage: `Steered OpenCode session (${sid.slice(0, 8)})`,
+        remoteStopSupported: true,
+        transport: "opencode_http",
+        foregroundVisible: !matchedServer,
+        delivered: true,
+        steered: true,
+        steerStrategy: "opencode_prompt_async",
+      };
+    }
+
+    let settleResolve = null;
+    const settlePromise = new Promise((r) => {
+      settleResolve = r;
+    });
     const run = {
       taskId: taskId || `oc_sse_${Date.now()}`,
       sessionId: sid,
       baseUrl: cleanUrl,
       cwd,
+      permissionMode: cleanMode || "default",
       store,
       diskLogger,
       outputText: "",
       partLengths: new Map(),
       settled: false,
+      settleResolve,
+      settlePromise,
     };
     activeRunsByTaskId.set(run.taskId, run);
     activeRunsBySessionId.set(sid, run);
@@ -474,12 +580,6 @@ export function createOpenCodeRpcRuntime({
         ...(diskLogger?.logPath ? { logPath: diskLogger.logPath } : {}),
       });
     }
-
-    const ocModelObj = extractOpenCodeModel(model);
-    const body = JSON.stringify({
-      parts: [{ type: "text", text: prompt }],
-      ...(ocModelObj ? { model: ocModelObj } : {}),
-    });
 
     let msgRes = await runFetch(`${cleanUrl}/session/${encodeURIComponent(sid)}/prompt_async${dirQuery}`, {
       method: "POST",
@@ -514,6 +614,69 @@ export function createOpenCodeRpcRuntime({
     };
   }
 
+  function hasActiveSession(sessionId = "") {
+    const clean = String(sessionId || "").trim();
+    if (!clean) return false;
+    const run = activeRunsBySessionId.get(clean);
+    return Boolean(run && !run.settled);
+  }
+
+  async function getSessionStatus(sessionId = "", { baseUrl = "", cwd = "" } = {}) {
+    const cleanSid = String(sessionId || "").trim();
+    if (!cleanSid) return { status: "idle", busy: false, waiting: false };
+    for (const item of pendingPermissions.values()) {
+      if (item.sessionId === cleanSid) {
+        return {
+          status: "waiting",
+          busy: true,
+          waiting: true,
+          taskId: item.taskId,
+          reason: "OpenCode waiting for permission reply",
+        };
+      }
+    }
+    const run = activeRunsBySessionId.get(cleanSid);
+    if (run && !run.settled) {
+      return {
+        status: "busy",
+        busy: true,
+        waiting: false,
+        taskId: run.taskId,
+        reason: "OpenCode SSE turn active",
+      };
+    }
+    const cleanUrl = String(baseUrl || sseBaseUrl || pickAnyActiveServerUrl() || "").replace(/\/+$/, "");
+    if (cleanUrl) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 1500);
+      try {
+        const dirQuery = cwd ? `?directory=${encodeURIComponent(cwd)}` : "";
+        const res = await runFetch(`${cleanUrl}/session/status${dirQuery}`, {
+          method: "GET",
+          headers: {
+            accept: "application/json",
+            ...buildOpenCodeAuthHeaders(env),
+            ...(cwd ? { "x-opencode-directory": cwd } : {}),
+          },
+          signal: controller.signal,
+        });
+        if (res?.ok) {
+          const data = await res.json().catch(() => null);
+          const entry = data && typeof data === "object" ? data[cleanSid] : null;
+          const stType = String(entry?.type || entry?.status || "").toLowerCase();
+          if (stType === "busy" || stType === "running" || stType === "retry") {
+            return { status: "busy", busy: true, waiting: false, reason: `OpenCode server status=${stType}` };
+          }
+        }
+      } catch {
+        // Ignore status endpoint mismatch on older OpenCode servers.
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    return { status: "idle", busy: false, waiting: false };
+  }
+
   async function respondToPermission({ taskId = "", sessionId = "", requestId = "", allow = false } = {}) {
     let pending = taskId ? pendingPermissions.get(taskId) : null;
     if (!pending && (sessionId || requestId)) {
@@ -531,7 +694,7 @@ export function createOpenCodeRpcRuntime({
     const reply = allow ? "once" : "reject";
     let res = await runFetch(`${pending.baseUrl}/permission/${encodeURIComponent(pending.requestId)}/reply${dirQuery}`, {
       method: "POST",
-      headers: { "content-type": "application/json", accept: "application/json" },
+      headers: { "content-type": "application/json", accept: "application/json", ...buildOpenCodeAuthHeaders(env) },
       body: JSON.stringify({ reply }),
     });
     if (res.status === 404 || res.status === 405) {
@@ -539,7 +702,7 @@ export function createOpenCodeRpcRuntime({
         `${pending.baseUrl}/session/${encodeURIComponent(pending.sessionId)}/permissions/${encodeURIComponent(pending.requestId)}${dirQuery}`,
         {
           method: "POST",
-          headers: { "content-type": "application/json", accept: "application/json" },
+          headers: { "content-type": "application/json", accept: "application/json", ...buildOpenCodeAuthHeaders(env) },
           body: JSON.stringify({ response: reply }),
         }
       );
@@ -561,18 +724,38 @@ export function createOpenCodeRpcRuntime({
     };
   }
 
-  async function abortTurn({ taskId = "", sessionId = "" } = {}, reason = "Cancelled by caller") {
+  async function abortTurn({ taskId = "", sessionId = "", baseUrl = "", cwd = "" } = {}, reason = "Cancelled by caller") {
     let run = taskId ? activeRunsByTaskId.get(taskId) : null;
     if (!run && sessionId) run = activeRunsBySessionId.get(sessionId) || null;
-    const cleanUrl = run?.baseUrl || sseBaseUrl || pickAnyActiveServerUrl() || "";
     const sid = run?.sessionId || sessionId || "";
+    const pending =
+      (taskId ? pendingPermissions.get(taskId) : null) ||
+      (sid ? Array.from(pendingPermissions.values()).find((p) => p.sessionId === sid) : null);
+    if (pending) {
+      pendingPermissions.delete(pending.taskId);
+    }
+    const cleanUrl = String(run?.baseUrl || baseUrl || sseBaseUrl || pickAnyActiveServerUrl() || "").replace(/\/+$/, "");
+    const effectiveCwd = run?.cwd || cwd || "";
+    const dirQuery = effectiveCwd ? `?directory=${encodeURIComponent(effectiveCwd)}` : "";
+    let aborted = false;
     if (cleanUrl && sid) {
-      await runFetch(`${cleanUrl}/session/${encodeURIComponent(sid)}/abort`, { method: "POST" }).catch(() => {});
+      const res = await runFetch(`${cleanUrl}/session/${encodeURIComponent(sid)}/abort${dirQuery}`, {
+        method: "POST",
+        headers: {
+          accept: "application/json",
+          ...buildOpenCodeAuthHeaders(env),
+          ...(effectiveCwd ? { "x-opencode-directory": effectiveCwd } : {}),
+        },
+      }).catch(() => null);
+      aborted = Boolean(res?.ok || res);
     }
     if (run && !run.settled) {
+      if (run.settlePromise) {
+        await Promise.race([run.settlePromise, new Promise((r) => setTimeout(r, 1500))]);
+      }
       finishRun(run, { status: "cancelled", statusMessage: reason });
     }
-    return { ok: Boolean(sid), processKilled: Boolean(sid), remoteStopSupported: true };
+    return { ok: Boolean(sid && (aborted || run)), processKilled: Boolean(sid && (aborted || run)), remoteStopSupported: true, transport: "opencode_http" };
   }
 
   async function close() {
@@ -607,6 +790,8 @@ export function createOpenCodeRpcRuntime({
     ensureServer,
     ensureEventStream,
     dispatchPrompt,
+    hasActiveSession,
+    getSessionStatus,
     respondToPermission,
     abortTurn,
     close,

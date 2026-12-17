@@ -25,6 +25,7 @@ import { createToolRegistry } from "../../src/tools/registry.js";
 import { createRuntimeConfig } from "../../src/core/config.js";
 import { createAuthService } from "../../src/core/auth.js";
 import { createAuditLogger } from "../../src/core/audit.js";
+import { resolveMinHotFromVersion } from "../pack-app-delta.mjs";
 import { root, temporary, buildRawTestZipBuffer } from "./backend-test-helpers.mjs";
 
 test("hot-updater safely cleans legacy hot-update junctions without harming targets, respects idle/stale-task window, and reloadBackendInPlace preserves tunnel", async t => {
@@ -48,16 +49,25 @@ test("hot-updater safely cleans legacy hot-update junctions without harming targ
   assert.equal(hotUpdater.cleanupLegacyHotUpdateArtifacts(dataDir).cleaned, false);
 
   const tenMinAgo = Date.now() - 10 * 60 * 1000;
-  assert.equal(
-    hotUpdater.isSafeIdleWindow({ dataDir, startedAtMs: tenMinAgo, isWindowActive: true }).safe,
-    false
-  );
+  const activeWinCheck = hotUpdater.isSafeIdleWindow({ dataDir, startedAtMs: tenMinAgo, isWindowActive: true });
+  assert.equal(activeWinCheck.safe, false);
+  assert.equal(activeWinCheck.reason, "window_active");
   const offPeakNow = new Date(2026, 11, 5, 3, 30, 0);
+  const recentBlurCheck = hotUpdater.isSafeIdleWindow({
+    dataDir,
+    startedAtMs: offPeakNow.getTime() - 10 * 60 * 1000,
+    isWindowActive: false,
+    lastWindowActiveAtMs: offPeakNow.getTime() - 30 * 1000,
+    now: offPeakNow,
+  });
+  assert.equal(recentBlurCheck.safe, false);
+  assert.equal(recentBlurCheck.reason, "window_recently_active");
   assert.equal(
     hotUpdater.isSafeIdleWindow({
       dataDir,
       startedAtMs: offPeakNow.getTime() - 10 * 60 * 1000,
       isWindowActive: false,
+      lastWindowActiveAtMs: offPeakNow.getTime() - 3 * 60 * 1000,
       now: offPeakNow,
     }).safe,
     true
@@ -517,6 +527,55 @@ test("update downloader resumes via HTTP Range 206 after disconnects, prunes sta
   assert.ok((await stat(keepMeta)).isFile());
   assert.ok((await stat(unrelatedFile)).isFile());
 
+  // 4b. pruneDownloadedUpdates parses SemVer prerelease tags, removes superseded packages & orphan .verified.json, and cleanupLegacyElectronUpdaterCache removes %LOCALAPPDATA%\local-mcp-updater
+  const prevAppVer = probeManager.appVersion;
+  try {
+    probeManager.appVersion = "0.3.0-beta.21";
+    const oldBetaZip = path.join(probeManager.downloadsDir, "LocalMCP-0.3.0-beta.16-win-x64-portable.zip");
+    const oldBetaVerified = `${oldBetaZip}.verified.json`;
+    const orphanVerified = path.join(probeManager.downloadsDir, "LocalMCP-0.3.0-beta.2-win-x64-portable.zip.verified.json");
+    const supersededAppZip = path.join(probeManager.downloadsDir, "LocalMCP-0.3.0-beta.22-app.zip");
+    const newestAppZip = path.join(probeManager.downloadsDir, "LocalMCP-0.3.0-beta.24-app.zip");
+    const newestAppVerified = `${newestAppZip}.verified.json`;
+
+    await writeFile(oldBetaZip, "old-beta");
+    await writeFile(oldBetaVerified, "{}");
+    await writeFile(orphanVerified, "{}");
+    await writeFile(supersededAppZip, "superseded");
+    await writeFile(newestAppZip, "latest-beta");
+    await writeFile(newestAppVerified, "{}");
+
+    const betaPrune = probeManager.pruneDownloadedUpdates({
+      scanDirs: [probeManager.downloadsDir],
+    });
+    assert.ok(betaPrune.removed.includes(oldBetaZip));
+    assert.ok(betaPrune.removed.includes(oldBetaVerified));
+    assert.ok(betaPrune.removed.includes(orphanVerified));
+    assert.ok(betaPrune.removed.includes(supersededAppZip));
+    assert.ok((await stat(newestAppZip)).isFile());
+    assert.ok((await stat(newestAppVerified)).isFile());
+  } finally {
+    probeManager.appVersion = prevAppVer;
+  }
+
+  const fakeLocalAppData = path.join(dir, "FakeLocalAppData");
+  const fakeXdgCache = path.join(dir, "FakeXdgCache");
+  const legacyUpdaterDir =
+    process.platform === "win32"
+      ? path.join(fakeLocalAppData, "local-mcp-updater")
+      : process.platform === "darwin"
+      ? path.join(dir, "Library", "Caches", "local-mcp-updater")
+      : path.join(fakeXdgCache, "local-mcp-updater");
+  await mkdir(legacyUpdaterDir, { recursive: true });
+  await writeFile(path.join(legacyUpdaterDir, "installer.exe"), "legacy-nsis-128mb");
+  const updClean = hotUpdater.cleanupLegacyElectronUpdaterCache({
+    platform: process.platform,
+    env: { LOCALAPPDATA: fakeLocalAppData, XDG_CACHE_HOME: fakeXdgCache },
+    homeDir: dir,
+  });
+  assert.equal(updClean.cleaned, true);
+  await assert.rejects(() => stat(legacyUpdaterDir));
+
   // 5. MSI silent update script forces overwrite of modified unversioned files (REINSTALLMODE=amus) and cleans leftover NSIS entries
   const winSilentScript = hotUpdater.buildWindowsSilentUpdateScript();
   assert.ok(winSilentScript.includes("msiexec.exe") && winSilentScript.includes("'REINSTALLMODE=amus'") && winSilentScript.includes("'/qn'"));
@@ -880,16 +939,17 @@ test("healWindowsInstalledShortcuts cleans dead Program Files public links, repa
 
   const pubDeskLnk = path.join(publicDesktopDir, "本地智控.lnk");
   const pubSmLnk = path.join(publicProgramsDir, "本地智控.lnk");
-  const userDeskLnk = path.join(userDesktopDir, "本地智控.lnk");
-  const userSmLnk = path.join(userProgramsDir, "本地智控.lnk");
+  const legacyUserDeskLnk = path.join(userDesktopDir, "本地智控.lnk");
+  const userDeskLnk = path.join(userDesktopDir, "LocalMCP.lnk");
+  const userSmLnk = path.join(userProgramsDir, "LocalMCP.lnk");
 
-  // Case 1: Dead Public shortcuts (pointing to deleted Program Files) + broken AppsFolder user desktop .lnk + missing user Start Menu .lnk
+  // Case 1: Dead legacy Public shortcuts + broken legacy user desktop .lnk + missing user Start Menu .lnk -> cleanly migrates to LocalMCP.lnk
   await writeFile(pubDeskLnk, "dead-pub-desk", "utf8");
   fakeLinks.set(pubDeskLnk, { target: path.join(dir, "Program Files", "LocalMCP", "LocalMCP.exe") });
   await writeFile(pubSmLnk, "dead-pub-sm", "utf8");
   fakeLinks.set(pubSmLnk, { target: path.join(dir, "Program Files", "LocalMCP", "LocalMCP.exe") });
-  await writeFile(userDeskLnk, "appsfolder-pidl", "utf8");
-  fakeLinks.set(userDeskLnk, "THROW_APPSFOLDER");
+  await writeFile(legacyUserDeskLnk, "appsfolder-pidl", "utf8");
+  fakeLinks.set(legacyUserDeskLnk, "THROW_APPSFOLDER");
 
   const res1 = hu.healWindowsInstalledShortcuts({
     execPath: canonicalExe,
@@ -902,6 +962,7 @@ test("healWindowsInstalledShortcuts cleans dead Program Files public links, repa
   assert.equal(res1.healed, true);
   assert.equal(existsSync(pubDeskLnk), false);
   assert.equal(existsSync(pubSmLnk), false);
+  assert.equal(existsSync(legacyUserDeskLnk), false);
   assert.equal(existsSync(userSmLnk), true);
   assert.equal(existsSync(userDeskLnk), true);
   assert.equal(fakeLinks.get(userSmLnk).target, canonicalExe);
@@ -2482,13 +2543,119 @@ test("10x Windows O(1) swap, App-Layer ABI delta, pre-staging, and foreground vs
     assert.equal(prepHot.updateMode, "hot");
     assert.ok(prepHot.stagedAppDirPath);
 
-    servedAbi = "abi-e99-b4-mismatched";
+    servedAbi = "abi-e99-b6-mismatched";
     const fullCheck = await deltaMgr.checkForUpdates({ silent: true });
     assert.equal(fullCheck.updateMode, "full");
     assert.equal(fullCheck.expectedBytes, fullPayload.length);
   } finally {
     await deltaMgr.dispose();
   }
+});
+
+test("computeRuntimeAbi b6 hashes exact Electron version and bin versions while ignoring direct dependency versions", () => {
+  const binsA = { cloudflared: "2026.11.2", everything: "1.4.1.1032" };
+  const binsB = { cloudflared: "2026.11.2", everything: "1.4.2.1000" };
+  const basePkg = { dependencies: { dotenv: "^16.5.0", zod: "^3.25.76" } };
+  const changedDepsPkg = { dependencies: { dotenv: "^17.0.0", zod: "^4.0.0" } };
+  const abi = hotUpdater.computeRuntimeAbi(basePkg, "45.6.0", binsA);
+  assert.match(abi, /^abi-e45-b6-[0-9a-f]{16}$/);
+  assert.equal(hotUpdater.computeRuntimeAbi(changedDepsPkg, "45.6.0", binsA), abi);
+  const patchBumped = hotUpdater.computeRuntimeAbi(basePkg, "45.6.1", binsA);
+  assert.match(patchBumped, /^abi-e45-b6-[0-9a-f]{16}$/);
+  assert.notEqual(patchBumped, abi);
+  const majorBumped = hotUpdater.computeRuntimeAbi(basePkg, "46.0.0", binsA);
+  assert.match(majorBumped, /^abi-e46-b6-/);
+  assert.notEqual(majorBumped, abi);
+  const binsBumped = hotUpdater.computeRuntimeAbi(basePkg, "45.6.0", binsB);
+  assert.notEqual(binsBumped, abi);
+});
+
+test("preview version.json with appDeltaZip + appManifest probes updateMode=hot without GitHub Release API", async (t) => {
+  const dir = await temporary(t);
+  const zipPayload = buildRawTestZipBuffer([
+    { name: "package.json", data: JSON.stringify({ name: "local-mcp", version: "99.4.0-beta.1" }) },
+    { name: "desktop/main.cjs", data: "// main" },
+    { name: "desktop/hot-updater.cjs", data: "// hu" },
+    { name: "src/server.js", data: "// srv" },
+  ]);
+  const deltaSha = createHash("sha256").update(zipPayload).digest("hex");
+  const fullPayload = Buffer.from("MZ" + "p".repeat(512));
+  const fullSha = createHash("sha256").update(fullPayload).digest("hex");
+  const previewVer = "99.4.0-beta.1";
+  let servedAbi = "";
+  let srvOrigin = "";
+  const srv = createHttpServer((req, res) => {
+    if (req.url === "/preview-version.json") {
+      res.writeHead(200, { "content-type": "application/json" });
+      return res.end(
+        JSON.stringify({
+          channel: "preview",
+          version: previewVer,
+          archiveTag: `v${previewVer}`,
+          platformVersions: { win: previewVer, mac: previewVer, android: previewVer, npm: previewVer },
+          notes: ["Preview app-layer delta release"],
+          releasePage: `${srvOrigin}/releases/tag/preview`,
+          downloads: {
+            winPortable: `${srvOrigin}/LocalMCP-preview-win-x64-portable.zip`,
+            winSetup: `${srvOrigin}/LocalMCP-preview-win-x64.msi`,
+            macZip: `${srvOrigin}/LocalMCP-preview-mac-arm64.zip`,
+            appDeltaZip: `${srvOrigin}/LocalMCP-${previewVer}-app.zip`,
+            appManifest: `${srvOrigin}/LocalMCP-app-manifest.json`,
+            checksums: `${srvOrigin}/SHA256SUMS-preview.txt`,
+          },
+        })
+      );
+    }
+    if (req.url === "/LocalMCP-app-manifest.json") {
+      res.writeHead(200, { "content-type": "application/json" });
+      return res.end(
+        JSON.stringify({
+          version: previewVer,
+          runtimeAbi: servedAbi,
+          sha256: deltaSha,
+          size: zipPayload.length,
+        })
+      );
+    }
+    if (req.url === "/SHA256SUMS-preview.txt") {
+      res.writeHead(200, { "content-type": "text/plain" });
+      return res.end(
+        `${deltaSha}  LocalMCP-${previewVer}-app.zip\n${fullSha}  LocalMCP-preview-win-x64-portable.zip\n`
+      );
+    }
+    if (req.url === `/LocalMCP-${previewVer}-app.zip`) {
+      if (req.method === "HEAD") return res.writeHead(200, { "content-length": String(zipPayload.length) }).end();
+      return res.writeHead(200, { "content-type": "application/octet-stream", "content-length": String(zipPayload.length) }).end(zipPayload);
+    }
+    if (req.url && req.url.startsWith("/LocalMCP-")) {
+      if (req.method === "HEAD") return res.writeHead(200, { "content-length": String(fullPayload.length) }).end();
+      return res.writeHead(200, { "content-type": "application/octet-stream", "content-length": String(fullPayload.length) }).end(fullPayload);
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  t.after(() => { srv.closeAllConnections?.(); srv.close(); });
+  srvOrigin = `http://127.0.0.1:${srv.address().port}`;
+
+  const mgr = new RuntimeManager(root, {
+    dataDir: path.join(dir, "preview-delta-rt"),
+    isBundled: true,
+    mode: "installed",
+    allowLoopbackPatchForTests: true,
+    updateSources: [`${srvOrigin}/preview-version.json`],
+    previewUpdateSources: [`${srvOrigin}/preview-version.json`],
+  });
+  t.after(() => mgr.dispose());
+  mgr.saveSettings({ updateChannel: "preview" });
+  servedAbi = mgr.getRuntimeAbi();
+
+  const check = await mgr.checkForUpdates({ force: true, silent: true });
+  assert.equal(check.hasUpdate, true);
+  assert.equal(check.latestVersion, previewVer);
+  assert.equal(check.updateMode, "hot");
+  assert.equal(check.expectedBytes, zipPayload.length);
+  assert.equal(check.appDeltaUrl, `${srvOrigin}/LocalMCP-${previewVer}-app.zip`);
+  assert.equal(check.appManifestUrl, `${srvOrigin}/LocalMCP-app-manifest.json`);
 });
 
 test("one-shot post-update backfill digest and zero-nag 7-day ambient pulse", async (t) => {
@@ -2965,4 +3132,946 @@ test("Windows PS 5.1 multi-arg updater relaunch across all 3 scripts, fast-searc
   );
   const evStubRes = await waitForStubOut(evOut);
   assert.deepEqual(evStubRes.args, evArgs);
+});
+
+test("updateChannel switches between stable and preview feeds, compares SemVer prereleases accurately, and parses rolling preview GitHub releases", async (t) => {
+  const updateState = await import("../../src/core/update-state.cjs");
+  assert.equal(hotUpdater.compareSemver("0.3.0", "0.3.0-rc.1"), 1);
+  assert.equal(hotUpdater.compareSemver("0.3.0-rc.1", "0.3.0-beta.10"), 1);
+  assert.equal(hotUpdater.compareSemver("0.3.0-beta.10", "0.3.0-beta.2"), 1);
+  assert.equal(hotUpdater.compareSemver("0.3.0-beta.1", "0.3.0-alpha.2"), 1);
+  assert.equal(hotUpdater.compareSemver("0.3.0-alpha.2", "0.3.0-alpha.1"), 1);
+  assert.equal(hotUpdater.compareSemver("0.3.0-alpha.1", "0.2.10"), 1);
+  assert.equal(hotUpdater.compareSemver("0.3.0", "0.3.0-preview.99"), 1);
+  assert.equal(hotUpdater.compareSemver("0.3.0-preview.42", "0.3.0-preview.9"), 1);
+  assert.equal(hotUpdater.compareSemver("0.3.0-preview.42", "0.3.0-preview.42"), 0);
+  assert.equal(updateState.compareSemver("0.3.0", "0.3.0-rc.1"), 1);
+  assert.equal(updateState.compareSemver("0.3.0-rc.1", "0.3.0-beta.1"), 1);
+  assert.equal(updateState.compareSemver("0.3.0-beta.10", "0.3.0-beta.2"), 1);
+  assert.equal(updateState.compareSemver("0.3.0-beta.1", "0.3.0-alpha.1"), 1);
+  assert.equal(updateState.normalizeUpdateChannel("", "0.2.10"), "stable");
+  assert.equal(updateState.normalizeUpdateChannel("", "0.3.0-alpha.1"), "preview");
+  assert.equal(updateState.normalizeUpdateChannel("", "0.3.0-beta.1"), "preview");
+  assert.equal(updateState.normalizeUpdateChannel("", "0.3.0-rc.1"), "preview");
+  assert.equal(updateState.normalizeUpdateChannel("", "0.3.0-preview.12"), "preview");
+  assert.equal(updateState.normalizeUpdateChannel("stable", "0.3.0-beta.1"), "stable");
+  assert.equal(updateState.normalizeUpdateChannel("preview", "0.2.10"), "preview");
+
+  const dir = await temporary(t);
+  const previewAssetName = process.platform === "darwin" ? "LocalMCP-preview-mac-arm64.zip" : "LocalMCP-preview-win-x64.msi";
+  const fakeBuf = Buffer.from("LOCALMCP-PREVIEW-BINARY-TEST-PAYLOAD");
+  const fakeSha = createHash("sha256").update(fakeBuf).digest("hex");
+
+  let origin = "";
+  const srv = createHttpServer((req, res) => {
+    if (req.url === "/stable-version.json") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          version: "0.2.10",
+          notes: ["Stable current"],
+          releasePage: `${origin}/releases/latest`,
+          downloads: {
+            winSetup: `${origin}/LocalMCP-0.2.10-win-x64.msi`,
+            macZip: `${origin}/LocalMCP-0.2.10-mac-arm64.zip`,
+          },
+        })
+      );
+      return;
+    }
+    if (req.url === "/github-preview-tag") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          tag_name: "preview",
+          prerelease: true,
+          name: "LocalMCP Preview (99.3.0-beta.1)",
+          body: "- **Preview Version**: `99.3.0-beta.1`\n- **Commit SHA**: `edf5219`",
+          html_url: `${origin}/releases/tag/preview`,
+          assets: [
+            {
+              name: previewAssetName,
+              size: fakeBuf.length,
+              digest: `sha256:${fakeSha}`,
+              browser_download_url: `${origin}/${previewAssetName}`,
+            },
+            {
+              name: "SHA256SUMS-preview.txt",
+              size: 128,
+              browser_download_url: `${origin}/SHA256SUMS-preview.txt`,
+            },
+          ],
+        })
+      );
+      return;
+    }
+    if (req.url === `/${previewAssetName}`) {
+      res.writeHead(200, { "content-length": String(fakeBuf.length) });
+      res.end(req.method === "HEAD" ? undefined : fakeBuf);
+      return;
+    }
+    if (req.url === "/SHA256SUMS-preview.txt") {
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end(`${fakeSha}  ${previewAssetName}\n`);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => srv.close(resolve)));
+  origin = `http://127.0.0.1:${srv.address().port}`;
+
+  const manager = new RuntimeManager(root, {
+    dataDir: dir,
+    isBundled: true,
+    mode: "installed",
+    allowLoopbackPatchForTests: true,
+    updateSources: [`${origin}/stable-version.json`],
+    previewUpdateSources: [`${origin}/github-preview-tag`],
+  });
+  t.after(() => manager.dispose());
+
+  // Stable channel ignores preview releases
+  assert.equal(manager.getSnapshot().settings.updateChannel, "stable");
+  const stableRes = await manager.checkForUpdates({ force: true });
+  assert.equal(stableRes.hasUpdate, false);
+
+  // Switch to preview channel -> persists & immediately detects 99.3.0-beta.1 + SHA256SUMS-preview.txt
+  manager.saveSettings({ updateChannel: "preview" });
+  assert.equal(manager.getSnapshot().settings.updateChannel, "preview");
+  const previewRes = await manager.checkForUpdates({ force: true });
+  assert.equal(previewRes.hasUpdate, true);
+  assert.equal(previewRes.latestVersion, "99.3.0-beta.1");
+  assert.equal(previewRes.downloadUrl, `${origin}/${previewAssetName}`);
+  assert.equal(previewRes.checksumsUrl, `${origin}/SHA256SUMS-preview.txt`);
+
+  // Switching back to stable clears stale preview update state
+  manager.saveSettings({ updateChannel: "stable" });
+  const backToStable = await manager.checkForUpdates({ force: true });
+  assert.equal(backToStable.hasUpdate, false);
+  assert.equal(manager.getSnapshot().settings.updateChannel, "stable");
+});
+
+test("RuntimeManager honors per-platform platformVersions in preview-version.json when partial targets are rebuilt", async (t) => {
+  if (process.platform !== "win32" && process.platform !== "darwin") {
+    t.skip("Desktop per-platform preview targets apply only on win32/darwin");
+    return;
+  }
+  const { readFileSync: readPkgSync } = await import("node:fs");
+  const baseVersion = JSON.parse(readPkgSync(path.join(root, "package.json"), "utf8")).version;
+  const dir = await temporary(t);
+  const previewAssetName = process.platform === "darwin" ? "LocalMCP-preview-mac-arm64.zip" : "LocalMCP-preview-win-x64.msi";
+  const currentPlatformKey = process.platform === "darwin" ? "mac" : "win";
+  const otherPlatformKey = process.platform === "darwin" ? "win" : "mac";
+  const fakeBuf = Buffer.from("LOCALMCP-PARTIAL-TARGET-BINARY");
+  const fakeSha = createHash("sha256").update(fakeBuf).digest("hex");
+
+  let currentPlatformVersion = baseVersion;
+  let origin = "";
+  const srv = createHttpServer((req, res) => {
+    if (req.url === "/preview-version.json") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          version: "99.3.0-beta.3",
+          targets: ["android", otherPlatformKey],
+          platformVersions: {
+            [currentPlatformKey]: currentPlatformVersion,
+            [otherPlatformKey]: "99.3.0-beta.3",
+            android: "99.3.0-beta.3",
+            npm: "99.3.0-beta.2",
+          },
+          releasePage: `${origin}/releases/tag/preview`,
+          downloads: {
+            winSetup: `${origin}/LocalMCP-preview-win-x64.msi`,
+            macZip: `${origin}/LocalMCP-preview-mac-arm64.zip`,
+            checksums: `${origin}/SHA256SUMS-preview.txt`,
+          },
+        })
+      );
+      return;
+    }
+    if (req.url === "/SHA256SUMS-preview.txt") {
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end(`${fakeSha}  ${previewAssetName}\n`);
+      return;
+    }
+    if (req.url === `/${previewAssetName}`) {
+      res.writeHead(200, { "content-length": String(fakeBuf.length) });
+      res.end(req.method === "HEAD" ? undefined : fakeBuf);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => srv.close(resolve)));
+  origin = `http://127.0.0.1:${srv.address().port}`;
+
+  const manager = new RuntimeManager(root, {
+    dataDir: dir,
+    isBundled: true,
+    mode: "installed",
+    allowLoopbackPatchForTests: true,
+    updateSources: [`${origin}/stable-missing.json`],
+    previewUpdateSources: [`${origin}/preview-version.json`],
+  });
+  t.after(() => manager.dispose());
+
+  manager.saveSettings({ updateChannel: "preview" });
+  const untouched = await manager.checkForUpdates({ force: true });
+  assert.equal(untouched.hasUpdate, false);
+
+  currentPlatformVersion = "99.3.0-beta.3";
+  const bumped = await manager.checkForUpdates({ force: true });
+  assert.equal(bumped.hasUpdate, true);
+  assert.equal(bumped.latestVersion, "99.3.0-beta.3");
+  assert.equal(bumped.downloadUrl, `${origin}/${previewAssetName}`);
+});
+
+test("runStagedExecutableSmokeTest passes isolated APPDATA/LOCALAPPDATA and main.cjs --smoke-test survives missing appData profile", async (t) => {
+  const { EventEmitter } = await import("node:events");
+  const { PassThrough } = await import("node:stream");
+  const dir = await temporary(t);
+  const captured = [];
+  await hotUpdater.runStagedExecutableSmokeTest(process.execPath, {
+    cwd: dir,
+    spawnFn: (exe, args, opts) => {
+      captured.push({ exe, args, env: opts?.env });
+      const emitter = new EventEmitter();
+      emitter.stdout = new PassThrough();
+      emitter.stderr = new PassThrough();
+      emitter.kill = () => {};
+      process.nextTick(() => {
+        emitter.stdout.end('MCP_DESKTOP_SMOKE_OK:{"phase":"idle"}\n');
+        emitter.emit("exit", 0);
+      });
+      return emitter;
+    },
+  });
+  assert.equal(captured.length, 1);
+  assert.deepEqual(captured[0].args, ["--smoke-test"]);
+  assert.equal(path.dirname(captured[0].env.LOCAL_MCP_SMOKE_DATA_DIR), path.dirname(captured[0].env.HOME));
+  assert.equal(captured[0].env.USERPROFILE, captured[0].env.HOME);
+  assert.equal(captured[0].env.APPDATA, path.join(captured[0].env.HOME, "AppData", "Roaming"));
+  assert.equal(captured[0].env.LOCALAPPDATA, path.join(captured[0].env.HOME, "AppData", "Local"));
+  assert.equal(captured[0].env.XDG_CONFIG_HOME, path.join(captured[0].env.HOME, ".config"));
+
+  await t.test("real Electron --smoke-test survives missing appData profile", async (sub) => {
+    const electronBin =
+      process.platform === "win32"
+        ? path.join(root, "node_modules", "electron", "dist", "electron.exe")
+        : process.platform === "darwin"
+          ? path.join(root, "node_modules", "electron", "dist", "Electron.app", "Contents", "MacOS", "Electron")
+          : path.join(root, "node_modules", "electron", "dist", "electron");
+    if (!existsSync(electronBin)) {
+      sub.skip("Local dev Electron binary is not installed under node_modules/electron/dist");
+      return;
+    }
+    if (process.platform === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
+      sub.skip("No X11/Wayland display available for headless Linux Electron --smoke-test");
+      return;
+    }
+
+    // Simulate legacy v0.2.10 runStagedExecutableSmokeTest (USERPROFILE overridden to empty dir WITHOUT APPDATA/AppData)
+    const legacyHome = path.join(dir, "legacy-empty-home");
+    const legacySmokeData = path.join(dir, "legacy-smoke-data");
+    await mkdir(legacyHome, { recursive: true });
+    await mkdir(legacySmokeData, { recursive: true });
+    const legacyEnv = {
+      ...process.env,
+      HOME: legacyHome,
+      USERPROFILE: legacyHome,
+      LOCAL_MCP_SMOKE_DATA_DIR: legacySmokeData,
+    };
+    delete legacyEnv.APPDATA;
+    delete legacyEnv.LOCALAPPDATA;
+    delete legacyEnv.ELECTRON_RUN_AS_NODE;
+    delete legacyEnv.LOCAL_MCP_HOT_OVERRIDE_ACTIVE;
+    delete legacyEnv.LOCAL_MCP_BUNDLED_APP_DIR;
+
+    const { execFile: execFileCb } = await import("node:child_process");
+    const smokeRes = await new Promise((resolve) => {
+      execFileCb(electronBin, [path.join(root, "desktop", "main.cjs"), "--smoke-test"], {
+        cwd: root,
+        env: legacyEnv,
+        timeout: 25000,
+        windowsHide: true,
+      }, (error, stdout, stderr) => {
+        resolve({ code: error ? error.code ?? 1 : 0, stdout: String(stdout || ""), stderr: String(stderr || "") });
+      });
+    });
+    if (
+      process.platform === "linux" &&
+      smokeRes.code !== 0 &&
+      /setuid_sandbox_host|chrome-sandbox/i.test(smokeRes.stderr)
+    ) {
+      sub.skip("Linux Electron chrome-sandbox lacks SUID root permissions in this environment");
+      return;
+    }
+    assert.equal(smokeRes.code, 0, `Expected Electron --smoke-test to survive blank USERPROFILE:\n${smokeRes.stderr}`);
+    assert.match(smokeRes.stdout, /MCP_DESKTOP_SMOKE_OK:/);
+  });
+});
+
+test("Windows fast-swap updater detaches CWD to tempDir so installDir is never self-locked during Directory.Move", async (t) => {
+  const dir = await temporary(t);
+  const installDir = path.join(dir, "Programs", "LocalMCP");
+  const stagedDir = path.join(dir, "Programs", ".LocalMCP-stage", "LocalMCP-portable");
+  const tmpDir = path.join(dir, "tmp-upd");
+  await mkdir(path.join(installDir, "resources", "app", "desktop"), { recursive: true });
+  await mkdir(path.join(stagedDir, "resources", "app", "desktop"), { recursive: true });
+  await mkdir(tmpDir, { recursive: true });
+  await writeFile(path.join(installDir, "LocalMCP.exe"), "old");
+  await writeFile(path.join(stagedDir, "LocalMCP.exe"), "new");
+  await writeFile(path.join(stagedDir, "resources", "app", "desktop", "main.cjs"), "// ok");
+
+  let capturedOpts = null;
+  const launched = hotUpdater.launchWindowsFastUpdater({
+    swapMode: "installed_zip",
+    installDir,
+    stagedRoot: stagedDir,
+    targetVersion: "0.3.0-beta.5",
+    tmpDir,
+    forceSilent: false,
+    spawnFn: (_exe, _args, opts) => {
+      capturedOpts = opts;
+      return { unref() {} };
+    },
+  });
+
+  assert.equal(path.resolve(capturedOpts.cwd), path.resolve(tmpDir));
+  const vbsSrc = await readFile(launched.vbsPath, "utf8");
+  assert.ok(vbsSrc.includes("sh.CurrentDirectory"), "VBS launcher must explicitly set sh.CurrentDirectory outside installDir");
+  const psSrc = await readFile(launched.scriptPath, "utf8");
+  assert.ok(psSrc.includes("Set-Location -LiteralPath $tempRoot"));
+  assert.ok(psSrc.includes("[System.Environment]::CurrentDirectory = $tempRoot"));
+  assert.ok(psSrc.includes("-WorkingDirectory $tempRoot"));
+  const overlaySrc = await readFile(launched.overlayScriptPath, "utf8");
+  assert.ok(overlaySrc.includes("[System.Environment]::CurrentDirectory = $tempRoot"));
+
+  const stopFnStart = psSrc.indexOf("function Stop-LocalMcpProcessesInPrefix([string]$dirPath)");
+  const stopFnEnd = psSrc.indexOf("function ConvertFrom-JsonFlatStringArray", stopFnStart);
+  assert.ok(stopFnStart > 0 && stopFnEnd > stopFnStart, "Expected Stop-LocalMcpProcessesInPrefix helper in generated PowerShell script");
+  const stopFnSrc = psSrc.slice(stopFnStart, stopFnEnd);
+  assert.ok(stopFnSrc.includes("Get-CimInstance Win32_Process"), "Primary path must enumerate Win32_Process via Get-CimInstance");
+  assert.ok(stopFnSrc.includes("ExecutablePath"), "Primary path must match ExecutablePath against $normPrefix");
+  assert.ok(stopFnSrc.includes("$_.ProcessId -ne $PID"), "Primary path must exclude current updater $PID");
+  assert.ok(stopFnSrc.includes("$_.Id -ne $PID"), "Fallback path must exclude current updater $PID");
+  assert.ok(stopFnSrc.includes("'cua-driver-uia'"), "Fallback list must include cua-driver-uia");
+  assert.ok(stopFnSrc.includes("'localmcp-tsfunnel'"), "Fallback list must include localmcp-tsfunnel");
+  assert.ok(stopFnSrc.includes("'ssh'"), "Fallback list must include ssh");
+});
+
+test("reused downloaded archive resets verifying state cleanly when pre-staging fails and allows subsequent retry", async (t) => {
+  const dir = await temporary(t);
+  const zipPayload = buildRawTestZipBuffer([
+    { name: "LocalMCP-portable/LocalMCP.exe", data: "MZ-fake-exe" },
+    { name: "LocalMCP-portable/resources/app/desktop/main.cjs", data: "// main" },
+  ]);
+  const zipSha = createHash("sha256").update(zipPayload).digest("hex");
+  const assetName = "LocalMCP-9.9.8-win-x64-portable.zip";
+
+  let zipGetCount = 0;
+  let srvOrigin = "";
+  const srv = createHttpServer((req, res) => {
+    if (req.url === "/SHA256SUMS.txt") {
+      res.writeHead(200, { "content-type": "text/plain" });
+      return res.end(`${zipSha}  ${assetName}\n`);
+    }
+    if (req.url === `/${assetName}`) {
+      if (req.method === "HEAD") {
+        return res.writeHead(200, { "content-length": String(zipPayload.length) }).end();
+      }
+      zipGetCount += 1;
+      return res.writeHead(200, {
+        "content-type": "application/zip",
+        "content-length": String(zipPayload.length),
+      }).end(zipPayload);
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    srv.closeAllConnections?.();
+    srv.close();
+  });
+  srvOrigin = `http://127.0.0.1:${srv.address().port}`;
+
+  let prestageCalls = 0;
+  const rtDir = path.join(dir, "rt-data");
+  const mgr = new RuntimeManager(root, {
+    dataDir: rtDir,
+    isBundled: true,
+    mode: "installed",
+    allowLoopbackPatchForTests: true,
+    enableWinPrestage: true,
+    enableMacPrestage: false,
+    winInstallDir: path.join(dir, "install"),
+    prestageWinZipFn: async ({ stageDir }) => {
+      prestageCalls += 1;
+      assert.equal(mgr.updateInfo.verifying, true, "verifying must be true while pre-staging");
+      if (prestageCalls <= 2) {
+        throw new Error("win_pre_swap_smoke_failed: staged --smoke-test timed out");
+      }
+      await mkdir(path.join(stageDir, "resources", "app", "desktop"), { recursive: true });
+      await writeFile(path.join(stageDir, "LocalMCP.exe"), "MZ-staged");
+      await writeFile(path.join(stageDir, "resources", "app", "desktop", "main.cjs"), "// staged");
+      return {
+        ok: true,
+        stageDir,
+        stagedRoot: stageDir,
+        stagedExePath: path.join(stageDir, "LocalMCP.exe"),
+      };
+    },
+  });
+  mgr.getTrustedReleaseHostRegex = () => /^http:\/\/127\.0\.0\.1:\d+\//;
+  mgr.updateInfo = {
+    ...mgr.updateInfo,
+    hasUpdate: true,
+    latestVersion: "9.9.8",
+    updateMode: "full",
+    expectedBytes: zipPayload.length,
+    downloadUrl: `${srvOrigin}/${assetName}`,
+    checksumsUrl: `${srvOrigin}/SHA256SUMS.txt`,
+    sha256Map: { [assetName]: zipSha },
+  };
+
+  const cachedZipPath = path.join(mgr.downloadsDir, assetName);
+  const verifiedPath = `${cachedZipPath}.verified.json`;
+  try {
+    // 1. Fresh download fails during pre-staging
+    await assert.rejects(() => mgr.downloadAndPrepareUpdate({ force: true }), /win_pre_swap_smoke_failed/);
+    assert.equal(zipGetCount, 1);
+    assert.equal(mgr.updateInfo.verifying, false);
+    assert.equal(mgr.updateInfo.downloading, false);
+    assert.equal(mgr.updateInfo.readyToApply, false);
+    assert.equal(existsSync(cachedZipPath), true);
+    assert.equal(existsSync(verifiedPath), false);
+
+    // 2. Reusing cached zip fails during pre-staging; must still enter catch block and reset verifying
+    await assert.rejects(() => mgr.downloadAndPrepareUpdate({ force: true }), /win_pre_swap_smoke_failed/);
+    assert.equal(zipGetCount, 1, "second attempt must reuse cached zip without re-downloading");
+    assert.equal(mgr.updateInfo.verifying, false, "verifying must reset to false after reused-archive failure");
+    assert.equal(mgr.updateInfo.downloading, false);
+    assert.equal(mgr.updateInfo.readyToApply, false);
+    assert.ok(mgr.updateInfo.error.includes("win_pre_swap_smoke_failed"));
+    assert.equal(existsSync(verifiedPath), false);
+
+    const logContent = await readFile(mgr.mainLogPath, "utf8");
+    const matches = logContent.match(/Update prepare\/verify failed: win_pre_swap_smoke_failed/g) || [];
+    assert.ok(matches.length >= 2, `expected at least 2 logged failures, got ${matches.length}`);
+
+    // 3. Subsequent retry is not deadlocked by stale verifying=true and succeeds reusing the cached zip
+    const okRes = await mgr.downloadAndPrepareUpdate({ force: true });
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.reused, true);
+    assert.equal(zipGetCount, 1);
+    assert.equal(mgr.updateInfo.verifying, false);
+    assert.equal(mgr.updateInfo.readyToApply, true);
+    assert.equal(mgr.updateInfo.error, "");
+  } finally {
+    await mgr.dispose();
+  }
+});
+
+test("ensureAppDeltaPrestaged prefers bundled Electron process.execPath over host system Node binary", async (t) => {
+  const dir = await temporary(t);
+  const fakeNodePath = path.join(dir, "fake-node-22.exe");
+  const dummyZip = path.join(dir, "LocalMCP-9.9.9-app.zip");
+  await writeFile(fakeNodePath, "fake-node-22");
+  await writeFile(dummyZip, "dummy-delta-zip");
+
+  let receivedNodeBinary = "";
+  const mgr = new RuntimeManager(root, {
+    dataDir: path.join(dir, "rt-bundled"),
+    isBundled: true,
+    mode: "installed",
+    enableAppDeltaPrestage: true,
+    prestageAppDeltaFn: async ({ stageDir, nodeBinary }) => {
+      receivedNodeBinary = nodeBinary;
+      await mkdir(path.join(stageDir, "desktop"), { recursive: true });
+      await mkdir(path.join(stageDir, "src"), { recursive: true });
+      await writeFile(path.join(stageDir, "package.json"), JSON.stringify({ version: "9.9.9" }));
+      await writeFile(path.join(stageDir, "desktop", "main.cjs"), "// delta");
+      await writeFile(path.join(stageDir, "src", "server.js"), "// srv");
+      return { ok: true, stageDir, stagedAppDir: stageDir };
+    },
+  });
+  const devMgr = new RuntimeManager(root, {
+    dataDir: path.join(dir, "rt-dev"),
+    isBundled: false,
+    mode: "dev",
+  });
+
+  const prevElectronDesc = Object.getOwnPropertyDescriptor(process.versions, "electron");
+  try {
+    mgr.nodeBinary = fakeNodePath;
+    assert.equal(
+      mgr.resolveSmokeNodeBinary({ electronVersion: "45.6.0", execPath: "/mock/LocalMCP.exe" }),
+      "/mock/LocalMCP.exe"
+    );
+
+    devMgr.nodeBinary = fakeNodePath;
+    assert.equal(
+      devMgr.resolveSmokeNodeBinary({ electronVersion: "45.6.0", execPath: "/mock/Electron.exe" }),
+      fakeNodePath
+    );
+    devMgr.nodeBinary = path.join(dir, "missing-node.exe");
+    assert.equal(
+      devMgr.resolveSmokeNodeBinary({ electronVersion: "45.6.0", execPath: "/mock/Electron.exe" }),
+      "/mock/Electron.exe"
+    );
+
+    Object.defineProperty(process.versions, "electron", { value: "45.6.0", configurable: true });
+    const stagedDir = await mgr.ensureAppDeltaPrestaged({
+      zipPath: dummyZip,
+      version: "9.9.9",
+    });
+    assert.ok(stagedDir);
+    assert.equal(receivedNodeBinary, process.execPath);
+    assert.notEqual(receivedNodeBinary, fakeNodePath);
+  } finally {
+    if (prevElectronDesc) {
+      Object.defineProperty(process.versions, "electron", prevElectronDesc);
+    } else {
+      delete process.versions.electron;
+    }
+    await mgr.dispose();
+    await devMgr.dispose();
+  }
+});
+
+test("verifyStagedAppDirSmoke syntax-checks src/server.js without executing top-level server handles and enforces execFile timeouts", async t => {
+  const stageDir = await temporary(t);
+  await mkdir(path.join(stageDir, "desktop"), { recursive: true });
+  await mkdir(path.join(stageDir, "src", "core"), { recursive: true });
+  await writeFile(path.join(stageDir, "package.json"), JSON.stringify({ name: "local-mcp", version: "0.2.11", type: "module" }));
+  await writeFile(path.join(stageDir, "desktop", "main.cjs"), "module.exports = { ok: true };\n");
+  await writeFile(path.join(stageDir, "desktop", "hot-updater.cjs"), "module.exports = { ok: true };\n");
+  await writeFile(path.join(stageDir, "desktop", "runtime-manager.cjs"), "module.exports = { ok: true };\n");
+  await writeFile(path.join(stageDir, "src", "core", "update-state.cjs"), "module.exports = { ok: true };\n");
+  // Simulate production src/server.js: importing it would keep an active interval alive forever and write a sentinel file.
+  const sentinelPath = path.join(stageDir, "server-should-not-execute.flag");
+  await writeFile(
+    path.join(stageDir, "src", "server.js"),
+    `import fs from "node:fs";\nfs.writeFileSync(${JSON.stringify(sentinelPath)}, "executed");\nsetInterval(() => {}, 60000);\n`
+  );
+
+  const recordedCalls = [];
+  const wrappedExecFile = async (bin, args, opts) => {
+    recordedCalls.push({ bin, args, timeout: opts?.timeout });
+    return await new Promise((resolve, reject) => {
+      execFile(bin, args, opts, (err, stdout, stderr) => {
+        if (err) reject(err);
+        else resolve({ stdout, stderr });
+      });
+    });
+  };
+
+  const t0 = Date.now();
+  await hotUpdater.verifyStagedAppDirSmoke(stageDir, {
+    nodeBinary: process.execPath,
+    timeoutMs: 8000,
+    execFileFn: wrappedExecFile,
+  });
+  const elapsedMs = Date.now() - t0;
+  assert.ok(elapsedMs < 8000, `verifyStagedAppDirSmoke should finish quickly, took ${elapsedMs}ms`);
+  assert.equal(existsSync(sentinelPath), false, "verifyStagedAppDirSmoke must never execute src/server.js");
+  assert.ok(recordedCalls.length >= 5, "should syntax-check all 4 entry files + CJS smoke require");
+  for (const call of recordedCalls) {
+    assert.equal(call.timeout, 8000, "every smoke execFile call must receive explicit timeout");
+  }
+  assert.ok(
+    recordedCalls.some((c) => c.args[0] === "--check" && String(c.args[1] || "").endsWith(path.join("src", "server.js"))),
+    "src/server.js must be validated with --check"
+  );
+
+  // Broken ESM syntax in src/server.js must still be caught and rejected
+  await writeFile(path.join(stageDir, "src", "server.js"), "import { broken from 'node:fs';\n");
+  await assert.rejects(
+    () =>
+      hotUpdater.verifyStagedAppDirSmoke(stageDir, {
+        nodeBinary: process.execPath,
+        timeoutMs: 8000,
+      }),
+    /SyntaxError|Command failed/i
+  );
+});
+
+test("RuntimeManager verifying watchdog aborts hung prestage, clears verifying state, and unblocks subsequent updates", async t => {
+  const dir = await temporary(t);
+  const zipBuf = buildRawTestZipBuffer([
+    { name: "package.json", content: JSON.stringify({ name: "local-mcp", version: "0.2.11" }) },
+    { name: "desktop/main.cjs", content: "module.exports = {};\n" },
+    { name: "src/server.js", content: "export {};\n" },
+  ]);
+  const zipSha = createHash("sha256").update(zipBuf).digest("hex");
+  const deltaName = "LocalMCP-9.9.8-app.zip";
+  const runtimeAbi = "abi-e45-test-verify";
+
+  const srv = createHttpServer((req, res) => {
+    if (req.url === "/version.json") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          version: "9.9.8",
+          channel: "preview",
+          downloads: {
+            winPortableZip: `${srvOrigin}/${deltaName}`,
+            macZip: `${srvOrigin}/${deltaName}`,
+          },
+          appDeltaUrl: `${srvOrigin}/${deltaName}`,
+          appManifestUrl: `${srvOrigin}/LocalMCP-app-manifest.json`,
+          sha256Map: { [deltaName]: zipSha },
+        })
+      );
+      return;
+    }
+    if (req.url === "/LocalMCP-app-manifest.json") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          schemaVersion: 1,
+          version: "9.9.8",
+          runtimeAbi,
+          assetName: deltaName,
+          sha256: zipSha,
+          size: zipBuf.length,
+        })
+      );
+      return;
+    }
+    if (req.url === `/${deltaName}`) {
+      res.writeHead(200, { "Content-Type": "application/zip", "Content-Length": String(zipBuf.length) });
+      res.end(zipBuf);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const srvOrigin = `http://127.0.0.1:${srv.address().port}`;
+  t.after(() => srv.close());
+
+  let prestageCalls = 0;
+  let abortedFirstPrestage = false;
+  const mgr = new RuntimeManager(root, {
+    dataDir: path.join(dir, "rt-verify-wd"),
+    isBundled: true,
+    mode: "installed",
+    winInstallDir: path.join(dir, "install-root"),
+    updateSources: [`${srvOrigin}/version.json`],
+    allowLoopbackPatchForTests: true,
+    enableAppDeltaPrestage: true,
+    verifyingTimeoutMs: 250,
+    prestageAppDeltaFn: async ({ stageDir, signal }) => {
+      prestageCalls += 1;
+      if (prestageCalls === 1) {
+        // Simulate hung smoke check that ignores completion until aborted by verifying watchdog
+        return await new Promise((_, reject) => {
+          signal?.addEventListener(
+            "abort",
+            () => {
+              abortedFirstPrestage = true;
+              reject(new Error("aborted_by_watchdog"));
+            },
+            { once: true }
+          );
+        });
+      }
+      await mkdir(path.join(stageDir, "desktop"), { recursive: true });
+      await mkdir(path.join(stageDir, "src"), { recursive: true });
+      await writeFile(path.join(stageDir, "package.json"), JSON.stringify({ version: "9.9.8" }));
+      await writeFile(path.join(stageDir, "desktop", "main.cjs"), "// ok");
+      await writeFile(path.join(stageDir, "src", "server.js"), "// ok");
+      return { ok: true, stageDir, stagedAppDir: stageDir };
+    },
+  });
+  mgr.runtimeAbi = runtimeAbi;
+  mgr.appVersion = "9.9.7";
+
+  try {
+    mgr.updateInfo = {
+      ...mgr.updateInfo,
+      hasUpdate: true,
+      latestVersion: "9.9.8",
+      updateMode: "hot",
+      downloadUrl: `${srvOrigin}/${deltaName}`,
+      appDeltaUrl: `${srvOrigin}/${deltaName}`,
+      appDeltaSha256: zipSha,
+      expectedBytes: zipBuf.length,
+      sha256Map: { [deltaName]: zipSha },
+    };
+
+    await assert.rejects(() => mgr.downloadAndPrepareUpdate({ force: true }), /超时/);
+    assert.equal(abortedFirstPrestage, true, "hung prestage signal must be aborted on verifying timeout");
+    assert.equal(mgr.updateInfo.verifying, false, "verifying flag must reset to false after timeout");
+    assert.equal(mgr.updateInfo.downloading, false, "downloading flag must reset to false after timeout");
+    assert.equal(mgr.isDownloadActive(), false, "isDownloadActive must return false after verifying timeout");
+
+    // Subsequent retry must succeed cleanly without getting stuck
+    const retryRes = await mgr.downloadAndPrepareUpdate({ force: true });
+    assert.equal(retryRes.ok, true);
+    assert.equal(mgr.updateInfo.readyToApply, true);
+    assert.equal(mgr.updateInfo.verifying, false);
+
+    // Belt-and-suspenders: stale stuck verifying state recovers automatically in isDownloadActive()
+    mgr.updateInfo = { ...mgr.updateInfo, verifying: true, readyToApply: false };
+    mgr._verifyingStartedAt = Date.now() - 10_000;
+    assert.equal(mgr.isDownloadActive(), false);
+    assert.equal(mgr.updateInfo.verifying, false);
+  } finally {
+    await mgr.dispose();
+  }
+});
+
+test("cleanupStaleLkgArtifacts preserves active/ready staging dirs and extractWinZipWithTarOrPs falls back when tar produces empty dir", async (t) => {
+  const dir = await temporary(t);
+
+  // 1. Verify cleanupStaleLkgArtifacts respects skipStageDirs and preservePaths (including nested child paths)
+  if (process.platform === "win32") {
+    const localApp = path.join(dir, "StageGuardLocalApp");
+    const programsDir = path.join(localApp, "Programs");
+    const installDir = path.join(programsDir, "LocalMCP");
+    const resDir = path.join(installDir, "resources");
+    const lkgDir = path.join(programsDir, "LocalMCP.lkg");
+    const appLkgDir = path.join(resDir, "app.lkg");
+    const activeDeltaStage = path.join(resDir, ".app-stage-0.3.0-beta.25");
+    const nestedStagedApp = path.join(activeDeltaStage, "app-inner");
+    const staleDeltaStage = path.join(resDir, ".app-stage-0.3.0-beta.20");
+    const activeFullStage = path.join(programsDir, ".LocalMCP-stage-0.3.0-beta.25");
+    const staleFullStage = path.join(programsDir, ".LocalMCP-stage-0.3.0-beta.20");
+
+    for (const p of [
+      installDir,
+      lkgDir,
+      appLkgDir,
+      path.join(nestedStagedApp, "desktop"),
+      staleDeltaStage,
+      activeFullStage,
+      staleFullStage,
+    ]) {
+      await mkdir(p, { recursive: true });
+    }
+    await writeFile(path.join(installDir, "LocalMCP.exe"), "bin");
+    await writeFile(path.join(nestedStagedApp, "desktop", "main.cjs"), "// active stage");
+    await writeFile(path.join(lkgDir, "old.txt"), "lkg");
+    await writeFile(path.join(appLkgDir, "old.txt"), "app-lkg");
+
+    const fakeEnv = { ...process.env, LOCALAPPDATA: localApp };
+
+    // Case A: skipStageDirs=true cleans LKG backups while leaving ALL stage dirs untouched (active extraction)
+    const resSkip = hotUpdater.cleanupStaleLkgArtifacts({
+      execPath: path.join(installDir, "LocalMCP.exe"),
+      mode: "installed",
+      env: fakeEnv,
+      skipStageDirs: true,
+    });
+    assert.equal(existsSync(lkgDir), false, "LocalMCP.lkg should still be cleaned when skipStageDirs=true");
+    assert.equal(existsSync(appLkgDir), false, "app.lkg should still be cleaned when skipStageDirs=true");
+    assert.equal(existsSync(activeDeltaStage), true, "active .app-stage dir must survive when skipStageDirs=true");
+    assert.equal(existsSync(staleDeltaStage), true, "all .app-stage dirs are skipped when skipStageDirs=true");
+    assert.equal(existsSync(activeFullStage), true, "active .LocalMCP-stage dir must survive when skipStageDirs=true");
+    assert.ok(resSkip.cleaned.length >= 2);
+
+    // Case B: preservePaths protects exact and ancestor stage dirs while cleaning older stale stage dirs
+    hotUpdater.cleanupStaleLkgArtifacts({
+      execPath: path.join(installDir, "LocalMCP.exe"),
+      mode: "installed",
+      env: fakeEnv,
+      skipStageDirs: false,
+      preservePaths: [nestedStagedApp, activeFullStage],
+    });
+    assert.equal(existsSync(path.join(nestedStagedApp, "desktop", "main.cjs")), true, "preserved nested .app-stage must survive");
+    assert.equal(existsSync(activeFullStage), true, "preserved .LocalMCP-stage must survive");
+    assert.equal(existsSync(staleDeltaStage), false, "unpreserved stale .app-stage must be cleaned");
+    assert.equal(existsSync(staleFullStage), false, "unpreserved stale .LocalMCP-stage must be cleaned");
+  }
+
+  // 2. Verify extractWinZipWithTarOrPs falls back to PowerShell when tar.exe exits 0 with empty stageDir
+  const zipPath = path.join(dir, "delta-empty-tar.zip");
+  const stageDir = path.join(dir, "stage-out");
+  await writeFile(
+    zipPath,
+    buildRawTestZipBuffer([
+      { name: "package.json", data: JSON.stringify({ name: "local-mcp", version: "9.9.9" }) },
+      { name: "desktop/main.cjs", data: "// ok\n" },
+    ])
+  );
+  const calls = [];
+  await hotUpdater.extractWinZipWithTarOrPs(zipPath, stageDir, {
+    execFileFn: async (bin, args) => {
+      calls.push(bin);
+      if (bin === "tar.exe") {
+        // Simulate tar.exe returning 0 without populating stageDir
+        return { stdout: "", stderr: "" };
+      }
+      if (bin === "powershell.exe") {
+        await mkdir(path.join(stageDir, "desktop"), { recursive: true });
+        await writeFile(path.join(stageDir, "desktop", "main.cjs"), "// extracted by ps\n");
+        return { stdout: "", stderr: "" };
+      }
+      throw new Error(`unexpected binary: ${bin} ${args.join(" ")}`);
+    },
+  });
+  assert.deepEqual(calls, ["tar.exe", "powershell.exe"]);
+  assert.equal(existsSync(path.join(stageDir, "desktop", "main.cjs")), true);
+
+  // 3. Static contract: desktop/main.cjs passes skipStageDirs and preservePaths to cleanupStaleLkgArtifacts
+  const mainSrc = await readFile(path.join(root, "desktop", "main.cjs"), "utf8");
+  assert.match(mainSrc, /cleanupStaleLkgArtifacts\(\{[\s\S]{0,400}skipStageDirs[\s\S]{0,200}preservePaths/);
+});
+
+test("manifest minHotFromVersion forces older clients to full installer and hot failure recommends forceFull recovery", async (t) => {
+  // 1. resolveMinHotFromVersion defaults for 0.3.0-beta.25+ and stays empty for 0.2.11 stable
+  assert.equal(resolveMinHotFromVersion("0.3.0-beta.27", ""), "0.3.0-beta.25");
+  assert.equal(resolveMinHotFromVersion("0.3.0", ""), "0.3.0-beta.25");
+  assert.equal(resolveMinHotFromVersion("0.2.11", ""), "");
+  assert.equal(resolveMinHotFromVersion("0.3.0-beta.27", "0.3.0-beta.26"), "0.3.0-beta.26");
+  assert.equal(resolveMinHotFromVersion("0.3.0-beta.27", "none"), "");
+
+  // 2. RuntimeManager respects minHotFromVersion and flags hotFallbackRecommended on hot prestage failure
+  // Use a synthetic future prerelease (99.5.0-beta.27) so preview feed discovery never collides with real GitHub/R2 releases.
+  const targetVer = "99.5.0-beta.27";
+  const minHotVer = "99.5.0-beta.25";
+  const dir = await temporary(t);
+  const deltaBuf = buildRawTestZipBuffer([
+    { name: "package.json", data: JSON.stringify({ name: "local-mcp", version: targetVer }) },
+    { name: "desktop/main.cjs", data: "// main\n" },
+    { name: "src/server.js", data: "export {};\n" },
+  ]);
+  const deltaSha = createHash("sha256").update(deltaBuf).digest("hex");
+  const fullExt = process.platform === "darwin" ? "mac-arm64.zip" : "win-x64.msi";
+  const fullName = `LocalMCP-${targetVer}-${fullExt}`;
+  const fullBuf =
+    process.platform === "darwin"
+      ? buildRawTestZipBuffer([{ name: "LocalMCP.app/Contents/Info.plist", data: "<plist/>" }])
+      : Buffer.from("MSI_FULL_FALLBACK_PAYLOAD_" + "x".repeat(512));
+  const fullSha = createHash("sha256").update(fullBuf).digest("hex");
+  const deltaName = `LocalMCP-${targetVer}-app.zip`;
+  let servedAbi = "";
+  let srvOrigin = "";
+
+  const srv = createHttpServer((req, res) => {
+    if (req.url === "/version.json") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          version: targetVer,
+          channel: "preview",
+          downloads: {
+            winSetup: `${srvOrigin}/${fullName}`,
+            winPortable: `${srvOrigin}/${fullName}`,
+            macZip: `${srvOrigin}/${fullName}`,
+            appDeltaZip: `${srvOrigin}/${deltaName}`,
+            appManifest: `${srvOrigin}/LocalMCP-app-manifest.json`,
+            checksums: `${srvOrigin}/SHA256SUMS.txt`,
+          },
+          sha256Map: { [deltaName]: deltaSha, [fullName]: fullSha },
+        })
+      );
+      return;
+    }
+    if (req.url === "/SHA256SUMS.txt") {
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end(`${deltaSha}  ${deltaName}\n${fullSha}  ${fullName}\n`);
+      return;
+    }
+    if (req.url === "/LocalMCP-app-manifest.json") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          schemaVersion: 1,
+          version: targetVer,
+          runtimeAbi: servedAbi,
+          minHotFromVersion: minHotVer,
+          assetName: deltaName,
+          sha256: deltaSha,
+          size: deltaBuf.length,
+        })
+      );
+      return;
+    }
+    if (req.url === `/${deltaName}`) {
+      if (req.method === "HEAD") {
+        res.writeHead(200, { "Content-Length": String(deltaBuf.length) });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/zip", "Content-Length": String(deltaBuf.length) });
+      res.end(deltaBuf);
+      return;
+    }
+    if (req.url === `/${fullName}`) {
+      if (req.method === "HEAD") {
+        res.writeHead(200, { "Content-Length": String(fullBuf.length) });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": String(fullBuf.length) });
+      res.end(fullBuf);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  srvOrigin = `http://127.0.0.1:${srv.address().port}`;
+  t.after(() => { srv.closeAllConnections?.(); srv.close(); });
+
+  // 2a. Old client (99.5.0-beta.23 < minHotFromVersion 99.5.0-beta.25) auto-downgrades to full installer even with matching ABI
+  const oldMgr = new RuntimeManager(root, {
+    dataDir: path.join(dir, "rt-old-minhot"),
+    isBundled: true,
+    mode: "installed",
+    updateSources: [`${srvOrigin}/version.json`],
+    allowLoopbackPatchForTests: true,
+  });
+  servedAbi = oldMgr.getRuntimeAbi();
+  oldMgr.appVersion = "99.5.0-beta.23";
+  oldMgr.settings.updateChannel = "preview";
+  try {
+    const oldCheck = await oldMgr.checkForUpdates({ silent: true, force: true });
+    assert.equal(oldCheck.hasUpdate, true);
+    assert.equal(oldCheck.updateMode, "full", "client below minHotFromVersion must switch to full installer");
+  } finally {
+    await oldMgr.dispose();
+  }
+
+  // 2b. Eligible client (99.5.0-beta.26 >= minHotFromVersion) picks hot; on hot prestage error it recommends forceFull,
+  //     and forceFull download switches cleanly to full installer and clears hotFallbackRecommended.
+  const eligibleMgr = new RuntimeManager(root, {
+    dataDir: path.join(dir, "rt-hot-fallback"),
+    isBundled: true,
+    mode: "installed",
+    winInstallDir: path.join(dir, "install-root"),
+    updateSources: [`${srvOrigin}/version.json`],
+    allowLoopbackPatchForTests: true,
+    enableAppDeltaPrestage: true,
+    enableMacPrestage: false,
+    prestageAppDeltaFn: async () => {
+      throw new Error("simulated_delta_smoke_failure");
+    },
+  });
+  servedAbi = eligibleMgr.getRuntimeAbi();
+  eligibleMgr.appVersion = "99.5.0-beta.26";
+  eligibleMgr.settings.updateChannel = "preview";
+  try {
+    const check = await eligibleMgr.checkForUpdates({ silent: true, force: true });
+    assert.equal(check.updateMode, "hot");
+    await assert.rejects(() => eligibleMgr.downloadAndPrepareUpdate({ force: true }), /simulated_delta_smoke_failure/);
+    assert.equal(eligibleMgr.updateInfo.hotFallbackRecommended, true);
+    assert.equal(eligibleMgr.getSnapshot().updateInfo.hotFallbackRecommended, true);
+
+    const fullPrep = await eligibleMgr.downloadAndPrepareUpdate({ force: true, forceFull: true });
+    assert.equal(fullPrep.ok, true);
+    assert.equal(fullPrep.updateMode, "full");
+    assert.equal(eligibleMgr.updateInfo.readyToApply, true);
+    assert.equal(eligibleMgr.updateInfo.hotFallbackRecommended, false);
+    assert.equal(eligibleMgr.getSnapshot().updateInfo.hotFallbackRecommended, false);
+  } finally {
+    await eligibleMgr.dispose();
+  }
 });

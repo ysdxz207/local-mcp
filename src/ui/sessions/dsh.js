@@ -11,8 +11,11 @@ import {
   DAY_MS,
   MAX_SESSIONS_PER_ENGINE,
   buildSessionSummary,
+  extractAttachmentsFromContentBlocks,
+  extractAttachmentsFromTextMetadata,
   extractContentText,
   foldTimelineItems,
+  mergeNormalizedAttachments,
   normalizeToolStep,
   streamBufferLines,
   stripInjectedXml,
@@ -28,6 +31,27 @@ const DSH_IGNORED_USER_SOURCES = new Set([
   "dsh-session-title-llm",
   "user-approval",
 ]);
+
+const DSH_ARCHIVED_CACHE = new Map();
+
+function readDshArchivedSessionIds(homeDir) {
+  const wsPath = path.join(homeDir, ".dsh", "storages", "workspace.json");
+  if (!existsSync(wsPath)) return new Set();
+  try {
+    const st = statSync(wsPath);
+    const sig = `${st.mtimeMs}:${st.size}`;
+    const hit = DSH_ARCHIVED_CACHE.get(wsPath);
+    if (hit && hit.sig === sig) return hit.set;
+    const data = JSON.parse(readFileSync(wsPath, "utf8"));
+    const raw = Array.isArray(data?.global?.archivedSessionIds) ? data.global.archivedSessionIds : [];
+    const set = new Set(raw.map((id) => String(id || "").trim()).filter(Boolean));
+    if (DSH_ARCHIVED_CACHE.size > 8) DSH_ARCHIVED_CACHE.clear();
+    DSH_ARCHIVED_CACHE.set(wsPath, { sig, set });
+    return set;
+  } catch {
+    return new Set();
+  }
+}
 
 export function parseSingleDshZstd(homeDir, candidate, { needFull = false, collabCtx = null } = {}) {
   const cacheRoot = path.join(homeDir, ".dsh", "storages", "session_projcache", "sessions");
@@ -57,6 +81,8 @@ export function parseSingleDshZstd(homeDir, candidate, { needFull = false, colla
     let contextWindow = 0;
     let waitingApproval = false;
     let sawAssistantMessage = false;
+    let isSubagent = false;
+    let parentSessionId = "";
     const rawItems = [];
     const toolMap = new Map();
     let currentTurnStartMs = 0;
@@ -75,8 +101,18 @@ export function parseSingleDshZstd(homeDir, candidate, { needFull = false, colla
           try {
             const obj = JSON.parse(line);
             const t = obj.time ? new Date(obj.time).toISOString() : "";
-            if (obj.type === "session" && !cwd && obj.cwd) {
-              cwd = String(obj.cwd);
+            if (obj.type === "session") {
+              if (!cwd && obj.cwd) cwd = String(obj.cwd);
+              const parentRef = String(obj.parentSession || obj.parentSessionId || obj.parentId || "").trim();
+              if (parentRef) {
+                parentSessionId = parentRef.startsWith("dsh:") ? parentRef : `dsh:${parentRef}`;
+                isSubagent = true;
+              } else if (obj.origin === "subagent" || Number(obj.delegationDepth) > 0) {
+                isSubagent = true;
+              }
+            } else if (obj.type === "subagent/descriptor") {
+              isSubagent = true;
+              if (!title && obj.data?.label) title = summarizeTitle(obj.data.label);
             } else if (obj.type === "session/title" && obj.data?.title) {
               title = summarizeTitle(obj.data.title);
             } else if (obj.type === "turn/start") {
@@ -118,10 +154,22 @@ export function parseSingleDshZstd(homeDir, candidate, { needFull = false, colla
               if (DSH_IGNORED_USER_SOURCES.has(srcKind)) return;
               const txt = extractContentText(obj.data.content) || String(obj.data.content || "");
               const clean = stripInjectedXml(txt);
-              if (clean) {
-                if (!title) title = summarizeTitle(clean);
-                preview = clean.replace(/\s+/g, " ").slice(0, 140);
-                if (needFull) rawItems.push({ kind: "user", text: clean, time: t });
+              const attachments = mergeNormalizedAttachments(
+                extractAttachmentsFromContentBlocks(obj.data.content),
+                extractAttachmentsFromContentBlocks(obj.data.attachments || obj.data.media),
+                extractAttachmentsFromTextMetadata(txt)
+              );
+              if (clean || attachments.length > 0) {
+                if (!title) title = summarizeTitle(clean || attachments.map((a) => a.name).join(", "));
+                preview = (clean || attachments.map((a) => a.name).join(", ")).replace(/\s+/g, " ").slice(0, 140);
+                if (needFull) {
+                  rawItems.push({
+                    kind: "user",
+                    text: clean,
+                    ...(attachments.length > 0 ? { attachments } : {}),
+                    time: t,
+                  });
+                }
               }
             } else if (obj.type === "assistant/message" && obj.data?.message) {
               sawAssistantMessage = true;
@@ -279,6 +327,8 @@ export function parseSingleDshZstd(homeDir, candidate, { needFull = false, colla
         : undefined,
       extra: {
         ...(dshTerminalDone ? { _logTerminalDone: true } : {}),
+        ...(isSubagent ? { isSubagent: true } : {}),
+        ...(parentSessionId ? { parentSessionId, parentEngine: "dsh" } : {}),
         ...(sizeLimitExceeded ? { sizeLimitExceeded: true } : {}),
         ...(parseError ? { parseError } : {}),
       },
@@ -306,14 +356,19 @@ export function loadDshSessionDetail(homeDir, sessionId, existingMeta = null, { 
   return parseSingleDshZstd(homeDir, { sessionId, dirName: sessionId, zstdFile, size, mtimeMs }, { needFull: true, collabCtx });
 }
 
-export function scanDshSessions(homeDir, detailTargetId = "") {
+export function scanDshSessions(homeDir, detailTargetId = "", { collabCtx = null } = {}) {
   const entries = buildFastDshIndexEntries(homeDir, { limit: MAX_SESSIONS_PER_ENGINE });
   if (!entries.length) return [];
+  const archivedIds = readDshArchivedSessionIds(homeDir);
 
-  return entries.map((entry, idx) => {
+  const out = [];
+  for (let idx = 0; idx < entries.length; idx += 1) {
+    const entry = entries[idx];
+    if (archivedIds.has(entry.sessionId)) continue;
     const needFull = detailTargetId === entry.id;
     const missingCache = !entry._dshMeta?.hasCache;
-    if (needFull || (missingCache && idx < 16)) {
+    const needSubagentParent = Boolean(entry.isSubagent && !entry.parentSessionId);
+    if (needFull || needSubagentParent || (missingCache && idx < 16)) {
       const parsed = parseSingleDshZstd(
         homeDir,
         {
@@ -323,17 +378,22 @@ export function scanDshSessions(homeDir, detailTargetId = "") {
           size: entry._dshMeta.size,
           mtimeMs: entry.mtimeMs,
         },
-        { needFull }
+        { needFull, collabCtx }
       );
-      if (parsed) return { ...parsed, _dshMeta: entry._dshMeta };
+      if (parsed) {
+        out.push({ ...parsed, _dshMeta: entry._dshMeta });
+        continue;
+      }
     }
-    return entry;
-  });
+    out.push(entry);
+  }
+  return out;
 }
 
 export function scanDshSessionIds(homeDir, maxItems) {
   const sessRoot = path.join(homeDir, ".dsh", "sessions");
   if (!existsSync(sessRoot)) return [];
+  const archivedIds = readDshArchivedSessionIds(homeDir);
   const items = [];
   try {
     for (const wsSlug of readdirSync(sessRoot)) {
@@ -343,6 +403,7 @@ export function scanDshSessionIds(homeDir, maxItems) {
       if (!wst.isDirectory()) continue;
       for (const sDirName of readdirSync(wsDir)) {
         if (!sDirName.startsWith("session-") && !isUuid(sDirName)) continue;
+        if (archivedIds.has(sDirName)) continue;
         const zstdFile = path.join(wsDir, sDirName, "session.v4.jsonl.zstd");
         try {
           const zst = statSync(zstdFile);

@@ -19,7 +19,14 @@ registerHooks({
 });
 
 import { createAgentHub } from "../src/agents/hub.js";
-import { getEngineModelCatalog, getEngineModelCatalogSync } from "../src/agents/model-catalog.js";
+import {
+  combineAntigravityModelAndEffort,
+  fetchAgyHubModelConfigsCached,
+  getEngineModelCatalog,
+  getEngineModelCatalogSync,
+  mapAntigravityEnumToSlug,
+  mapAntigravitySlugToEnum,
+} from "../src/agents/model-catalog.js";
 import { spawnAsyncCli } from "../src/agents/providers/cli-runner.js";
 import { AgentStore } from "../src/agents/store.js";
 import { createAuditLogger } from "../src/core/audit.js";
@@ -28,13 +35,18 @@ import { createRuntimeConfig } from "../src/core/config.js";
 import { createUiRouter } from "../src/ui/api.js";
 import {
   getUiCopy,
+  localizeCommandOrSkillMeta,
+  localizePermDescription,
   localizePlanType,
   localizeQuotaBucketLabel,
   localizeQuotaGroupName,
   localizeQuotaWindowLabel,
   localizeRuntimeStatusText,
+  localizeToolMeta,
+  normalizeToolLookupId,
   resolveAgentAvailabilityHint,
   resolveTimelineEmptyHint,
+  TOOL_I18N_CATALOG,
 } from "../src/ui/copy.js";
 import { parseAntigravityEntries } from "../src/ui/sessions/antigravity.js";
 import { summarizeTitle, toPreviewText } from "../src/ui/sessions/io-cache.js";
@@ -56,6 +68,7 @@ const {
   renderPendingAskCardMarkup,
   renderProcessGroupMarkup,
   renderTimelineRunningBarMarkup,
+  renderToolStepMarkup,
   resolveRunningPhaseInfo,
 } = await import("../src/ui/public/turn-timeline.js");
 
@@ -280,7 +293,7 @@ test("SSE /api/ui/stream?sessionId=... emits deduplicated session_delta on file 
       bin: process.execPath,
       args: [
         "-e",
-        "console.log(JSON.stringify({text:'First'})); setTimeout(() => { console.log(JSON.stringify({text:'First Second'})); }, 40);",
+        "process.stdout.write(JSON.stringify({text:'First'}) + '\\n'); setTimeout(() => { process.stdout.write(JSON.stringify({text:'First Second'}) + '\\n'); setTimeout(() => process.exit(0), 60); }, 180);",
       ],
       cwd: repo,
       taskId: task.taskId,
@@ -486,7 +499,7 @@ test("trilingual runtime waiting/empty-state localization prevents English leaks
   );
 });
 
-test("frontend Remote Chat URL helpers include deviceId, keep topbar clean, and parse legacy/canonical routes", () => {
+test("frontend Remote Chat URL helpers include deviceId, keep topbar clean, and parse legacy/canonical routes", async () => {
   const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "..");
   const appSrc = readFileSync(path.join(repoRoot, "src", "ui", "public", "app.js"), "utf8");
   const cssSrc = readFileSync(path.join(repoRoot, "src", "ui", "public", "styles.css"), "utf8");
@@ -501,9 +514,12 @@ test("frontend Remote Chat URL helpers include deviceId, keep topbar clean, and 
   const fnMatch = appSrc.match(/function buildChatBasePath\(\)[\s\S]*?function syncSessionUrl/);
   assert.ok(fnMatch, "Expected routing helpers in app.js");
   const helperCode = fnMatch[0].replace(/function syncSessionUrl$/, "");
+  const { normalizeDeepLinkEngine, parseRemoteChatDeepLink } = await import("../src/ui/public/mobile-nav-helpers.js");
   const loadHelpers = new Function(
     "state",
     "window",
+    "normalizeDeepLinkEngine",
+    "parseRemoteChatDeepLink",
     `${helperCode}; return { buildChatBasePath, canonicalizeChatBaseUrl, parseRouteFromPathname, buildSessionUrl };`
   );
   const replaced = [];
@@ -517,7 +533,7 @@ test("frontend Remote Chat URL helpers include deviceId, keep topbar clean, and 
       },
     },
   };
-  const h = loadHelpers({ deviceId: "win_e3a6qc3wfdi3" }, mockWin);
+  const h = loadHelpers({ deviceId: "win_e3a6qc3wfdi3" }, mockWin, normalizeDeepLinkEngine, parseRemoteChatDeepLink);
   assert.equal(h.buildChatBasePath(), "/remote/chat/win_e3a6qc3wfdi3");
   assert.equal(
     h.buildSessionUrl({ id: "antigravity:2cc38b4a", engine: "antigravity", sessionId: "2cc38b4a" }),
@@ -672,11 +688,15 @@ test("UI contract: single-slot mutually-exclusive stop/send button switches on d
   assert.match(cssSrc, /\.composer-send-btn\.is-stop\s*\{/);
   assert.match(cssSrc, /\.composer-mode-hint\s*\{/);
 
+  const segMatch = appSrc.match(
+    /function normalizeRunningSendMode\(raw\)[\s\S]*?function shouldLiveSteerRunning\([\s\S]*?\n\}/
+  );
+  assert.ok(segMatch, "Expected running send mode helpers in app.js");
   const fnMatch = appSrc.match(
     /function resolveComposerPlaceholder\(detail\)[\s\S]*?function patchComposerSendButton/
   );
   assert.ok(fnMatch, "Expected composer action helpers in app.js");
-  const helperCode = fnMatch[0].replace(/function patchComposerSendButton$/, "");
+  const helperCode = `${segMatch[0]}\n${fnMatch[0].replace(/function patchComposerSendButton$/, "")}`;
   const loadComposerHelpers = new Function(
     "state",
     "UI_COPY",
@@ -694,6 +714,9 @@ test("UI contract: single-slot mutually-exclusive stop/send button switches on d
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
   const state = {
+    runningSendMode: "steer",
+    steeringQueue: false,
+    engines: [],
     stopping: false,
     sending: false,
     draftBySession: new Map(),
@@ -720,7 +743,7 @@ test("UI contract: single-slot mutually-exclusive stop/send button switches on d
   );
 
   // 1. Running session with empty composer shows ONLY red stop button in single slot
-  const agDetail = { id: "antigravity:1", engine: "antigravity", status: "running", canStop: true, canReply: true };
+  const agDetail = { id: "antigravity:1", engine: "antigravity", status: "running", canStop: true, canReply: true, steerSupported: true };
   const agEmptyActions = h.renderComposerActionButtonsMarkup(agDetail);
   assert.match(agEmptyActions, /data-action="stop-session"/);
   assert.match(agEmptyActions, /class="btn btn-icon composer-send-btn is-stop"/);
@@ -733,13 +756,14 @@ test("UI contract: single-slot mutually-exclusive stop/send button switches on d
   assert.match(agWithDraft, /type="submit"[^>]*composer-send-btn/);
   assert.doesNotMatch(agWithDraft, /data-action="stop-session"/);
 
-  // 3. Running CLI session (e.g. codex/dsh): empty -> red stop; with attachment -> gold queue send
+  // 3. Running non-steerable session (e.g. codex_cli): empty -> red stop; with attachment -> gold queue send
   const codexDetail = {
     id: "codex:1",
     engine: "codex",
     status: "running",
     canStop: true,
     canReply: true,
+    steerSupported: false,
     queuedItems: [{ prompt: "First queued prompt" }, { prompt: "Second queued prompt" }],
   };
   const codexEmpty = h.renderComposerActionButtonsMarkup(codexDetail);
@@ -1110,6 +1134,258 @@ test("Antigravity per-family effort filtering excludes unsupported none/max acro
   state.modelsByEngine.antigravity = { ...agFull, models: [{ id: "gemini-4-neon-xhigh", label: "Gemini 4 Neon (XHigh)" }] };
   assert.deepEqual(h.resolveEffortOptionsForEngine("antigravity", "MODEL_PLACEHOLDER_M535"), ["low", "medium", "high", "xhigh"]);
   assert.deepEqual(h.resolveEffortOptionsForEngine("antigravity", "MODEL_PLACEHOLDER_M427"), ["low", "medium", "high"]);
+});
+
+test("Antigravity live Hub catalog populates all available models, skips hanging agy CLI, supports GetUserStatus fallback and unknown future models", async (t) => {
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "lmcp-ag-hub-models-test-"));
+  t.after(() => rmSync(tmpRoot, { recursive: true, force: true }));
+  const agDir = path.join(tmpRoot, ".gemini", "antigravity");
+  mkdirSync(agDir, { recursive: true });
+  writeFileSync(path.join(agDir, "antigravity_state.pbtxt"), "last_selected_agent_model: MODEL_PLACEHOLDER_M535\n", "utf8");
+
+  const mockHubPayload = {
+    defaultOverrideModelConfig: { modelOrAlias: { model: "MODEL_PLACEHOLDER_M532" } },
+    clientModelConfigs: [
+      { label: "Gemini 4 Neon (High)", modelOrAlias: { model: "MODEL_PLACEHOLDER_M532" }, modelId: "gemini-4-neon-high" },
+      { label: "Gemini 4 Neon (XHigh)", modelOrAlias: { model: "MODEL_PLACEHOLDER_M535" }, modelId: "gemini-4-neon-xhigh" },
+      { label: "Gemini 4 Carbon (Medium)", modelOrAlias: { model: "MODEL_PLACEHOLDER_M437" }, modelId: "gemini-4-carbon-medium" },
+      { label: "Gemini 4 Carbon (High)", modelOrAlias: { model: "MODEL_PLACEHOLDER_M427" }, modelId: "gemini-4-carbon-high" },
+      { label: "Orchestrator (Neon)", modelOrAlias: { model: "MODEL_PLACEHOLDER_M537" }, modelId: "gemini-pro-orchestrator-neon" },
+      { label: "Claude Opus 5.5 (High)", modelOrAlias: { model: "MODEL_PLACEHOLDER_M402" }, modelId: "claude-opus-5-5-high" },
+      { label: "Claude Sonnet 5.5 (High)", modelOrAlias: { model: "MODEL_PLACEHOLDER_M405" }, modelId: "claude-sonnet-5-5-high" },
+      { label: "Gemini 5 Nova (High)", modelOrAlias: { model: "MODEL_PLACEHOLDER_M999" }, modelId: "gemini-5-nova-high" },
+      { label: "Gemini 5 Nova (Low)", modelOrAlias: { model: "MODEL_PLACEHOLDER_M998" }, modelId: "gemini-5-nova-low" },
+      { label: "Disabled Model", modelOrAlias: { model: "MODEL_PLACEHOLDER_M900" }, modelId: "disabled-model", disabled: true },
+    ],
+    groupedModels: {
+      "gemini-4-neon": {
+        displayName: "Gemini 4 Neon",
+        supportedThinkingLevels: [
+          { thinkingSuffix: "low" },
+          { thinkingSuffix: "medium" },
+          { thinkingSuffix: "high" },
+          { thinkingSuffix: "xhigh" },
+        ],
+      },
+      "gemini-4-carbon": {
+        displayName: "Gemini 4 Carbon",
+        supportedThinkingLevels: [{ thinkingSuffix: "low" }, { thinkingSuffix: "medium" }, { thinkingSuffix: "high" }],
+      },
+      "gemini-5-nova": {
+        displayName: "Gemini 5 Nova",
+        supportedThinkingLevels: [{ thinkingSuffix: "low" }, { thinkingSuffix: "high" }],
+      },
+    },
+    clientModelSorts: [
+      {
+        name: "Recommended",
+        groups: [
+          {
+            modelLabels: [
+              "Gemini 4 Neon (High)",
+              "Gemini 4 Neon (XHigh)",
+              "Gemini 4 Carbon (Medium)",
+              "Gemini 4 Carbon (High)",
+              "Orchestrator (Neon)",
+              "Claude Opus 5.5 (High)",
+              "Claude Sonnet 5.5 (High)",
+              "Gemini 5 Nova (High)",
+              "Gemini 5 Nova (Low)",
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  let agyCliInvoked = 0;
+  const rpcCalls = [];
+  const fakeHub = { pid: process.pid, httpPort: 64999, csrfToken: "csrf-hub-test" };
+  const fakeFetch = async (url) => {
+    rpcCalls.push(String(url));
+    if (String(url).endsWith("/GetCascadeModelConfigData")) {
+      return { ok: true, json: async () => mockHubPayload };
+    }
+    return { ok: false, status: 404, json: async () => null };
+  };
+
+  const cat = await getEngineModelCatalog({
+    homeDir: tmpRoot,
+    probes: [{ engine: "antigravity", transport: "agentapi", available: true, installed: true, hasAgyCli: true }],
+    findAgyBin: () => path.join(tmpRoot, "failing-agy"),
+    execFileFn: async () => {
+      agyCliInvoked += 1;
+      throw new Error("agy CLI unavailable; fall back to Antigravity Hub");
+    },
+    hub: fakeHub,
+    fetchImpl: fakeFetch,
+    force: true,
+  });
+
+  assert.equal(agyCliInvoked, 1, "Must try official agy CLI first and fall back to Antigravity Hub on failure");
+  assert.equal(cat.antigravity.modelsIncomplete, false);
+  assert.equal(cat.antigravity.defaultModel, "gemini-4-neon-xhigh");
+  assert.equal(cat.antigravity.defaultEffort, "xhigh");
+  assert.equal(cat.antigravity.models.length, 9, "Must expose all 9 enabled models and exclude disabled entry");
+  assert.ok(!cat.antigravity.models.some((m) => m.id === "disabled-model"));
+  assert.deepEqual(
+    cat.antigravity.models.find((m) => m.id === "gemini-5-nova-high")?.efforts,
+    ["low", "high"]
+  );
+  assert.deepEqual(
+    cat.antigravity.models.find((m) => m.id === "gemini-pro-orchestrator-neon")?.efforts,
+    []
+  );
+
+  // Subsequent sync read immediately gets the full cached hub catalog
+  const syncAfter = getEngineModelCatalogSync({
+    homeDir: tmpRoot,
+    probes: [{ engine: "antigravity", transport: "agentapi", available: true, installed: true, hasAgyCli: false }],
+  });
+  assert.equal(syncAfter.antigravity.modelsIncomplete, false);
+  assert.equal(syncAfter.antigravity.models.length, 9);
+
+  // Unknown future model enum <-> slug & effort combining work dynamically via Hub catalog
+  const hubData = await fetchAgyHubModelConfigsCached(tmpRoot, { hub: fakeHub, fetchImpl: fakeFetch });
+  assert.equal(mapAntigravityEnumToSlug("MODEL_PLACEHOLDER_M999", { hubConfigs: hubData }), "gemini-5-nova-high");
+  assert.equal(mapAntigravitySlugToEnum("gemini-5-nova-high", { hubConfigs: hubData }), "MODEL_PLACEHOLDER_M999");
+  assert.equal(
+    combineAntigravityModelAndEffort("gemini-5-nova-high", "low", { hubConfigs: hubData }),
+    "gemini-5-nova-low"
+  );
+
+  // Fallback to GetUserStatus when GetCascadeModelConfigData fails
+  const tmpFallback = mkdtempSync(path.join(os.tmpdir(), "lmcp-ag-hub-fallback-"));
+  t.after(() => rmSync(tmpFallback, { recursive: true, force: true }));
+  const fallbackUrls = [];
+  const fallbackCat = await getEngineModelCatalog({
+    homeDir: tmpFallback,
+    probes: [{ engine: "antigravity", transport: "agentapi", available: true, installed: true, hasAgyCli: false }],
+    hub: fakeHub,
+    fetchImpl: async (url) => {
+      fallbackUrls.push(String(url));
+      if (String(url).endsWith("/GetCascadeModelConfigData")) {
+        return { ok: false, status: 501, json: async () => null };
+      }
+      if (String(url).endsWith("/GetUserStatus")) {
+        return { ok: true, json: async () => ({ userStatus: { cascadeModelConfigData: mockHubPayload } }) };
+      }
+      return { ok: false, status: 404, json: async () => null };
+    },
+    force: true,
+  });
+  assert.ok(fallbackUrls.some((u) => u.endsWith("/GetCascadeModelConfigData")));
+  assert.ok(fallbackUrls.some((u) => u.endsWith("/GetUserStatus")));
+  assert.equal(fallbackCat.antigravity.modelsIncomplete, false);
+  assert.equal(fallbackCat.antigravity.models.length, 9);
+
+  // Headless failure cooldown: failed agy CLI does not re-hang on non-forced retries
+  const tmpHeadless = mkdtempSync(path.join(os.tmpdir(), "lmcp-ag-headless-cooldown-"));
+  t.after(() => rmSync(tmpHeadless, { recursive: true, force: true }));
+  let failCalls = 0;
+  const badAgy = path.join(tmpHeadless, "bad-agy");
+  await getEngineModelCatalog({
+    homeDir: tmpHeadless,
+    probes: [{ engine: "antigravity", hasAgyCli: true }],
+    findAgyBin: () => badAgy,
+    execFileFn: async () => {
+      failCalls += 1;
+      throw new Error("ETIMEDOUT");
+    },
+    force: false,
+  });
+  await getEngineModelCatalog({
+    homeDir: tmpHeadless,
+    probes: [{ engine: "antigravity", hasAgyCli: true }],
+    findAgyBin: () => badAgy,
+    execFileFn: async () => {
+      failCalls += 1;
+      throw new Error("ETIMEDOUT");
+    },
+    force: false,
+  });
+  assert.equal(failCalls, 1, "Failed agy models call must obey failure cooldown when force=false");
+  await getEngineModelCatalog({
+    homeDir: tmpHeadless,
+    probes: [{ engine: "antigravity", hasAgyCli: true }],
+    findAgyBin: () => badAgy,
+    execFileFn: async () => {
+      failCalls += 1;
+      throw new Error("ETIMEDOUT");
+    },
+    force: true,
+  });
+  assert.equal(failCalls, 2, "Manual refresh (force=true) must bypass failure cooldown");
+
+  // Frontend create-model dropdown renders all distinct families from Hub catalog
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "..");
+  const appSrc = readFileSync(path.join(repoRoot, "src", "ui", "public", "app.js"), "utf8");
+  const modelMatch = appSrc.match(/function resolveEngineCatalog\([\s\S]*?function getEngineQuickCapabilities/);
+  const comboMatch = appSrc.match(/function renderComboListMarkup\(kind\)[\s\S]*?if \(kind === "create-effort"\)/);
+  assert.ok(modelMatch && comboMatch);
+  const zhCopy = getUiCopy("zh");
+  const esc = (s) =>
+    String(s ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  const uiState = {
+    comboQuery: "",
+    modelByEngine: {},
+    effortByEngine: {},
+    modelsByEngine: { antigravity: cat.antigravity },
+    activeDetail: null,
+    createEngine: "antigravity",
+    createModel: "",
+  };
+  const combinedCode = `
+    ${modelMatch[0].replace(/function getEngineQuickCapabilities$/, "")}
+    ${comboMatch[0].replace(/if \(kind === "create-effort"\)$/, "return ''; }")}
+  `;
+  const loadModelUi = new Function(
+    "state",
+    "UI_COPY",
+    "ICONS",
+    "wbCopy",
+    "esc",
+    "writeJsonStorage",
+    "MODEL_PREFS_KEY",
+    "EFFORT_PREFS_KEY",
+    "getSavedModelPref",
+    "getSavedEffortPref",
+    "getEngineFilterItems",
+    "isAllEnginesSelected",
+    "isAllProjectsSelected",
+    "shortPath",
+    "getCreateProjectOptions",
+    `${combinedCode}; return { renderComboListMarkup };`
+  );
+  const mUi = loadModelUi(
+    uiState,
+    zhCopy,
+    { check: "V" },
+    () => zhCopy.workbench || {},
+    esc,
+    () => {},
+    "m",
+    "e",
+    () => "",
+    () => "",
+    () => [],
+    () => true,
+    () => true,
+    (p) => p,
+    () => []
+  );
+  const createHtml = mUi.renderComboListMarkup("create-model");
+  assert.match(createHtml, /Gemini 4 Neon/);
+  assert.match(createHtml, /Gemini 4 Carbon/);
+  assert.match(createHtml, /Orchestrator \(Neon\)/);
+  assert.match(createHtml, /Claude Opus 5\.5/);
+  assert.match(createHtml, /Claude Sonnet 5\.5/);
+  assert.match(createHtml, /Gemini 5 Nova/);
+  assert.doesNotMatch(createHtml, /Disabled Model/);
 });
 
 test("UI contract: composer-model popover right-aligns and clamps within detail-pane across 3/2/1-pane, narrow, and mobile layouts; sync-gitee forces tag updates", () => {
@@ -1765,7 +2041,7 @@ test("trilingual engines, availability hints, quota labels, reset countdowns, B-
   assert.equal(parsedClaude.usage?.model, "claude-opus-4-6");
 });
 
-test("Workflow presets (/handoff, /advisor, /committee), trilingual 47+ engine names, and composer integration contracts", async (t) => {
+test("Workflow presets (/handoff, /advisor, /committee), trilingual 67+ outer-shell engine names, and composer integration contracts", async (t) => {
   const { buildWorkflowPresetInstruction, parseSlashPresetCommand } = await import("../src/agents/workflow-presets.js");
 
   const pAdv = parseSlashPresetCommand('/advisor --profile "UI Work" /unslop inspect styles');
@@ -1896,4 +2172,225 @@ test("Workflow presets (/handoff, /advisor, /committee), trilingual 47+ engine n
   assert.match(appJs, /toggle-preset-item/);
   assert.match(appJs, /remove-preset-chip/);
   assert.match(appJs, /getWorkflowPresets/);
+});
+
+test("tri-lingual tool, command, skill, and permission i18n catalog switches cleanly across zh/en/ja", () => {
+  const requiredTools = [
+    "computer_status",
+    "localmcp_info",
+    "code_diagnostics",
+    "list_roots",
+    "list_directory",
+    "read_file",
+    "write_file",
+    "edit_file",
+    "apply_patch",
+    "transfer_file",
+    "search_files",
+    "run_shell",
+    "run_command",
+    "take_screenshot",
+    "open_target",
+    "expose_port",
+    "run_applescript",
+    "run_powershell",
+    "get_cursor_position",
+    "move_mouse",
+    "mouse_click",
+    "press_keys",
+    "type_text",
+    "desktop_inspect",
+    "desktop_act",
+    "agent_list",
+    "agent_project",
+    "agent_register",
+    "agent_dispatch",
+    "agent_result",
+    "agent_notify",
+  ];
+
+  for (const loc of ["zh", "en", "ja"]) {
+    const copy = getUiCopy(loc);
+    assert.ok(copy.workbench.presetHandoffDesc, `${loc} presetHandoffDesc missing`);
+    assert.ok(copy.workbench.presetAdvisorDesc, `${loc} presetAdvisorDesc missing`);
+    assert.ok(copy.workbench.presetCommitteeDesc, `${loc} presetCommitteeDesc missing`);
+    assert.ok(copy.workbench.capWebSearchDesc, `${loc} capWebSearchDesc missing`);
+    assert.ok(copy.workbench.capBrowserTaskDesc, `${loc} capBrowserTaskDesc missing`);
+
+    for (const toolId of requiredTools) {
+      assert.ok(TOOL_I18N_CATALOG[toolId], `Missing TOOL_I18N_CATALOG entry for ${toolId}`);
+      const meta = localizeToolMeta(toolId, copy);
+      assert.equal(meta.known, true, `${loc} ${toolId} should be known`);
+      assert.ok(meta.name && meta.description, `${loc} ${toolId} missing name or description`);
+      assert.ok(copy.desktop.toolNames[toolId], `${loc} desktop.toolNames missing ${toolId}`);
+    }
+
+    for (const cmd of ["@handoff", "/handoff", "/advisor", "/committee", "/compact", "/goal", "/boost", "localmcp-mesh", "localmcp-calendar", "agy-customizations", "antigravity-guide"]) {
+      const cmdMeta = localizeCommandOrSkillMeta(cmd, "fallback", copy);
+      assert.equal(cmdMeta.localized, true, `${loc} ${cmd} should resolve to localized metadata`);
+      assert.ok(cmdMeta.description && cmdMeta.description !== "fallback", `${loc} ${cmd} missing localized desc`);
+    }
+
+    for (const perm of ["ALLOW_WRITES", "ALLOW_SHELL", "ALLOW_SCREENSHOT", "ALLOW_OPEN", "ALLOW_GUI", "ALLOW_APPLESCRIPT", "ALLOW_AGENTS", "writes", "shell", "agents"]) {
+      assert.ok(localizePermDescription(perm, copy), `${loc} ${perm} missing localized description`);
+    }
+  }
+
+  // Distinct translations across zh / en / ja
+  assert.notEqual(
+    localizeCommandOrSkillMeta("/compact", "", "zh").description,
+    localizeCommandOrSkillMeta("/compact", "", "en").description
+  );
+  assert.notEqual(
+    localizeCommandOrSkillMeta("@handoff", "", "zh").description,
+    localizeCommandOrSkillMeta("@handoff", "", "ja").description
+  );
+  assert.notEqual(
+    localizeToolMeta("expose_port", "zh").description,
+    localizeToolMeta("expose_port", "en").description
+  );
+
+  // Prefix / alias normalization and custom fallback preservation
+  assert.equal(normalizeToolLookupId("mcp_localmcp__search_files"), "search_files");
+  assert.equal(normalizeToolLookupId("default_api:read_file"), "read_file");
+  assert.equal(normalizeToolLookupId("WebSearch"), "web_search");
+  assert.equal(normalizeToolLookupId("mcp_agy-fast_fast_batch_search"), "search_files");
+  const customSkill = localizeCommandOrSkillMeta("my-private-skill", "Custom Chinese description", "zh");
+  assert.equal(customSkill.localized, false);
+  assert.equal(customSkill.description, "Custom Chinese description");
+
+  // Timeline running bar & tool step drawer include localized tool descriptions while preserving raw toolName
+  const runningDetail = {
+    status: "running",
+    timeline: [{ kind: "process_group", steps: [{ stepKind: "tool", name: "expose_port", status: "running" }] }],
+  };
+  const infoZh = resolveRunningPhaseInfo(runningDetail, { UI_COPY: getUiCopy("zh"), localizeToolMeta });
+  const infoJa = resolveRunningPhaseInfo(runningDetail, { UI_COPY: getUiCopy("ja"), localizeToolMeta });
+  assert.equal(infoZh.toolName, "expose_port");
+  assert.match(infoZh.toolDisplayName, /端口映射/);
+  assert.match(infoZh.toolDescription, /localhost/);
+  assert.match(infoJa.toolDisplayName, /ポート公開/);
+  const barHtml = renderTimelineRunningBarMarkup(runningDetail, { UI_COPY: getUiCopy("zh"), localizeToolMeta });
+  assert.match(barHtml, /端口映射/);
+
+  const stepHtmlZh = renderToolStepMarkup(
+    "sess-1",
+    { stepKind: "tool", id: "st-1", name: "expose_port", variant: "others", inputPreview: "{\"port\":3000}", hasDetail: true },
+    "k1",
+    {
+      UI_COPY: getUiCopy("zh"),
+      ICONS: { chevronRight: ">" },
+      toolVariantIcon: () => "",
+      toolVerbLabel: () => "工具",
+      localizeToolMeta,
+      formatDurationMs: () => "",
+      expandedStepDetails: new Set(["k1"]),
+      stepDetailCache: new Map(),
+      expandedCodeBlocks: new Set(),
+      renderAnsiHtml: (s) => s,
+    }
+  );
+  assert.match(stepHtmlZh, /tool-detail-desc/);
+  assert.match(stepHtmlZh, /端口映射/);
+});
+
+test("long user message auto-collapse thresholds, stable keys, trilingual copy, and UI contracts", async () => {
+  const {
+    USER_MSG_COLLAPSE_MAX_LINES,
+    USER_MSG_COLLAPSE_MAX_CHARS,
+    analyzeUserMessageCollapse,
+    shouldCollapseUserMessage,
+    getUserMessageCollapseKey,
+  } = await import("../src/ui/public/user-message-collapse.js");
+
+  assert.equal(USER_MSG_COLLAPSE_MAX_LINES, 6);
+  assert.equal(USER_MSG_COLLAPSE_MAX_CHARS, 380);
+
+  assert.equal(shouldCollapseUserMessage(""), false);
+  assert.equal(shouldCollapseUserMessage("short message"), false);
+  assert.equal(shouldCollapseUserMessage("a\nb\nc\nd\ne\nf\n\n"), false);
+  assert.equal(shouldCollapseUserMessage("a\nb\nc\nd\ne\nf\ng"), true);
+  assert.equal(shouldCollapseUserMessage("x".repeat(380)), false);
+  assert.equal(shouldCollapseUserMessage("x".repeat(381)), true);
+
+  const crlfInfo = analyzeUserMessageCollapse("1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n");
+  assert.equal(crlfInfo.lineCount, 7);
+  assert.equal(crlfInfo.shouldCollapse, true);
+
+  assert.equal(getUserMessageCollapseKey("s1", { seq: 12 }, 3), "s1::u::12");
+  assert.equal(getUserMessageCollapseKey("s1", { _optimisticId: "opt_9" }, 3), "s1::uopt::opt_9");
+  assert.equal(getUserMessageCollapseKey("s1", {}, 4), "s1::uidx::4");
+
+  for (const loc of ["zh", "en", "ja"]) {
+    const copy = getUiCopy(loc);
+    assert.ok(copy?.session?.expandUserMessage, `${loc} missing session.expandUserMessage`);
+    assert.ok(copy?.session?.collapseUserMessage, `${loc} missing session.collapseUserMessage`);
+  }
+  assert.notEqual(getUiCopy("zh").session.expandUserMessage, getUiCopy("en").session.expandUserMessage);
+  assert.notEqual(getUiCopy("zh").session.expandUserMessage, getUiCopy("ja").session.expandUserMessage);
+
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "..");
+  const appSrc = readFileSync(path.join(repoRoot, "src", "ui", "public", "app.js"), "utf8");
+  const shareSrc = readFileSync(path.join(repoRoot, "src", "ui", "public", "share.js"), "utf8");
+  const cssSrc = readFileSync(path.join(repoRoot, "src", "ui", "public", "styles.css"), "utf8");
+
+  assert.match(appSrc, /data-action="toggle-user-msg"/);
+  assert.match(appSrc, /expandedUserMessages/);
+  assert.match(shareSrc, /data-action="toggle-user-msg"/);
+  assert.match(shareSrc, /expandedUserMessages/);
+  assert.match(cssSrc, /\.turn-user-bubble\.is-collapsed\s+\.turn-user-body-wrap\s*\{/);
+  assert.match(cssSrc, /\.turn-user-toggle\s*\{/);
+});
+
+test("sidebar session and room cards render compact icon-only status badges with tooltip and in-place sync", async () => {
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "..");
+  const appSrc = readFileSync(path.join(repoRoot, "src", "ui", "public", "app.js"), "utf8");
+  const cssSrc = readFileSync(path.join(repoRoot, "src", "ui", "public", "styles.css"), "utf8");
+  const { renderRoomItemMarkup } = await import("../src/ui/public/room-list-module.js");
+
+  // 1) Session cards use compact color-coded dynamic SVG status icons (no redundant inline status text)
+  assert.match(appSrc, /statusRunning:\s*`<svg class="session-status-svg is-spinning"/);
+  assert.match(appSrc, /statusWaitingQuestion:\s*`<svg class="session-status-svg is-breathing"/);
+  assert.match(appSrc, /statusWaiting:\s*`<svg class="session-status-svg is-breathing"/);
+  assert.match(appSrc, /statusReady:\s*`<svg class="session-status-svg"/);
+  assert.match(appSrc, /statusError:\s*`<svg class="session-status-svg"/);
+  assert.match(appSrc, /function sessionStatusIcon\(session\)/);
+  assert.match(
+    appSrc,
+    /<span class="status-pill is-icon-only \$\{stClass\}[\s\S]*?data-tip="\$\{esc\(`\$\{sessionStatusLabel\(s\)\}\$\{queueBadge\}`\)\}" aria-label="\$\{esc\(`\$\{sessionStatusLabel\(s\)\}\$\{queueBadge\}`\)\}">\s*\$\{sessionStatusIcon\(s\)\}/
+  );
+  assert.match(appSrc, /class="session-status-queue">\+\$\{s\.queuedCount\}<\/span>/);
+  // In-place sidebar patcher must keep data-tip and aria-label synchronized on live status changes
+  assert.match(appSrc, /curPill\.setAttribute\("data-tip", nxtTip\)/);
+  assert.match(appSrc, /curPill\.setAttribute\("aria-label", nxtAria\)/);
+
+  // 2) CSS floor: icon-only badge keeps >= 13px queue counter, <= 3px radius, and reduced-motion pause
+  assert.match(cssSrc, /\.status-pill\.is-icon-only\.status-ready\s*\{[\s\S]*?color:\s*var\(--ok\);/);
+  assert.match(cssSrc, /\.session-status-svg\.is-spinning\s*\{[\s\S]*?animation:\s*lmcp-spin/);
+  assert.match(cssSrc, /\.session-status-svg\.is-breathing\s*\{[\s\S]*?animation:\s*session-status-breathe/);
+  assert.match(cssSrc, /\.session-status-queue\s*\{[\s\S]*?font-size:\s*13px;/);
+  assert.match(cssSrc, /@media \(prefers-reduced-motion: reduce\)\s*\{[\s\S]*?\.session-status-svg\.is-spinning,[\s\S]*?\.session-status-svg\.is-breathing/);
+
+  // 3) Room cards render icon-only running/error indicators while preserving masterAlias handle when idle
+  const runningRoomHtml = renderRoomItemMarkup(
+    { id: "room-1", title: "Alpha", status: "running", runningCount: 1, memberCount: 3 },
+    { copy: { telemetryLive: "运行中", memberCountLabel: "{n} 成员" } }
+  );
+  assert.match(runningRoomHtml, /status-pill is-icon-only status-running/);
+  assert.match(runningRoomHtml, /data-tip="运行中"/);
+  assert.match(runningRoomHtml, /session-status-svg is-spinning/);
+  assert.equal(runningRoomHtml.includes("<span>运行中</span>"), false);
+
+  const errorRoomHtml = renderRoomItemMarkup(
+    { id: "room-2", title: "Beta", status: "tripped", memberCount: 2 },
+    { copy: { statusError: "异常中断", memberCountLabel: "{n} 成员" } }
+  );
+  assert.match(errorRoomHtml, /status-pill is-icon-only status-error/);
+  assert.match(errorRoomHtml, /data-tip="异常中断"/);
+
+  const idleRoomHtml = renderRoomItemMarkup(
+    { id: "room-3", title: "Gamma", status: "ready", masterAlias: "claude", memberCount: 2 },
+    { copy: { memberCountLabel: "{n} 成员" } }
+  );
+  assert.match(idleRoomHtml, /@claude/);
 });

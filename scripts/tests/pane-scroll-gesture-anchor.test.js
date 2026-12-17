@@ -470,6 +470,10 @@ with sync_playwright() as p:
     # Click primary long session (scroll it back into view via JS click so list scrollTop stays at saved_list_top)
     page.locator(f'.session-item[data-id="{sid1_full}"]').evaluate("el => el.click()")
     page.wait_for_selector('#timeline-region .timeline-inner', timeout=10000)
+    page.wait_for_function(
+        "() => { const tl = document.getElementById('timeline-region'); return Boolean(tl && tl.clientHeight > 0 && tl.scrollHeight > tl.clientHeight * 4); }",
+        timeout=10000,
+    )
     page.wait_for_timeout(120)
 
     # Ensure > 4 screens height and scroll to bottom
@@ -618,8 +622,10 @@ with sync_playwright() as p:
     assert files_scroll_top > 80, f"Expected scrollable files list: {files_scroll_top}"
     page.wait_for_timeout(150)
 
-    # Switch to Diff tab -> scroll Diff independently
-    page.click('#right-pane-region [data-tab="diff"]')
+    # Open Diff tab via + Launcher -> scroll Diff independently
+    page.click('#right-pane-region [data-action="open-right-launcher"]')
+    page.wait_for_selector('#wb-launcher-list [data-action="set-right-tab"][data-tab="diff"]', timeout=5000)
+    page.click('#wb-launcher-list [data-action="set-right-tab"][data-tab="diff"]')
     page.wait_for_selector('#right-pane-region .wb-scroll', timeout=8000)
     page.wait_for_timeout(260)
     diff_scroll_top = page.evaluate("""() => {

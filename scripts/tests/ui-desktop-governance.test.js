@@ -86,9 +86,16 @@ test("multi-language copy, localized release notes, and release-asset readiness 
   const { getUiCopy, pickLocalizedNotes, resolveUiLocale } = await import("../../src/ui/copy.js");
 
   assert.equal(resolveUiLocale("auto", "zh-CN"), "zh");
+  assert.equal(resolveUiLocale("auto", "zh-HK"), "zh-Hant");
+  assert.equal(resolveUiLocale("auto", "zh-Hant-TW"), "zh-Hant");
   assert.equal(resolveUiLocale("auto", "ja-JP"), "ja");
   assert.equal(resolveUiLocale("auto", "en-US"), "en");
-  assert.equal(resolveUiLocale("auto", "fr-FR"), "en");
+  assert.equal(resolveUiLocale("auto", "fr-FR"), "fr");
+  assert.equal(resolveUiLocale("auto", "es-419"), "es");
+  assert.equal(resolveUiLocale("auto", "de-DE"), "de");
+  assert.equal(resolveUiLocale("auto", "ko-KR"), "ko");
+  assert.equal(resolveUiLocale("auto", "pt-BR"), "pt");
+  assert.equal(resolveUiLocale("auto", "ru-RU"), "en");
   assert.equal(resolveUiLocale("ja", "zh-CN"), "ja");
 
   assert.equal(getUiCopy("zh").desktop.nav.settings, "通用设置");
@@ -291,9 +298,15 @@ test("unified tool catalog auto-injects mesh skill, cleans up on disable, and pi
 
     manager.saveGuideContent("- 默认中文直答\n- 删除先移回收站");
     const preview = await manager.buildInstructionPreview(undefined, { homedir: home });
+    const firstBreak = preview.instructions.indexOf("\n\n");
     const guideIdx = preview.instructions.indexOf("Priority user guide");
     const defaultIdx = preview.instructions.indexOf("Default working practices:");
-    assert.ok(guideIdx > 0 && guideIdx < 220, `expected GUIDE at top (<220), got ${guideIdx}`);
+    assert.ok(firstBreak > 0, "expected header line break in instructions");
+    assert.equal(
+      guideIdx,
+      firstBreak + 2,
+      `expected GUIDE immediately after header (offset ${firstBreak + 2}), got ${guideIdx}`
+    );
     assert.ok(guideIdx < defaultIdx);
     assert.ok(preview.instructions.includes("- 默认中文直答"));
 
@@ -1873,7 +1886,8 @@ test("Unified auth-page renders paste, eye toggle, extractKey in oauth/ui modes,
   assert.ok(uiHtml.includes('id="js-reveal-btn"'));
   assert.ok(uiHtml.includes("function extractKey("));
   assert.ok(uiHtml.includes('id="js-theme-btn"'));
-  assert.ok(uiHtml.includes('data-lang="auto"'));
+  assert.ok(uiHtml.includes('id="js-lang-select"'));
+  assert.ok(uiHtml.includes('value="auto"'));
   assert.ok(uiHtml.includes("DevBox-01"));
   assert.ok(uiHtml.includes("/api/ui/login"));
   assert.ok(uiHtml.includes("ZENITH"));
@@ -2455,6 +2469,335 @@ test("session controller persists custom session renames and restores original t
   assert.equal(afterClearJson["antigravity:demo-123"], undefined);
 });
 
+test("session controller persists pin and archive states in session-prefs.json with mutual exclusivity", async (t) => {
+  const { createSessionController } = await import("../../src/ui/sessions.js");
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "localmcp-prefs-"));
+  const dbPath = path.join(tmpDir, "ui-cache.sqlite");
+  const cfg = createRuntimeConfig({ cwd: tmpDir, env: { SECRET_KEY: randomUUID() } });
+  const agentHub = createAgentHub({ baseDir: path.join(tmpDir, "tasks"), defaultCwd: tmpDir, providers: new Map() });
+  const ctl1 = createSessionController({ config: cfg, agentHub, homeDir: tmpDir, dbPath });
+  t.after(async () => {
+    ctl1.close();
+    await rm(tmpDir, { recursive: true, force: true });
+  });
+
+  const pinned = ctl1.setSessionPinned("antigravity:demo-pin", true);
+  assert.equal(pinned.ok, true);
+  assert.equal(pinned.pinned, true);
+  assert.equal(pinned.archived, false);
+  assert.ok(pinned.pinnedAt > 0);
+  const prefsPath = path.join(tmpDir, "session-prefs.json");
+  assert.equal(existsSync(prefsPath), true);
+  let saved = JSON.parse(await readFile(prefsPath, "utf8"));
+  assert.ok(saved.pinned["antigravity:demo-pin"] > 0);
+
+  // Archiving a pinned session clears pin automatically
+  const archived = ctl1.setSessionArchived("antigravity:demo-pin", true);
+  assert.equal(archived.ok, true);
+  assert.equal(archived.archived, true);
+  assert.equal(archived.pinned, false);
+  saved = JSON.parse(await readFile(prefsPath, "utf8"));
+  assert.equal(saved.pinned["antigravity:demo-pin"], undefined);
+  assert.ok(saved.archived["antigravity:demo-pin"] > 0);
+
+  // Pinning an archived session restores it from archive
+  const repinned = ctl1.setSessionPinned("antigravity:demo-pin", true);
+  assert.equal(repinned.pinned, true);
+  assert.equal(repinned.archived, false);
+  saved = JSON.parse(await readFile(prefsPath, "utf8"));
+  assert.ok(saved.pinned["antigravity:demo-pin"] > 0);
+  assert.equal(saved.archived["antigravity:demo-pin"], undefined);
+
+  const unpinned = ctl1.setSessionPinned("antigravity:demo-pin", false);
+  assert.equal(unpinned.pinned, false);
+  assert.equal(unpinned.pinScope, "");
+  saved = JSON.parse(await readFile(prefsPath, "utf8"));
+  assert.equal(saved.pinned["antigravity:demo-pin"], undefined);
+  assert.equal(saved.pinnedScopes?.["antigravity:demo-pin"], undefined);
+
+  // Dual-scope pin: project pin <-> global pin atomic switching and restart persistence
+  const projPin = ctl1.setSessionPinned("codex:proj-pin", true, "project");
+  assert.equal(projPin.ok, true);
+  assert.equal(projPin.pinned, true);
+  assert.equal(projPin.pinScope, "project");
+  assert.ok(projPin.pinnedAt > 0);
+  const globPin = ctl1.setSessionPinned("claude:glob-pin", true, "global");
+  assert.equal(globPin.pinned, true);
+  assert.equal(globPin.pinScope, "global");
+  saved = JSON.parse(await readFile(prefsPath, "utf8"));
+  assert.equal(saved.pinnedScopes["codex:proj-pin"], "project");
+  assert.equal(saved.pinnedScopes["claude:glob-pin"], "global");
+
+  // Promote project pin directly to global pin without unpinning first
+  const promoted = ctl1.setSessionPinned("codex:proj-pin", true, "global");
+  assert.equal(promoted.pinned, true);
+  assert.equal(promoted.pinScope, "global");
+  // Demote back to project pin
+  const demoted = ctl1.setSessionPinned("codex:proj-pin", true, "project");
+  assert.equal(demoted.pinned, true);
+  assert.equal(demoted.pinScope, "project");
+
+  // Reload from disk and verify scopes + legacy numeric-only entries default to global
+  const prefsBeforeLegacy = JSON.parse(await readFile(prefsPath, "utf8"));
+  prefsBeforeLegacy.pinned["gemini:legacy-pin"] = Date.now() - 5000;
+  delete prefsBeforeLegacy.pinnedScopes["gemini:legacy-pin"];
+  await writeFile(prefsPath, JSON.stringify(prefsBeforeLegacy, null, 2), "utf8");
+
+  ctl1.close();
+  const ctl2 = createSessionController({ config: cfg, agentHub, homeDir: tmpDir, dbPath });
+  try {
+    // Archiving a project-pinned session clears both pinned and pinnedScopes
+    const archivedProj = ctl2.setSessionArchived("codex:proj-pin", true);
+    assert.equal(archivedProj.archived, true);
+    assert.equal(archivedProj.pinned, false);
+    assert.equal(archivedProj.pinScope, "");
+    saved = JSON.parse(await readFile(prefsPath, "utf8"));
+    assert.equal(saved.pinned["codex:proj-pin"], undefined);
+    assert.equal(saved.pinnedScopes["codex:proj-pin"], undefined);
+    assert.equal(saved.pinnedScopes["gemini:legacy-pin"], "global");
+  } finally {
+    ctl2.close();
+  }
+});
+
+test("dual-scope pin recalls old pinned sessions across uiDb and paginateSessionsIndex without breaking project pagination", async (t) => {
+  const { openUiDb } = await import("../../src/ui/ui-db.js");
+  const { annotateSessionsWithProjects, paginateSessionsIndex } = await import("../../src/ui/session-index.js");
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "localmcp-pin-page-"));
+  const dbPath = path.join(tmpDir, "ui-cache.sqlite");
+  const uiDb = openUiDb(dbPath);
+  t.after(async () => {
+    uiDb?.close?.();
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 80 });
+  });
+
+  const nowMs = Date.now();
+  const DAY = 24 * 60 * 60 * 1000;
+  const projA = path.join(tmpDir, "proj-alpha");
+  const projB = path.join(tmpDir, "proj-beta");
+  const projects = [
+    { name: "proj-alpha", path: projA, inAllowedRoots: true },
+    { name: "proj-beta", path: projB, inAllowedRoots: true },
+  ];
+
+  const allSessions = [];
+  for (let i = 1; i <= 7; i += 1) {
+    allSessions.push({
+      id: `codex:a-recent-${i}`,
+      sessionId: `a-recent-${i}`,
+      engine: "codex",
+      title: `Alpha Recent ${i}`,
+      cwd: projA,
+      status: "ready",
+      mtimeMs: nowMs - i * 60_000,
+      updatedAt: new Date(nowMs - i * 60_000).toISOString(),
+    });
+    allSessions.push({
+      id: `codex:b-recent-${i}`,
+      sessionId: `b-recent-${i}`,
+      engine: "codex",
+      title: `Beta Recent ${i}`,
+      cwd: projB,
+      status: "ready",
+      mtimeMs: nowMs - (i * 60_000 + 30_000),
+      updatedAt: new Date(nowMs - (i * 60_000 + 30_000)).toISOString(),
+    });
+  }
+  allSessions.push(
+    {
+      id: "codex:a-old-global",
+      sessionId: "a-old-global",
+      engine: "codex",
+      title: "Alpha Old Global Pin",
+      cwd: projA,
+      status: "ready",
+      mtimeMs: nowMs - 30 * DAY,
+      updatedAt: new Date(nowMs - 30 * DAY).toISOString(),
+    },
+    {
+      id: "codex:a-old-project",
+      sessionId: "a-old-project",
+      engine: "codex",
+      title: "Alpha Old Project Pin",
+      cwd: projA,
+      status: "ready",
+      mtimeMs: nowMs - 29 * DAY,
+      updatedAt: new Date(nowMs - 29 * DAY).toISOString(),
+    },
+    {
+      id: "codex:b-old-project",
+      sessionId: "b-old-project",
+      engine: "codex",
+      title: "Beta Old Project Pin",
+      cwd: projB,
+      status: "ready",
+      mtimeMs: nowMs - 31 * DAY,
+      updatedAt: new Date(nowMs - 31 * DAY).toISOString(),
+    }
+  );
+  allSessions.sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+  const pinnedMap = new Map([
+    ["codex:a-old-global", { pinnedAt: nowMs - 1000, scope: "global" }],
+    ["codex:a-old-project", { pinnedAt: nowMs - 2000, scope: "project" }],
+    ["codex:b-old-project", { pinnedAt: nowMs - 500, scope: "project" }],
+  ]);
+
+  // Verify both in-memory paginateSessionsIndex and SQLite uiDb.querySessions
+  uiDb.upsertSessions(annotateSessionsWithProjects(allSessions, projects), { pruneIds: true });
+
+  for (const [label, runQuery] of [
+    ["paginateSessionsIndex", (opts) => paginateSessionsIndex(allSessions, projects, { ...opts, nowMs, pinnedSessions: pinnedMap })],
+    ["uiDb.querySessions", (opts) => uiDb.querySessions(projects, { ...opts, nowMs, pinnedSessions: pinnedMap })],
+  ]) {
+    // 1. Projects view must recall all 30-day-old pinned sessions (both global & project) alongside perProject=5 recent sessions
+    const projRes = runQuery({ view: "projects", perProject: 5, recentDays: 7 });
+    const projIds = new Set(projRes.sessions.map((s) => s.id));
+    assert.equal(projIds.has("codex:a-old-global"), true, `${label}: projects view must recall old global-pinned session`);
+    assert.equal(projIds.has("codex:a-old-project"), true, `${label}: projects view must recall old project-pinned session in A`);
+    assert.equal(projIds.has("codex:b-old-project"), true, `${label}: projects view must recall old project-pinned session in B`);
+
+    // 2. Global Recent view (no projectFilter): ONLY global-pinned session elevates to top; project-pinned stays out of top 5
+    const recentRes = runQuery({ view: "recent", limit: 5, offset: 0 });
+    assert.equal(recentRes.sessions[0]?.id, "codex:a-old-global", `${label}: recent view elevates global-pinned session to #0`);
+    assert.equal(
+      recentRes.sessions.some((s) => s.id === "codex:b-old-project" || s.id === "codex:a-old-project"),
+      false,
+      `${label}: recent view must not elevate project-pinned sessions above newer sessions`
+    );
+
+    // 3. Project-filtered view for Alpha: global-pinned #0, project-pinned #1, followed by recent; page 2 has no duplicates
+    const alphaPage1 = runQuery({ view: "projects", projectFilter: projA, limit: 5, offset: 0 });
+    const alphaPage2 = runQuery({ view: "projects", projectFilter: projA, limit: 5, offset: 5 });
+    assert.equal(alphaPage1.sessions[0]?.id, "codex:a-old-global", `${label}: alpha filter puts global-pinned #0`);
+    assert.equal(alphaPage1.sessions[1]?.id, "codex:a-old-project", `${label}: alpha filter puts project-pinned #1`);
+    const p1Ids = new Set(alphaPage1.sessions.map((s) => s.id));
+    for (const s of alphaPage2.sessions) {
+      assert.equal(p1Ids.has(s.id), false, `${label}: page 2 must not duplicate pinned/page 1 session ${s.id}`);
+    }
+
+    // 4. Project-filtered view for Beta: project-pinned session elevates to #0
+    const betaPage1 = runQuery({ view: "projects", projectFilter: projB, limit: 5, offset: 0 });
+    assert.equal(betaPage1.sessions[0]?.id, "codex:b-old-project", `${label}: beta filter puts project-pinned #0`);
+  }
+});
+
+test("sidebar session actions menu fixes rename click deadlock and wires dual-scope pin, stop, copy deep link, and archive", async () => {
+  const { getUiCopy } = await import("../../src/ui/copy.js");
+  const { writeBootSnapshotSync, readBootSnapshotSync } = await import("../../src/ui/public/boot-snapshot.js");
+  const appSrc = await readFile(path.join(root, "src/ui/public/app.js"), "utf8");
+  const apiSrc = await readFile(path.join(root, "src/ui/api.js"), "utf8");
+
+  // Regression guard: sidebar rename must force-patch so hover/editingSessionId freeze never blocks the input
+  const rerenderMatch = appSrc.match(/function rerenderRenameRegion\(scope\)\s*\{[\s\S]*?\n\}/);
+  assert.ok(rerenderMatch, "rerenderRenameRegion should exist");
+  assert.match(
+    rerenderMatch[0],
+    /patchSessionListOnly\(\{\s*force:\s*true\s*\}\)/,
+    "rerenderRenameRegion must call patchSessionListOnly({ force: true })"
+  );
+
+  for (const action of [
+    "toggle-session-menu",
+    "close-session-menu",
+    "toggle-session-menu-copy",
+    "session-menu-rename",
+    "session-menu-pin",
+    "session-menu-stop",
+    "session-menu-copy",
+    "session-menu-archive",
+    "toggle-archived-view",
+  ]) {
+    assert.ok(appSrc.includes(action), `app.js should wire action ${action}`);
+  }
+  assert.match(appSrc, /data-pin-scope="global"/);
+  assert.match(appSrc, /data-pin-scope="project"/);
+  assert.match(appSrc, /data-pin-scope="none"/);
+  assert.match(appSrc, /buildRemoteChatRoutePath\(/);
+  assert.match(appSrc, /buildOpenInAppDeepLink\(/);
+  assert.match(appSrc, /data-copy-kind="deeplink"/);
+  assert.match(apiSrc, /\/api\/ui\/sessions\/pin/);
+  assert.match(apiSrc, /\/api\/ui\/sessions\/archive/);
+
+  // Boot snapshot preserves dual-scope pin & archive metadata across cold launches
+  const mem = new Map();
+  const storage = {
+    get length() { return mem.size; },
+    key: (i) => Array.from(mem.keys())[i] ?? null,
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+    removeItem: (k) => mem.delete(k),
+  };
+  writeBootSnapshotSync(
+    storage,
+    { deviceId: "dev-pin-test", origin: "https://example.test" },
+    {
+      sessions: [
+        { id: "codex:g1", engine: "codex", title: "Global", pinned: true, pinScope: "global", pinnedAt: 1700000001000 },
+        { id: "codex:p1", engine: "codex", title: "Project", pinned: true, pinScope: "project", pinnedAt: 1700000002000 },
+      ],
+    }
+  );
+  const snap = readBootSnapshotSync(storage, { deviceId: "dev-pin-test", origin: "https://example.test" });
+  assert.equal(snap?.sessions?.[0]?.pinned, true);
+  assert.equal(snap?.sessions?.[0]?.pinScope, "global");
+  assert.equal(snap?.sessions?.[1]?.pinned, true);
+  assert.equal(snap?.sessions?.[1]?.pinScope, "project");
+
+  for (const locale of ["zh", "en", "ja"]) {
+    const s = getUiCopy(locale).session;
+    for (const key of [
+      "moreActions",
+      "pin",
+      "unpin",
+      "pinGlobal",
+      "unpinGlobal",
+      "switchToGlobalPin",
+      "pinProject",
+      "unpinProject",
+      "switchToProjectPin",
+      "pinnedToast",
+      "pinnedGlobalToast",
+      "pinnedProjectToast",
+      "unpinnedToast",
+      "pinFailed",
+      "pinnedSection",
+      "pinnedGlobalBadge",
+      "pinnedProjectBadge",
+      "menuCancel",
+      "copyMenu",
+      "copySessionId",
+      "copyWebLink",
+      "copyDeepLink",
+      "archive",
+      "unarchive",
+      "archivedToggle",
+      "archivedHeader",
+      "archivedBack",
+      "archivedEmpty",
+    ]) {
+      assert.equal(typeof s[key], "string", `${locale}.session.${key} should be defined`);
+      assert.ok(s[key].length > 0, `${locale}.session.${key} should be non-empty`);
+    }
+  }
+});
+
+test("step/process/code toggles and fetchStepDetail patch timeline in-place with preserveScroll to prevent full-screen flicker", async () => {
+  const appSrc = await readFile(path.join(root, "src/ui/public/app.js"), "utf8");
+  const fetchBlock = appSrc.match(/async function fetchStepDetail[\s\S]*?\n\}/);
+  assert.ok(fetchBlock, "fetchStepDetail should exist");
+  assert.doesNotMatch(fetchBlock[0], /forceTimeline:\s*true/, "fetchStepDetail must not wipe timelineEl.innerHTML");
+  assert.match(fetchBlock[0], /preserveScroll:\s*true/);
+
+  for (const act of ["toggle-process", "toggle-step", "toggle-code-fold"]) {
+    const re = new RegExp(`if \\(action === "${act}"\\) \\{[\\s\\S]*?\\n  \\}`);
+    const m = appSrc.match(re);
+    assert.ok(m, `action handler ${act} should exist`);
+    assert.doesNotMatch(m[0], /forceTimeline:\s*true/, `${act} must not wipe timelineEl.innerHTML`);
+    assert.match(m[0], /preserveScroll:\s*true/, `${act} must preserve scroll in-place`);
+  }
+});
+
 test("macOS 3-menu native application menu supports zh/en/ja copy, connection state, and non-darwin null guard", async () => {
   const { buildMacAppMenuKey, buildMacAppMenuTemplate } = await import("../../desktop/mac-menu.cjs");
   const { getUiCopy } = await import("../../src/ui/copy.js");
@@ -2686,7 +3029,8 @@ test("Desktop dual-row tunnel shelf full-page pagination, compound CF domain row
   assert.match(appSrc, /Math\.floor\(tIdx \/ TUNNEL_SHELF_VISIBLE\)/);
   assert.match(appSrc, /Math\.floor\(fIdx \/ TUNNEL_SHELF_VISIBLE\)/);
   assert.match(appSrc, /Math\.ceil\(shelfItems\.length \/ TUNNEL_SHELF_VISIBLE\)/);
-  assert.match(appSrc, /canPage\s*\?\s*"grid grid-cols-\[repeat\(3,minmax\(0,1fr\)\)_32px\]"\s*:\s*"grid grid-cols-3"/s);
+  assert.match(appSrc, /showPagerRail\s*\?\s*"grid grid-cols-\[repeat\(3,minmax\(0,1fr\)\)_32px\]"\s*:\s*"grid grid-cols-3"/s);
+  assert.match(appSrc, /disabled=\{!canPage\}[\s\S]*?cursor-not-allowed/);
   assert.match(appSrc, /data-shelf-empty=\{shelf\.key\}/);
 
   const cfRowMatch = appSrc.match(/data-cf-prefix-row="true"[\s\S]*?data-cf-switch-btn="true"/);
@@ -2711,7 +3055,7 @@ test("Desktop dual-row tunnel shelf full-page pagination, compound CF domain row
   assert.match(mainSrc, /this\.runtime\.on\("tunnel-conflict-downgrade"[\s\S]*?this\.sendInAppToast\(/);
 });
 
-test("Desktop Playwright trilingual (zh/en/ja) tunnel shelf pagination, zero fake arrow, and untruncated CF domain", async (t) => {
+test("Desktop Playwright trilingual (zh/en/ja) tunnel shelf pagination, aligned disabled pager rail, and untruncated CF domain", async (t) => {
   const distDir = path.join(root, "desktop", "renderer-dist");
   if (!existsSync(path.join(distDir, "index.html"))) {
     t.skip("desktop/renderer-dist is not built");
@@ -2911,10 +3255,20 @@ with sync_playwright() as p:
         assert abs(cf_info["swW"] - 32) <= 1 and abs(cf_info["swH"] - 32) <= 1, f"{lang_code}: Switch btn not 32x32: {cf_info}"
         assert "mcp-4060-29bh.localmcp.net" in (cf_info["boxTitle"] or ""), f"{lang_code}: Missing full title: {cf_info}"
 
-        # 2. Open dual-row tunnel shelf popover
+        # 2. Open dual-row tunnel shelf popover and wait for Radix zoom-in-95 enter animation to settle
         page.click('[data-tunnel-provider-trigger="true"]')
         page.wait_for_selector('[data-tunnel-shelf="temp"]', timeout=5000)
-        page.wait_for_timeout(180)
+        try:
+            page.wait_for_function("""() => {
+                const tempShelf = document.querySelector('[data-tunnel-shelf="temp"]');
+                const pop = tempShelf && (tempShelf.closest('[role="dialog"]') || tempShelf.parentElement);
+                if (!pop) return false;
+                const tr = getComputedStyle(pop).transform;
+                const w = pop.getBoundingClientRect().width;
+                return (tr === 'none' || Math.abs(w - 544) <= 1);
+            }""", timeout=2000)
+        except Exception:
+            page.wait_for_timeout(200)
 
         p1 = page.evaluate("""() => {
             const tempShelf = document.querySelector('[data-tunnel-shelf="temp"]');
@@ -2929,8 +3283,13 @@ with sync_playwright() as p:
                     clippedTexts.push(el.textContent.trim());
                 }
             }
+            const tempRects = Array.from(tempShelf.querySelectorAll('[data-shelf-card]')).map(el => el.getBoundingClientRect());
             const fixedRects = Array.from(fixedShelf.querySelectorAll('[data-shelf-card]')).map(el => el.getBoundingClientRect());
-            const fixedGridFill = fixedRects.length === 3 ? (fixedRects[2].right - fixedRects[0].left) : 0;
+            const fixedPager = document.querySelector('[data-shelf-pager="fixed"]');
+            const fixedPagerRect = fixedPager ? fixedPager.getBoundingClientRect() : null;
+            const colAligned = tempRects.length === 3 && fixedRects.length === 3 && tempRects.every((r, i) => (
+                Math.abs(r.left - fixedRects[i].left) <= 1 && Math.abs(r.right - fixedRects[i].right) <= 1
+            ));
             return {
                 popW: popRect.width,
                 tempPageText: document.querySelector('[data-shelf-page-indicator="temp"]')?.textContent?.trim(),
@@ -2938,7 +3297,10 @@ with sync_playwright() as p:
                 tempEmpty: tempShelf.querySelectorAll('[data-shelf-empty]').length,
                 fixedCards,
                 fixedPagerCount: document.querySelectorAll('[data-shelf-pager="fixed"]').length,
-                fixedGridFill,
+                fixedPagerDisabled: Boolean(fixedPager?.disabled),
+                fixedPagerCursor: fixedPager ? getComputedStyle(fixedPager).cursor : "",
+                fixedPagerW: fixedPagerRect ? fixedPagerRect.width : 0,
+                colAligned,
                 clippedTexts,
             };
         }""")
@@ -2947,8 +3309,10 @@ with sync_playwright() as p:
         assert p1["tempCards"] == ["auto", "cloudflare_quick", "tunnl_gg"], f"{lang_code}: Temp page 1 cards mismatch: {p1}"
         assert p1["tempEmpty"] == 0, f"{lang_code}: Page 1 should have 0 empty slots: {p1}"
         assert p1["fixedCards"] == ["cloudflare_auth", "tailscale_funnel", "frp_custom"], f"{lang_code}: Fixed cards mismatch: {p1}"
-        assert p1["fixedPagerCount"] == 0, f"{lang_code}: Fixed row must NOT render fake pager arrow: {p1}"
-        assert p1["fixedGridFill"] >= 538, f"{lang_code}: Fixed 3 cards should fill full 544px row: {p1}"
+        assert p1["fixedPagerCount"] == 1 and p1["fixedPagerDisabled"], f"{lang_code}: Fixed row must render disabled pager rail for column alignment: {p1}"
+        assert p1["fixedPagerCursor"] == "not-allowed", f"{lang_code}: Fixed pager cursor should be not-allowed: {p1}"
+        assert abs(p1["fixedPagerW"] - 32) <= 1, f"{lang_code}: Fixed pager width != 32px: {p1}"
+        assert p1["colAligned"], f"{lang_code}: Temp and fixed 3-card columns must align: {p1}"
         assert len(p1["clippedTexts"]) == 0, f"{lang_code}: Truncated card text in 3-col shelf: {p1['clippedTexts']}"
 
         # 3. Click page next -> page 2/2 shows ONLY localhost_run + 2 empty grid slots (no repeated cards!)
@@ -3042,4 +3406,1011 @@ with sync_playwright() as p:
     return;
   }
   assert.match(pyOut.stdout, /DESKTOP_SHELF_3LOCALE_OK/);
+});
+
+test("Desktop UI zero-layout-shift gate across nav rail, 01 Connect modes, shelf pagination, 06 Skills scopes, 08 Logs toolbar, and modals", async (t) => {
+  const distDir = path.join(root, "desktop", "renderer-dist");
+  if (!existsSync(path.join(distDir, "index.html"))) {
+    t.skip("desktop/renderer-dist is not built");
+    return;
+  }
+  const candidates = process.platform === "win32" ? ["python", "py"] : ["python3", "python"];
+  let pyBin = "";
+  for (const bin of candidates) {
+    const args = bin === "py" ? ["-3", "-c", "import playwright; print('ok')"] : ["-c", "import playwright; print('ok')"];
+    const probe = spawnSync(bin, args, { encoding: "utf8", windowsHide: true, timeout: 15000 });
+    if (probe.status === 0 && String(probe.stdout || "").includes("ok")) {
+      pyBin = bin;
+      break;
+    }
+  }
+  if (!pyBin) {
+    t.skip("Python playwright package is unavailable in this environment");
+    return;
+  }
+
+  const mimeMap = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".woff2": "font/woff2",
+    ".webp": "image/webp",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+  };
+  const srv = createHttpServer(async (req, res) => {
+    try {
+      const u = new URL(req.url || "/", "http://127.0.0.1");
+      if (u.pathname === "/favicon.ico") {
+        res.writeHead(204).end();
+        return;
+      }
+      const rel = u.pathname === "/" ? "index.html" : u.pathname.replace(/^\/+/, "");
+      const full = path.resolve(distDir, rel);
+      if (!full.startsWith(distDir) || !existsSync(full)) {
+        res.writeHead(404).end("Not Found");
+        return;
+      }
+      const ext = path.extname(full).toLowerCase();
+      res.writeHead(200, { "content-type": mimeMap[ext] || "application/octet-stream" });
+      res.end(await readFile(full));
+    } catch (err) {
+      res.writeHead(500).end(String(err?.message || err));
+    }
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  t.after(async () => {
+    srv.closeAllConnections?.();
+    await new Promise((r) => srv.close(r));
+  });
+  const baseUrl = `http://127.0.0.1:${srv.address().port}/`;
+
+  const pyScript = `
+import sys
+from playwright.sync_api import sync_playwright
+
+base_url = sys.argv[1]
+
+def assert_box_same(a, b, label, keys=("width", "height", "x", "y"), tol=1.0):
+    assert a is not None and b is not None, f"{label}: missing bounding box a={a}, b={b}"
+    for k in keys:
+        diff = abs(float(a[k]) - float(b[k]))
+        assert diff <= tol, f"{label}: {k} shifted {a[k]:.2f} -> {b[k]:.2f} (diff={diff:.2f} > {tol})"
+
+with sync_playwright() as p:
+    browser = None
+    for ch in ("msedge", "chrome", None):
+        try:
+            browser = p.chromium.launch(channel=ch, headless=True) if ch else p.chromium.launch(headless=True)
+            break
+        except Exception:
+            continue
+    if browser is None:
+        print("NO_BROWSER")
+        sys.exit(0)
+
+    ctx = browser.new_context(viewport={"width": 1060, "height": 740})
+    init_js = """
+    (() => {
+        const listeners = new Set();
+        const toastListeners = new Set();
+        const peerListeners = new Set();
+        let mockState = {
+            phase: "standby",
+            appVersion: "0.2.10",
+            systemLocale: "zh-CN",
+            platform: "win32",
+            arch: "x64",
+            isPackaged: true,
+            onboardingDismissed: true,
+            tunnelConflict: null,
+            hasConnectorUrl: true,
+            connectorUrl: "https://layout-stable.trycloudflare.com/remote/chat",
+            uiKey: "layout-test-secret",
+            activeProvider: "cloudflare_quick",
+            effectiveLocalMode: false,
+            permissions: {
+                ALLOW_READ: true,
+                ALLOW_WRITES: false,
+                ALLOW_SHELL: false,
+                ALLOW_SCREENSHOT: false,
+                ALLOW_GUI: false,
+                ALLOW_APPLESCRIPT: false,
+                ALLOW_OPEN: true,
+                ALLOW_AGENTS: true,
+            },
+            allowedRoots: ["C:/repo"],
+            detectedDrives: ["C:/"],
+            updateState: "idle",
+            updateInfo: {
+                checking: false,
+                hasUpdate: false,
+                latestVersion: "0.2.10",
+            },
+            settings: {
+                language: "zh",
+                theme: "dark",
+                deviceName: "DEV-HOST",
+                deviceId: "win_bench01",
+                connectionMode: "tunnel",
+                tunnelProvider: "auto",
+                rotateKeyEachSession: false,
+                onboardingDismissed: true,
+                copySecurityAcked: true,
+                allowPublicShare: true,
+                allowReads: true,
+                updatePolicy: "auto_hot_notify_restart",
+                cfAuthAuthorized: false,
+                cfAuthZoneName: "example.com",
+                defaultCfAuthPrefix: "mcp-device",
+                allowWrites: false,
+                allowShell: false,
+                allowGui: false,
+                allowAgents: true,
+                allowedRoots: ["C:/repo"],
+                skillsDirectories: [],
+                skillExposure: { enabled: true, mode: "all" },
+            },
+            tsFunnelStatus: { installed: true, ready: true, loggedIn: true },
+            tailscaleStatus: { installed: true, ready: true, loggedIn: true },
+        };
+        let mockPeersState = {
+            ok: true,
+            self: {
+                deviceId: "win_office",
+                displayName: "Office-Win",
+                platform: "win32",
+                isTemporaryTunnel: true,
+                tunnelKind: "temporary",
+                endpoints: { lanAddresses: ["192.168.18.6:24892"] },
+            },
+            isTemporaryTunnel: true,
+            tunnelKind: "temporary",
+            peers: [
+                {
+                    deviceId: "mac_1",
+                    alias: "Home-Mac",
+                    platform: "darwin",
+                    arch: "arm64",
+                    osLabel: "macOS (arm64)",
+                    version: "0.2.10",
+                    permission: "full",
+                    online: true,
+                    status: "online",
+                    transportMode: "direct",
+                    tier: "lan",
+                    directLan: true,
+                    rttMs: 12,
+                    jitterMs: 2,
+                    lossPct: 0,
+                    uptimeSec: 3600,
+                },
+                {
+                    deviceId: "lin_2",
+                    alias: "Lab-Linux",
+                    platform: "linux",
+                    arch: "x64",
+                    osLabel: "Linux (x64)",
+                    version: "0.2.10",
+                    permission: "readonly",
+                    online: true,
+                    status: "online",
+                    transportMode: "relay",
+                    tier: "relay",
+                    rttMs: 44,
+                    jitterMs: 5,
+                    lossPct: 0,
+                    uptimeSec: 1200,
+                },
+            ],
+            discovery: { active: false, nearby: [], pendingRequests: [] },
+        };
+        const mockSkills = [
+            { name: "alpha-skill", scope: "codex", path: "C:/repo/.codex/skills/alpha-skill/SKILL.md", enabled: true },
+            { name: "gamma-skill", scope: "codex", path: "C:/repo/.codex/skills/gamma-skill/SKILL.md", enabled: true },
+            { name: "beta-skill", scope: "claude", path: "C:/repo/.claude/skills/beta-skill/SKILL.md", enabled: true },
+        ];
+        const mockLibrary = {
+            ok: true,
+            activeDirectory: { id: "codex", label: "Codex", path: "C:/repo/.codex/skills" },
+            directories: [
+                { id: "codex", label: "Codex", path: "C:/repo/.codex/skills", skills: mockSkills.slice(0, 2) },
+                { id: "claude", label: "Claude", path: "C:/repo/.claude/skills", skills: mockSkills.slice(2) },
+            ],
+            catalogRows: [
+                { id: "codex", engine: "codex", label: "Codex", status: "primary", isPrimary: true, installedProgram: true, running: true, skillCount: 2, dirSkills: mockSkills.slice(0, 2) },
+                { id: "claude", engine: "claude", label: "Claude", status: "ready", isPrimary: false, installedProgram: true, running: false, skillCount: 1, dirSkills: mockSkills.slice(2) },
+            ],
+            skills: mockSkills,
+            skillPacks: [],
+        };
+        let mockPolicy = { policyMd: "# Policy - Always lock outer bounds", defaultRestrictedSandbox: false };
+        window.__setMockState = (patch) => {
+            const p = patch || {};
+            mockState = {
+                ...mockState,
+                ...p,
+                settings: { ...mockState.settings, ...(p.settings || {}) },
+                updateInfo: { ...mockState.updateInfo, ...(p.updateInfo || {}) },
+            };
+            for (const cb of listeners) cb(JSON.parse(JSON.stringify(mockState)));
+        };
+        window.mcpDesktop = {
+            platform: "win32",
+            arch: "x64",
+            invoke: async (action, payload = {}) => {
+                if (action === "getState") return JSON.parse(JSON.stringify(mockState));
+                if (action === "updateSetting" || action === "updateDesktopSettings") {
+                    window.__setMockState({ settings: payload || {} });
+                    return JSON.parse(JSON.stringify(mockState));
+                }
+                if (action === "getGuide") return { content: "# Guide - 1. Stay aligned", preview: { instructions: "Stay aligned", length: 12 } };
+                if (action === "discoverLocalTools") return JSON.parse(JSON.stringify(mockLibrary));
+                if (action === "getAgentQuotas") return { ok: true, engines: [{ engine: "codex", displayName: "Codex", status: "ok", tiers: [{ label: "5h", remainingPct: 82, resetAt: Date.now() + 3600000 }] }] };
+                if (action === "getPeersState") return JSON.parse(JSON.stringify(mockPeersState));
+                if (action === "pingPeer") return { ok: true, rttMs: 11 };
+                if (action === "leasePeerDiscovery") return { ok: true, discovery: mockPeersState.discovery };
+                if (action === "stopPeerDiscovery") return { ok: true };
+                if (action === "listPendingQuestions") {
+                    return {
+                        ok: true,
+                        questions: [
+                            { id: "q-layout-1", roomId: "room-1", agentName: "Codex", prompt: "Verify option zero-shift", options: ["Alpha", "Beta"], selectedOptions: [], status: "pending", createdAt: Date.now() },
+                        ],
+                    };
+                }
+                if (action === "listBotTemplates") {
+                    return { ok: true, templates: [{ id: "tpl-1", name: "Reviewer", engine: "codex", role: "reviewer" }] };
+                }
+                if (action === "getGlobalPolicy") return { ok: true, policy: mockPolicy };
+                if (action === "saveGlobalPolicy") {
+                    mockPolicy = { ...mockPolicy, ...(payload || {}) };
+                    return { ok: true, policy: mockPolicy };
+                }
+                if (action === "getLogs") {
+                    return { records: [{ id: "l1", ts: Date.now(), source: payload?.source || "audit", message: "ok" }], totalCount: 1, truncated: false };
+                }
+                if (action === "getPublicShareStats") return { ok: true, activeCount: 0, shares: [] };
+                if (action === "getTailscaleFunnelStatus") return mockState.tsFunnelStatus;
+                if (action === "checkUpdates") return mockState.updateInfo;
+                return { ok: true };
+            },
+            getTailscaleFunnelStatus: async () => mockState.tsFunnelStatus,
+            onState: (cb) => { listeners.add(cb); return () => listeners.delete(cb); },
+            onToast: (cb) => { toastListeners.add(cb); return () => toastListeners.delete(cb); },
+            onPeerEvent: (cb) => { peerListeners.add(cb); return () => peerListeners.delete(cb); },
+            onAuditEvent: () => () => {},
+            onLogLine: () => () => {},
+            onUsage: () => () => {},
+            onWindowActivity: () => () => {},
+        };
+    })();
+    """
+    ctx.add_init_script(init_js)
+    page = ctx.new_page()
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+
+    page.goto(base_url, wait_until="networkidle")
+    try:
+        page.wait_for_selector(".hg-connect-panel", timeout=10000)
+    except Exception as exc:
+        body_txt = page.evaluate("() => document.body.innerText.slice(0, 500)")
+        raise AssertionError(f".hg-connect-panel missing; errors={errors}; body={body_txt!r}") from exc
+
+    # 1. Left Nav Rail: collapsible Advanced group + zero button/aside jump across all tabs and update-dot state change
+    adv_toggle = page.locator('aside button[data-action="toggle-advanced-nav"]')
+    assert adv_toggle.count() == 1, "Expected collapsible Advanced nav toggle in aside"
+    assert adv_toggle.get_attribute("aria-expanded") == "false", "Advanced nav group should default to collapsed"
+    collapsed_count = page.locator("aside button").count()
+    assert collapsed_count == 5, f"Expected 5 nav rail buttons when collapsed, got {collapsed_count}"
+    adv_toggle.click()
+    page.wait_for_timeout(60)
+    assert adv_toggle.get_attribute("aria-expanded") == "true", "Advanced nav group should expand on click"
+
+    nav_snap0 = page.evaluate("""() => {
+        const aside = document.querySelector('aside');
+        const btns = Array.from(aside.querySelectorAll('button')).map((b) => b.getBoundingClientRect());
+        return { aside: aside.getBoundingClientRect(), btns };
+    }""")
+    nav_count = len(nav_snap0["btns"])
+    assert nav_count >= 11, f"Expected >=11 nav rail buttons when expanded, got {nav_count}"
+    for idx in list(range(2, nav_count)) + [0]:
+        page.locator("aside button").nth(idx).click()
+        page.wait_for_timeout(40)
+        nav_cur = page.evaluate("""() => {
+            const aside = document.querySelector('aside');
+            const btns = Array.from(aside.querySelectorAll('button')).map((b) => b.getBoundingClientRect());
+            return { aside: aside.getBoundingClientRect(), btns };
+        }""")
+        assert_box_same(nav_snap0["aside"], nav_cur["aside"], f"desktop-nav-aside-tab-{idx}", ("width", "height"))
+        for b_idx in range(nav_count):
+            assert_box_same(nav_snap0["btns"][b_idx], nav_cur["btns"][b_idx], f"desktop-nav-btn-{b_idx}-when-tab-{idx}")
+
+    about_before = page.locator("aside button").nth(nav_count - 1).bounding_box()
+    page.evaluate("() => window.__setMockState({ updateInfo: { hasUpdate: true, latestVersion: '9.9.9' } })")
+    page.wait_for_timeout(40)
+    about_after = page.locator("aside button").nth(nav_count - 1).bounding_box()
+    assert_box_same(about_before, about_after, "desktop-nav-about-update-dot")
+    page.evaluate("() => window.__setMockState({ updateInfo: { hasUpdate: false, latestVersion: '0.2.10' } })")
+    page.wait_for_timeout(30)
+
+    # 2. 01 Connect panel: outer box & dirs/guide bottom anchors stay steady across tunnel/local/rotateKey/connected
+    def snap_connect():
+        return page.evaluate("""() => {
+            const panel = document.querySelector('.hg-connect-panel');
+            const body = panel?.querySelector('.hg-connect-body');
+            const btns = body ? Array.from(body.querySelectorAll('button')) : [];
+            const dirsBtn = btns[btns.length - 2] || null;
+            const guideBtn = btns[btns.length - 1] || null;
+            return {
+                panel: panel ? panel.getBoundingClientRect() : null,
+                dirs: dirsBtn ? dirsBtn.getBoundingClientRect() : null,
+                guide: guideBtn ? guideBtn.getBoundingClientRect() : null,
+            };
+        }""")
+
+    conn_base = snap_connect()
+    assert conn_base["panel"] and conn_base["dirs"] and conn_base["guide"], f"Missing connect elements: {conn_base}"
+
+    # 2a. Tunnel shelf pagination (1/2 <-> 2/2) zero popover jump
+    page.click('[data-tunnel-provider-trigger="true"]')
+    page.wait_for_selector('[data-shelf-pager]', timeout=3000)
+    page.wait_for_timeout(200)
+    pop_box_0 = page.evaluate("""() => document.querySelector('[data-radix-popper-content-wrapper] [role="dialog"], [role="dialog"]')?.getBoundingClientRect() || null""")
+    page.locator('[data-shelf-pager]').first.click()
+    page.wait_for_timeout(50)
+    pop_box_1 = page.evaluate("""() => document.querySelector('[data-radix-popper-content-wrapper] [role="dialog"], [role="dialog"]')?.getBoundingClientRect() || null""")
+    assert_box_same(pop_box_0, pop_box_1, "desktop-tunnel-shelf-pagination", ("width", "height"))
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(40)
+
+    # 2b. Mode & option switches on 01 Connect
+    for label, patch in (
+        ("rotateKey=true", {"settings": {"rotateKeyEachSession": True}}),
+        ("local-mode", {"effectiveLocalMode": True, "settings": {"connectionMode": "local"}}),
+        ("cf-auth-authorized", {"effectiveLocalMode": False, "settings": {"connectionMode": "tunnel", "tunnelProvider": "cloudflare_auth", "cfAuthAuthorized": True, "rotateKeyEachSession": False}}),
+        ("connected-phase", {"phase": "connected", "effectiveLocalMode": False, "settings": {"connectionMode": "tunnel", "tunnelProvider": "cloudflare_quick"}}),
+        ("restore-standby", {"phase": "standby", "effectiveLocalMode": False, "settings": {"connectionMode": "tunnel", "tunnelProvider": "auto", "cfAuthAuthorized": False}}),
+    ):
+        page.evaluate("(p) => window.__setMockState(p)", patch)
+        page.wait_for_timeout(50)
+        cur = snap_connect()
+        assert_box_same(conn_base["panel"], cur["panel"], f"desktop-connect-panel-{label}")
+        assert_box_same(conn_base["dirs"], cur["dirs"], f"desktop-connect-dirs-anchor-{label}", ("y", "height"))
+        assert_box_same(conn_base["guide"], cur["guide"], f"desktop-connect-guide-anchor-{label}", ("y", "height"))
+
+    # 3. 06 Skills scope pills zero shift
+    page.locator('aside button:has-text("06")').first.click()
+    page.wait_for_selector("section button.font-mono", timeout=5000)
+    page.wait_for_timeout(180)
+    scope_rects_0 = page.evaluate("""() => Array.from(document.querySelectorAll('section button.font-mono')).map(b => b.getBoundingClientRect())""")
+    assert len(scope_rects_0) >= 2, f"Expected >=2 skill scope tabs, got {len(scope_rects_0)}"
+    for s_idx in range(len(scope_rects_0)):
+        page.locator("section button.font-mono").nth(s_idx).click()
+        page.wait_for_timeout(40)
+        scope_rects_cur = page.evaluate("""() => Array.from(document.querySelectorAll('section button.font-mono')).map(b => b.getBoundingClientRect())""")
+        for k in range(len(scope_rects_0)):
+            assert_box_same(scope_rects_0[k], scope_rects_cur[k], f"desktop-skills-scope-tab-{k}-on-{s_idx}")
+
+    # 4. 08 Logs source switcher: search input X/Y/W/H locked via reserved agentsOnly slot
+    page.locator('aside button:has-text("08")').first.click()
+    page.wait_for_selector('section input[type="search"]', timeout=5000)
+    page.wait_for_timeout(180)
+    search_0 = page.locator('section input[type="search"]').bounding_box()
+    log_tab_count = page.evaluate("""() => document.querySelectorAll('section .inline-flex button').length""")
+    for l_idx in range(min(3, log_tab_count)):
+        page.locator("section .inline-flex button").nth(l_idx).click()
+        page.wait_for_timeout(40)
+        search_cur = page.locator('section input[type="search"]').bounding_box()
+        assert_box_same(search_0, search_cur, f"desktop-logs-search-on-source-{l_idx}")
+
+    # 5. Settings section card widths stay stable when scrolling or toggling
+    page.locator("aside button").nth(nav_count - 2).click()
+    page.wait_for_selector('[data-settings-sec="cloudflare"]', timeout=5000)
+    page.wait_for_timeout(180)
+    cf_box_0 = page.locator('[data-settings-sec="cloudflare"]').bounding_box()
+    page.evaluate("() => window.__setMockState({ settings: { cfAuthAuthorized: true } })")
+    page.wait_for_timeout(40)
+    cf_box_1 = page.locator('[data-settings-sec="cloudflare"]').bounding_box()
+    assert_box_same(cf_box_0, cf_box_1, "desktop-settings-cf-width-on-auth", ("width", "x"))
+
+    # Return to 01 Connect
+    page.locator("aside button").nth(0).click()
+    page.wait_for_selector(".hg-connect-panel", timeout=5000)
+
+    # 6. QuickGuideModal: modal outer box, stage aspect ratio box, and footer Next/Done button stay locked
+    page.click('[data-quick-guide-trigger="true"]')
+    page.wait_for_selector('.hg-modal-card .hg-accent-btn', timeout=5000)
+    page.wait_for_function("""() => {
+        const card = document.querySelector('.hg-modal-card');
+        if (!card) return false;
+        const anims = typeof card.getAnimations === 'function' ? card.getAnimations({ subtree: true }) : [];
+        return anims.every(a => a.playState !== 'running');
+    }""", timeout=5000)
+    page.wait_for_timeout(80)
+    qg_0 = page.evaluate("""() => {
+        const card = document.querySelector('.hg-modal-card');
+        const nextBtn = card?.querySelector('.hg-accent-btn');
+        const r = nextBtn ? nextBtn.getBoundingClientRect() : null;
+        return {
+            card: card ? card.getBoundingClientRect() : null,
+            nextBtn: r ? { x: r.x, y: r.y, width: r.width, height: r.height, right: r.x + r.width } : null,
+        };
+    }""")
+    for step_idx in (1, 2):
+        page.locator('.hg-modal-card .hg-accent-btn').click()
+        page.wait_for_timeout(50)
+        qg_cur = page.evaluate("""() => {
+            const card = document.querySelector('.hg-modal-card');
+            const nextBtn = card?.querySelector('.hg-accent-btn');
+            const r = nextBtn ? nextBtn.getBoundingClientRect() : null;
+            return {
+                card: card ? card.getBoundingClientRect() : null,
+                nextBtn: r ? { x: r.x, y: r.y, width: r.width, height: r.height, right: r.x + r.width } : null,
+            };
+        }""")
+        assert_box_same(qg_0["card"], qg_cur["card"], f"desktop-quickguide-modal-step-{step_idx}")
+        assert_box_same(qg_0["nextBtn"], qg_cur["nextBtn"], f"desktop-quickguide-next-btn-step-{step_idx}", ("width", "height", "right"))
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(50)
+
+    # 7. GroupMeshModal: tabs & option selection zero jump
+    page.click('[data-group-mesh-trigger="true"]')
+    page.wait_for_selector('[data-group-mesh-modal="true"]', timeout=5000)
+    page.wait_for_timeout(80)
+    gm_0 = page.evaluate("""() => {
+        const dlg = document.querySelector('[data-group-mesh-modal="true"]');
+        const tabs = Array.from(dlg.querySelectorAll('[data-group-mesh-tab]')).map(b => b.getBoundingClientRect());
+        return { dlg: dlg.getBoundingClientRect(), tabs };
+    }""")
+    for tab_id in ("templates", "policy", "ask"):
+        page.click(f'[data-group-mesh-tab="{tab_id}"]')
+        page.wait_for_timeout(40)
+        gm_cur = page.evaluate("""() => {
+            const dlg = document.querySelector('[data-group-mesh-modal="true"]');
+            const tabs = Array.from(dlg.querySelectorAll('[data-group-mesh-tab]')).map(b => b.getBoundingClientRect());
+            return { dlg: dlg.getBoundingClientRect(), tabs };
+        }""")
+        assert_box_same(gm_0["dlg"], gm_cur["dlg"], f"desktop-groupmesh-modal-{tab_id}")
+        for t_idx in range(len(gm_0["tabs"])):
+            assert_box_same(gm_0["tabs"][t_idx], gm_cur["tabs"][t_idx], f"desktop-groupmesh-tab-{t_idx}-on-{tab_id}")
+
+    # Select an ask option and verify option button geometry + card width unchanged
+    opt_btn = page.locator('[data-group-mesh-modal="true"] button:has-text("Alpha")')
+    if opt_btn.count() > 0:
+        opt_0 = opt_btn.first.bounding_box()
+        opt_btn.first.click()
+        page.wait_for_timeout(30)
+        opt_1 = opt_btn.first.bounding_box()
+        assert_box_same(opt_0, opt_1, "desktop-groupmesh-option-select")
+    page.click('[data-group-mesh-modal="true"] button[aria-label="Close"]')
+    page.wait_for_timeout(40)
+
+    # 8. PeerTelemetryPopover tab switch & PeerManagerModal zero shift
+    page.hover('[data-peer-manager-trigger="true"]')
+    page.wait_for_selector('[data-peer-telemetry-popover="true"]', timeout=5000)
+    pop_tel_0 = page.evaluate("""() => {
+        const pop = document.querySelector('[data-peer-telemetry-popover="true"]');
+        const tabs = Array.from(pop.querySelectorAll('[data-peer-telemetry-tab]')).map(b => b.getBoundingClientRect());
+        return { pop: pop.getBoundingClientRect(), tabs };
+    }""")
+    if len(pop_tel_0["tabs"]) >= 2:
+        page.locator('[data-peer-telemetry-tab]').nth(1).click()
+        page.wait_for_timeout(40)
+        pop_tel_1 = page.evaluate("""() => {
+            const pop = document.querySelector('[data-peer-telemetry-popover="true"]');
+            const tabs = Array.from(pop.querySelectorAll('[data-peer-telemetry-tab]')).map(b => b.getBoundingClientRect());
+            return { pop: pop.getBoundingClientRect(), tabs };
+        }""")
+        assert_box_same(pop_tel_0["pop"], pop_tel_1["pop"], "desktop-peer-telemetry-popover", ("width",))
+        for p_idx in range(len(pop_tel_0["tabs"])):
+            assert_box_same(pop_tel_0["tabs"][p_idx], pop_tel_1["tabs"][p_idx], f"desktop-peer-telemetry-tab-{p_idx}")
+
+    page.click('[data-peer-manager-trigger="true"]')
+    page.wait_for_selector('[data-peer-manager-dialog="true"]', timeout=5000)
+    page.wait_for_timeout(200)
+    pm_0 = page.locator('[data-peer-manager-dialog="true"]').bounding_box()
+    assert pm_0 and pm_0["height"] >= 450, f"PeerManagerModal must lock outer height, got {pm_0}"
+    perm_btns = page.locator('[data-peer-manager-dialog="true"] button[aria-pressed]')
+    if perm_btns.count() > 0:
+        perm_btns.first.click()
+        page.wait_for_timeout(40)
+        pm_1 = page.locator('[data-peer-manager-dialog="true"]').bounding_box()
+        assert_box_same(pm_0, pm_1, "desktop-peer-manager-toggle-perm")
+    page.keyboard.press("Escape")
+
+    assert len(errors) == 0, f"Desktop layout stability console/page errors: {errors}"
+    browser.close()
+    print("DESKTOP_ZERO_LAYOUT_SHIFT_OK")
+`;
+
+  const pyRes = await new Promise((resolve) => {
+    const args = pyBin === "py" ? ["-3", "-c", pyScript, baseUrl] : ["-c", pyScript, baseUrl];
+    const child = spawn(pyBin, args, { env: { ...process.env, PYTHONIOENCODING: "utf-8" }, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    const out = [];
+    const err = [];
+    const timer = setTimeout(() => { try { child.kill(); } catch {} }, 90000);
+    child.stdout?.on("data", (d) => out.push(d));
+    child.stderr?.on("data", (d) => err.push(d));
+    child.once("close", (code) => {
+      clearTimeout(timer);
+      resolve({ status: Number(code ?? 1), stdout: Buffer.concat(out).toString("utf8"), stderr: Buffer.concat(err).toString("utf8") });
+    });
+  });
+  assert.equal(pyRes.status, 0, `Desktop zero-layout-shift Playwright failed:\nSTDOUT:\n${pyRes.stdout}\nSTDERR:\n${pyRes.stderr}`);
+  if (pyRes.stdout.includes("NO_BROWSER")) {
+    t.skip("No Chromium/Edge/Chrome binary available for Playwright");
+    return;
+  }
+  assert.match(pyRes.stdout, /DESKTOP_ZERO_LAYOUT_SHIFT_OK/);
+});
+
+test("Desktop Remote Workbench modal: LAN IPv4 proxy/WSL filtering & 3-endpoint trilingual labels", async () => {
+  const { createRequire } = await import("node:module");
+  const require = createRequire(import.meta.url);
+  const { pickPreferredLanIpv4 } = require(path.join(root, "desktop", "runtime-manager.cjs"));
+
+  assert.equal(typeof pickPreferredLanIpv4, "function");
+
+  // Clash TUN (198.18.0.1), WSL (vEthernet), Docker, Tailscale (100.64.x.x), VirtualBox (192.168.56.1), APIPA must all be ignored in favor of real Wi-Fi LAN IPv4
+  const mixedIfaces = {
+    Clash: [{ address: "198.18.0.1", family: "IPv4", internal: false }],
+    "vEthernet (WSL (Hyper-V firewall))": [{ address: "172.23.96.1", family: "IPv4", internal: false }],
+    "docker0": [{ address: "172.17.0.1", family: "IPv4", internal: false }],
+    Tailscale: [{ address: "100.64.0.9", family: "IPv4", internal: false }],
+    "VirtualBox Host-Only Network": [{ address: "192.168.56.1", family: "IPv4", internal: false }],
+    "Ethernet 2": [{ address: "169.254.12.34", family: "IPv4", internal: false }],
+    "Wi-Fi": [{ address: "192.168.1.25", family: "IPv4", internal: false }],
+  };
+  assert.deepEqual(pickPreferredLanIpv4(mixedIfaces), { ip: "192.168.1.25", iface: "Wi-Fi" });
+
+  // Subnet preference: 192.168.x.x > 10.x.x.x > 172.16-31.x.x
+  assert.deepEqual(
+    pickPreferredLanIpv4({
+      "en1": [{ address: "172.20.10.2", family: "IPv4", internal: false }],
+      "en0": [{ address: "10.0.0.18", family: "IPv4", internal: false }],
+    }),
+    { ip: "10.0.0.18", iface: "en0" }
+  );
+
+  // Only virtual/proxy interfaces -> null (never expose fake-IP or WSL address)
+  assert.equal(
+    pickPreferredLanIpv4({
+      Mihomo: [{ address: "198.18.0.1", family: "IPv4", internal: false }],
+      "vEthernet (WSL)": [{ address: "172.28.144.1", family: "IPv4", internal: false }],
+      "utun4": [{ address: "100.64.1.2", family: "IPv4", internal: false }],
+      "eth0": [{ address: "192.168.56.101", family: "IPv4", internal: false }],
+    }),
+    null
+  );
+
+  // Trilingual labels in src/ui/copy.js
+  const { getUiCopy } = await import("../../src/ui/copy.js");
+  assert.equal(getUiCopy("zh").remoteModal.endpointPublic, "公网");
+  assert.equal(getUiCopy("zh").remoteModal.endpointLan, "局域网");
+  assert.equal(getUiCopy("zh").remoteModal.endpointLocal, "本机");
+  assert.equal(getUiCopy("en").remoteModal.endpointPublic, "Public");
+  assert.equal(getUiCopy("en").remoteModal.endpointLan, "LAN");
+  assert.equal(getUiCopy("en").remoteModal.endpointLocal, "Local");
+  assert.equal(getUiCopy("ja").remoteModal.endpointPublic, "パブリック");
+  assert.equal(getUiCopy("ja").remoteModal.endpointLan, "LAN");
+  assert.equal(getUiCopy("ja").remoteModal.endpointLocal, "ローカル");
+
+  // Modal renders 3 selectable endpoint rows with inline Copy + ExternalLink buttons and no filler paragraph
+  const appSrc = await readFile(path.join(root, "desktop", "renderer-src", "App.jsx"), "utf8");
+  assert.match(appSrc, /data-workbench-endpoint=\{ep\.key\}/);
+  assert.match(appSrc, /data-workbench-copy=\{ep\.key\}/);
+  assert.match(appSrc, /data-workbench-open=\{ep\.key\}/);
+  assert.doesNotMatch(appSrc, /UI_COPY\.remoteModal\.hintTunnel/);
+});
+
+test("RuntimeManager.getWebUiEndpoints reflects allowLanAccess and keeps backendBindHost in sync", async (t) => {
+  const { createRequire } = await import("node:module");
+  const require = createRequire(import.meta.url);
+  const os = require("node:os");
+  t.mock.method(os, "networkInterfaces", () => ({
+    "Wi-Fi": [{ address: "192.168.1.25", family: "IPv4", internal: false }],
+  }));
+
+  const dataDir = await temporary(t);
+  const manager = new RuntimeManager(root, { dataDir });
+  manager.reloadBackendInPlace = async () => {};
+  manager.phase = "connected";
+  manager.sessionPort = 34567;
+  manager.sessionSecret = "sec-lan-test";
+  manager.publicOrigin = "https://demo.trycloudflare.com";
+
+  // 1. Even before backendBindHost is populated, allowLanAccess=true falls back to getBackendBindHost() ("0.0.0.0")
+  assert.equal(manager.backendBindHost, undefined);
+  const initial = manager.getWebUiEndpoints();
+  assert.equal(initial.lan.available, true);
+  assert.equal(initial.lan.reason, "");
+  assert.equal(initial.lan.url, "http://192.168.1.25:34567/remote/chat#k=sec-lan-test");
+
+  // 2. writeSessionEnvFile records backendBindHost
+  manager.writeSessionEnvFile(manager.sessionPort, manager.sessionSecret);
+  assert.equal(manager.backendBindHost, "0.0.0.0");
+
+  // 3. Disabling allowLanAccess via saveSettings syncs backendBindHost -> 127.0.0.1 and reports loopback_only
+  manager.saveSettings({ allowLanAccess: false });
+  assert.equal(manager.backendBindHost, "127.0.0.1");
+  const loopbackOnly = manager.getWebUiEndpoints();
+  assert.equal(loopbackOnly.lan.available, false);
+  assert.equal(loopbackOnly.lan.reason, "loopback_only");
+  assert.equal(loopbackOnly.lan.url, "");
+
+  // 4. Re-enabling allowLanAccess via saveSettings syncs backendBindHost -> 0.0.0.0 and restores LAN URL
+  manager.saveSettings({ allowLanAccess: true });
+  assert.equal(manager.backendBindHost, "0.0.0.0");
+  const restored = manager.getWebUiEndpoints();
+  assert.equal(restored.lan.available, true);
+  assert.equal(restored.lan.reason, "");
+  assert.equal(restored.lan.url, "http://192.168.1.25:34567/remote/chat#k=sec-lan-test");
+});
+
+test("trilingual modular 64px controls stay unclipped and release notes/summary localize dynamically across zh/en/ja", async () => {
+  const { createRequire } = await import("node:module");
+  const require = createRequire(import.meta.url);
+  const { extractReleaseDigest } = require("../../src/core/update-state.cjs");
+  const { getUiCopy, pickLocalizedSummary, pickLocalizedHighlights } = await import("../../src/ui/copy.js");
+
+  // 1. Modular 64px short control labels stay concise in EN/JA
+  const enDesktop = getUiCopy("en").desktop;
+  const jaDesktop = getUiCopy("ja").desktop;
+  assert.equal(enDesktop.about.policyNotifyOnly, "Notify");
+  assert.equal(enDesktop.about.policyDisabled, "Off");
+  assert.equal(enDesktop.guide.sourceAutoBtn, "Auto");
+  assert.equal(jaDesktop.guide.sourceNoneBtn, "なし");
+
+  const pickerSrc = await readFile(path.join(root, "desktop", "renderer-src", "components", "DeviceIconPicker.jsx"), "utf8");
+  assert.match(pickerSrc, /col-start-7/, "DeviceIconPicker Custom button must stay pinned to the 64px 7th column");
+
+  // 2. Preview manifest with legacy Chinese summary + trilingual notesI18n localizes cleanly in EN & JA
+  const legacyPreviewInfo = {
+    latestVersion: "0.3.0-beta.18",
+    summary: "较 v0.3.0-beta.17 共 6 项更新（bb6ed03）",
+    highlights: ["[修复] 中文亮点 (bb6ed03)"],
+    notesI18n: {
+      zh: ["[修复] 中文亮点 (bb6ed03)"],
+      en: ["[Fix] English highlight (bb6ed03)"],
+      ja: ["[修正] 日本語ハイライト (bb6ed03)"],
+    },
+  };
+  assert.equal(pickLocalizedSummary(legacyPreviewInfo, "zh"), "较 v0.3.0-beta.17 共 6 项更新（bb6ed03）");
+  assert.equal(pickLocalizedSummary(legacyPreviewInfo, "en"), "6 changes since v0.3.0-beta.17 (bb6ed03)");
+  assert.equal(pickLocalizedSummary(legacyPreviewInfo, "ja"), "v0.3.0-beta.17 から 6 件の更新（bb6ed03）");
+  assert.deepEqual(pickLocalizedHighlights(legacyPreviewInfo, "en"), ["[Fix] English highlight (bb6ed03)"]);
+  assert.deepEqual(pickLocalizedHighlights(legacyPreviewInfo, "ja"), ["[修正] 日本語ハイライト (bb6ed03)"]);
+
+  // 3. Explicit summaryI18n wins over fallback summary and extractReleaseDigest prefers notesI18n[locale] over raw highlights
+  const explicitInfo = {
+    ...legacyPreviewInfo,
+    summaryI18n: {
+      zh: "中文摘要",
+      en: "English summary",
+      ja: "日本語サマリー",
+    },
+  };
+  assert.equal(pickLocalizedSummary(explicitInfo, "en"), "English summary");
+  assert.equal(pickLocalizedSummary(explicitInfo, "ja"), "日本語サマリー");
+
+  const enDigest = extractReleaseDigest({
+    summary: legacyPreviewInfo.summary,
+    highlights: legacyPreviewInfo.highlights,
+    notesI18n: legacyPreviewInfo.notesI18n,
+    uiLanguage: "en",
+  });
+  assert.equal(enDigest.summary, "6 changes since v0.3.0-beta.17 (bb6ed03)");
+  assert.deepEqual(enDigest.highlights, ["[Fix] English highlight (bb6ed03)"]);
+
+  // 4. preview-release.yml persists summaryI18n in both archive and rolling preview-version.json
+  const wfSrc = await readFile(path.join(root, ".github", "workflows", "preview-release.yml"), "utf8");
+  assert.match(wfSrc, /summaryI18n:\s*changelog\.summaryI18n/);
+  assert.match(wfSrc, /summaryI18n:\s*archiveManifest\.summaryI18n/);
+});
+
+test("Browser E2E verifies dual-scope global & project pin across desktop (1440x900) and mobile (375x812) sheets", async (t) => {
+  const candidates = process.platform === "win32" ? ["python", "py"] : ["python3", "python"];
+  let pyBin = "";
+  for (const bin of candidates) {
+    const probeArgs = bin === "py" ? ["-3", "-c", "import playwright; print('ok')"] : ["-c", "import playwright; print('ok')"];
+    const probe = spawnSync(bin, probeArgs, { encoding: "utf8", windowsHide: true, timeout: 15000 });
+    if (probe.status === 0 && String(probe.stdout || "").includes("ok")) {
+      pyBin = bin;
+      break;
+    }
+  }
+  if (!pyBin) {
+    t.skip("Python Playwright not available in this environment");
+    return;
+  }
+
+  const tmpRoot = await realpath(await mkdtemp(path.join(os.tmpdir(), "localmcp-dual-pin-e2e-")));
+  const home = path.join(tmpRoot, "home");
+  const projA = path.join(tmpRoot, "proj-alpha");
+  const projB = path.join(tmpRoot, "proj-beta");
+  await mkdir(projA, { recursive: true });
+  await mkdir(projB, { recursive: true });
+
+  const codexDayDir = path.join(home, ".codex", "sessions", "2026", "12", "16");
+  await mkdir(codexDayDir, { recursive: true });
+
+  const now = Date.now();
+  const writeCodexSession = async (sid, title, cwd, ageMs) => {
+    const f = path.join(codexDayDir, `rollout-2026-12-16-${sid}.jsonl`);
+    const tsIso = new Date(now - ageMs).toISOString();
+    const lines = [
+      JSON.stringify({ timestamp: tsIso, type: "session_meta", payload: { id: sid, timestamp: tsIso, cwd } }),
+      JSON.stringify({
+        timestamp: tsIso,
+        type: "response_item",
+        payload: { type: "message", role: "user", content: [{ type: "input_text", text: title }] },
+      }),
+      JSON.stringify({
+        timestamp: tsIso,
+        type: "response_item",
+        payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: `Reply for ${title}` }] },
+      }),
+    ];
+    await writeFile(f, `${lines.join("\n")}\n`, "utf8");
+    const tSec = Math.floor((now - ageMs) / 1000);
+    await utimes(f, tSec, tSec);
+    return `codex:${sid}`;
+  };
+
+  // Create 2 sessions in Alpha (newest + older), 2 sessions in Beta (newest + older), plus 1 ungrouped session
+  const sidANew = await writeCodexSession("10000001-0000-4000-8000-000000000001", "Alpha Newest", projA, 10_000);
+  const sidAOld = await writeCodexSession("10000002-0000-4000-8000-000000000002", "Alpha Older", projA, 300_000);
+  const sidBNew = await writeCodexSession("20000001-0000-4000-8000-000000000001", "Beta Newest", projB, 20_000);
+  const sidBOld = await writeCodexSession("20000002-0000-4000-8000-000000000002", "Beta Older", projB, 600_000);
+  const sidUngrouped = await writeCodexSession("30000001-0000-4000-8000-000000000001", "Ungrouped Note", "", 400_000);
+
+  const secret = `dual-pin-secret-${randomUUID()}`;
+  const config = createRuntimeConfig({
+    cwd: projA,
+    env: {
+      SECRET_KEY: secret,
+      CONNECTION_MODE: "tunnel",
+      LOCAL_CONTROL_ROOTS: `${projA}${path.delimiter}${projB}`,
+      ALLOW_AGENTS: "1",
+      ALLOW_WRITES: "1",
+      MCP_SERVER_NAME: "DualPinHost",
+    },
+  });
+  const auth = createAuthService({ config });
+  const audit = createAuditLogger({ auditDir: config.state.auditDir });
+  const hub = createAgentHub({
+    baseDir: config.state.artifactDir,
+    homeDir: home,
+    defaultCwd: projA,
+    getAllowedRoots: () => [projA, projB],
+    resolveAllowedCwd: async (p) => p || projA,
+    audit: async () => {},
+    providers: new Map(),
+  });
+  const dbPath = path.join(tmpRoot, "ui-cache.sqlite");
+  const router = createUiRouter({ config, auth, audit, agentHub: hub, homeDir: home, dbPath });
+  const srv = createHttpServer((req, res) => {
+    const u = new URL(req.url || "/", "http://127.0.0.1");
+    void router.handle(req, res, u);
+  });
+  srv.on("upgrade", (req, socket, head) => router.handleUpgrade(req, socket, head));
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  t.after(async () => {
+    try { router.close(); } catch {}
+    try { await hub.close?.(); } catch {}
+    try { srv.closeAllConnections?.(); } catch {}
+    await new Promise((r) => srv.close(() => r()));
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 6, retryDelay: 80 }).catch(() => {});
+  });
+
+  const origin = `http://127.0.0.1:${srv.address().port}`;
+  const loginRes = await fetch(`${origin}/api/ui/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ key: secret }),
+  });
+  assert.equal(loginRes.status, 200);
+  const cookiePair = (loginRes.headers.get("set-cookie") || "").split(";", 1)[0];
+
+  const pyScript = `
+import sys
+from playwright.sync_api import sync_playwright
+
+origin, cookie_pair, sid_a_new, sid_a_old, sid_b_new, sid_b_old, sid_ungrouped = sys.argv[1:8]
+ck_name, ck_val = cookie_pair.split("=", 1)
+
+with sync_playwright() as p:
+    browser = None
+    for ch in ("msedge", "chrome", None):
+        try:
+            browser = p.chromium.launch(channel=ch, headless=True) if ch else p.chromium.launch(headless=True)
+            break
+        except Exception:
+            continue
+    if browser is None:
+        print("NO_BROWSER")
+        sys.exit(0)
+
+    # 1. Desktop 1440x900: dual-scope pin flows
+    ctx = browser.new_context(viewport={"width": 1440, "height": 900})
+    ctx.add_cookies([{"name": ck_name, "value": ck_val, "url": origin + "/"}])
+    page = ctx.new_page()
+    errors = []
+    page.on("pageerror", lambda e: errors.append(f"pageerror: {e}"))
+    page.on("console", lambda m: errors.append(f"console: {m.text}") if m.type == "error" else None)
+
+    page.goto(origin + "/remote/chat", wait_until="domcontentloaded")
+    page.evaluate("""() => {
+        localStorage.setItem('lmcp_ui_lang', 'zh');
+        localStorage.setItem('lmcp_ui_session_view', 'projects');
+    }""")
+    page.goto(origin + "/remote/chat", wait_until="networkidle")
+    page.wait_for_selector(f'.session-item[data-session-key="{sid_a_old}"]', timeout=10000)
+
+    # Open menu on Alpha Older -> must show BOTH global and project pin options
+    page.hover(f'.session-item[data-session-key="{sid_a_old}"]')
+    page.click(f'.session-item[data-session-key="{sid_a_old}"] [data-action="toggle-session-menu"]')
+    page.wait_for_selector('#session-action-menu-portal [data-action="session-menu-pin"][data-pin-scope="project"]', timeout=5000)
+    assert page.locator('#session-action-menu-portal [data-action="session-menu-pin"][data-pin-scope="global"]').is_visible()
+    assert page.locator('#session-action-menu-portal [data-action="session-menu-pin"][data-pin-scope="project"]').is_visible()
+
+    # Click "项目内置顶" -> stays inside Alpha, rises above Alpha Newest, no __pinned__ global section yet
+    page.click('#session-action-menu-portal [data-action="session-menu-pin"][data-pin-scope="project"]')
+    page.wait_for_selector(f'.session-item[data-session-key="{sid_a_old}"].is-pinned-project', timeout=5000)
+    state_after_proj_pin = page.evaluate("""([aOld, aNew]) => {
+        const globalSec = document.querySelector('.project-section[data-project-section-key="__pinned__"]');
+        const aOldEl = document.querySelector('.session-item[data-session-key="' + aOld + '"]');
+        const aSec = aOldEl?.closest('.project-section');
+        const keysInA = Array.from(aSec?.querySelectorAll('.session-item') || []).map((el) => el.dataset.sessionKey);
+        const pinCountEl = aSec?.querySelector('.project-section-pin-count');
+        return {
+            hasGlobalSec: Boolean(globalSec),
+            keysInA,
+            pinCountText: pinCountEl?.textContent?.trim() || '',
+            hasProjBadge: Boolean(aOldEl?.querySelector('.session-pin-badge.is-project')),
+        };
+    }""", [sid_a_old, sid_a_new])
+    assert not state_after_proj_pin["hasGlobalSec"], f"Project pin must not create global section: {state_after_proj_pin}"
+    assert state_after_proj_pin["keysInA"][:2] == [sid_a_old, sid_a_new], f"Project pin must move above Alpha Newest: {state_after_proj_pin}"
+    assert state_after_proj_pin["pinCountText"] == "1", f"Expected project pin count 1: {state_after_proj_pin}"
+    assert state_after_proj_pin["hasProjBadge"]
+
+    # Pin Beta Older as GLOBAL -> creates collapsible __pinned__ section at top with Beta Older
+    page.hover(f'.session-item[data-session-key="{sid_b_old}"]')
+    page.click(f'.session-item[data-session-key="{sid_b_old}"] [data-action="toggle-session-menu"]')
+    page.click('#session-action-menu-portal [data-action="session-menu-pin"][data-pin-scope="global"]')
+    page.wait_for_selector('.project-section[data-project-section-key="__pinned__"]', timeout=5000)
+    global_keys = page.evaluate("""() => {
+        const sec = document.querySelector('.project-section[data-project-section-key="__pinned__"]');
+        return Array.from(sec?.querySelectorAll('.session-item') || []).map((el) => el.dataset.sessionKey);
+    }""")
+    assert global_keys == [sid_b_old], f"Expected Beta Older in global section: {global_keys}"
+
+    # Verify collapsing and re-expanding the __pinned__ global section works
+    page.click('.project-section[data-project-section-key="__pinned__"] [data-action="toggle-project-section"]')
+    page.wait_for_function("""() => !document.querySelector('.project-section[data-project-section-key="__pinned__"] .project-section-body')""", timeout=3000)
+    page.click('.project-section[data-project-section-key="__pinned__"] [data-action="toggle-project-section"]')
+    page.wait_for_selector('.project-section[data-project-section-key="__pinned__"] .project-section-body .session-item', timeout=3000)
+
+    # Verify ungrouped session only shows global pin (no project pin)
+    page.hover(f'.session-item[data-session-key="{sid_ungrouped}"]')
+    page.click(f'.session-item[data-session-key="{sid_ungrouped}"] [data-action="toggle-session-menu"]')
+    page.wait_for_selector('#session-action-menu-portal [data-action="session-menu-pin"][data-pin-scope="global"]', timeout=5000)
+    assert page.locator('#session-action-menu-portal [data-action="session-menu-pin"][data-pin-scope="project"]').count() == 0
+    page.keyboard.press("Escape")
+
+    # Switch to Recent view: Beta Older (global pin) MUST be #0, while Alpha Older (project pin) must NOT jump ahead of Alpha Newest / Beta Newest
+    page.locator('[data-action="set-session-view"][data-view="recent"]:visible').first.click()
+    page.wait_for_function("""(bOld) => {
+        const first = document.querySelector('#session-list-region .session-item');
+        return first && first.dataset.sessionKey === bOld;
+    }""", arg=sid_b_old, timeout=5000)
+    recent_order = page.evaluate("""() => Array.from(document.querySelectorAll('#session-list-region .session-item')).map((el) => el.dataset.sessionKey)""")
+    assert recent_order[0] == sid_b_old, f"Global pin must lead recent view: {recent_order}"
+    assert recent_order.index(sid_a_new) < recent_order.index(sid_a_old), f"Project pin must stay chronological in global recent view: {recent_order}"
+
+    # Reload and confirm persistence in projects view
+    page.locator('[data-action="set-session-view"][data-view="projects"]:visible').first.click()
+    page.reload(wait_until="networkidle")
+    page.wait_for_selector('.project-section[data-project-section-key="__pinned__"] .session-item', timeout=10000)
+    assert page.locator(f'.session-item[data-session-key="{sid_b_old}"].is-pinned-global').count() == 1
+    assert page.locator(f'.session-item[data-session-key="{sid_a_old}"].is-pinned-project').count() == 1
+    assert len(errors) == 0, f"Desktop errors: {errors}"
+    ctx.close()
+
+    # 2. Mobile 375x812: bottom action sheet + one-tap scope switch + detail header menu
+    mctx = browser.new_context(viewport={"width": 375, "height": 812}, has_touch=True, is_mobile=True)
+    mctx.add_cookies([{"name": ck_name, "value": ck_val, "url": origin + "/"}])
+    mpage = mctx.new_page()
+    merrors = []
+    mpage.on("pageerror", lambda e: merrors.append(f"pageerror: {e}"))
+    mpage.on("console", lambda m: merrors.append(f"console: {m.text}") if m.type == "error" else None)
+
+    mpage.goto(origin + "/remote/chat", wait_until="domcontentloaded")
+    mpage.evaluate("""() => {
+        localStorage.setItem('lmcp_ui_lang', 'zh');
+        localStorage.setItem('lmcp_ui_session_view', 'projects');
+    }""")
+    mpage.goto(origin + "/remote/chat", wait_until="networkidle")
+    mpage.wait_for_selector(f'.session-item[data-session-key="{sid_a_old}"].is-pinned-project', timeout=10000)
+
+    # Open Alpha Older into detail view, tap header menu button -> opens mobile bottom sheet showing project-pin pill
+    mpage.click(f'.session-item[data-session-key="{sid_a_old}"]')
+    mpage.wait_for_selector('#detail-header-region .detail-title-menu-btn.is-pinned-project', timeout=10000)
+    mpage.click('#detail-header-region .detail-title-menu-btn')
+    mpage.wait_for_selector('#session-action-menu-portal.is-mobile-sheet .session-action-menu.is-mobile-sheet', timeout=5000)
+    sheet_audit = mpage.evaluate("""() => {
+        const menu = document.querySelector('.session-action-menu.is-mobile-sheet');
+        const pill = menu?.querySelector('.session-sheet-pin-pill.is-project');
+        const items = Array.from(menu?.querySelectorAll('.session-action-menu-item') || []);
+        const r = menu.getBoundingClientRect();
+        const st = getComputedStyle(menu);
+        const minItemH = Math.min(...items.map((el) => el.getBoundingClientRect().height));
+        const minFont = Math.min(...items.map((el) => parseFloat(getComputedStyle(el).fontSize)));
+        return {
+            width: Math.round(r.width),
+            overflowX: document.documentElement.scrollWidth > window.innerWidth + 1,
+            hasPill: Boolean(pill),
+            minItemH: Math.round(minItemH),
+            minFont,
+            radiusTL: parseFloat(st.borderTopLeftRadius),
+        };
+    }""")
+    assert not sheet_audit["overflowX"], f"Mobile sheet overflowed horizontally: {sheet_audit}"
+    assert sheet_audit["hasPill"], f"Mobile sheet must show current project pin pill: {sheet_audit}"
+    assert sheet_audit["minItemH"] >= 40, f"Mobile sheet items should be touch-friendly: {sheet_audit}"
+    assert sheet_audit["minFont"] >= 13, f"Mobile sheet font must be >= 13px: {sheet_audit}"
+    assert sheet_audit["radiusTL"] <= 3, f"Mobile sheet border-radius must be <= 3px: {sheet_audit}"
+
+    # Promote Alpha Older directly from project pin -> global pin inside detail view!
+    mpage.click('#session-action-menu-portal [data-action="session-menu-pin"][data-pin-scope="global"]')
+    mpage.wait_for_selector('#detail-header-region .detail-title-menu-btn.is-pinned-global', timeout=5000)
+
+    # Go back to list and verify Alpha Older is now at top of __pinned__ global section (ahead of Beta Older since pinned later)
+    mpage.click('#detail-header-region [data-action="back-list"]')
+    mpage.wait_for_selector('.project-section[data-project-section-key="__pinned__"]', timeout=5000)
+    mobile_global_keys = mpage.evaluate("""() => {
+        const sec = document.querySelector('.project-section[data-project-section-key="__pinned__"]');
+        return Array.from(sec?.querySelectorAll('.session-item') || []).map((el) => el.dataset.sessionKey);
+    }""")
+    assert mobile_global_keys == [sid_a_old, sid_b_old], f"Expected [Alpha Older, Beta Older] in global section: {mobile_global_keys}"
+
+    # Open mobile sheet via card ... button and dismiss via backdrop scrim
+    mpage.click(f'.session-item[data-session-key="{sid_b_old}"] [data-action="toggle-session-menu"]')
+    mpage.wait_for_selector('#session-action-menu-portal.is-mobile-sheet .session-action-menu-backdrop', timeout=5000)
+    mpage.click('#session-action-menu-portal .session-action-menu-backdrop', position={"x": 20, "y": 40})
+    mpage.wait_for_function("() => !document.getElementById('session-action-menu-portal')", timeout=3000)
+    assert len(merrors) == 0, f"Mobile errors: {merrors}"
+
+    mctx.close()
+    browser.close()
+    print("DUAL_PIN_E2E_OK")
+`;
+
+  const args = pyBin === "py"
+    ? ["-3", "-c", pyScript, origin, cookiePair, sidANew, sidAOld, sidBNew, sidBOld, sidUngrouped]
+    : ["-c", pyScript, origin, cookiePair, sidANew, sidAOld, sidBNew, sidBOld, sidUngrouped];
+  const run = await new Promise((resolve) => {
+    const child = spawn(pyBin, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    const out = [];
+    const err = [];
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch {}
+    }, 90000);
+    child.stdout?.on("data", (d) => out.push(d));
+    child.stderr?.on("data", (d) => err.push(d));
+    child.once("close", (code) => {
+      clearTimeout(timer);
+      resolve({ status: Number(code ?? 1), stdout: Buffer.concat(out).toString("utf8"), stderr: Buffer.concat(err).toString("utf8") });
+    });
+  });
+  if (run.stdout.includes("NO_BROWSER")) {
+    t.skip("No Chromium/Edge browser available for Playwright E2E");
+    return;
+  }
+  assert.equal(run.status, 0, `Dual-scope pin E2E failed:\nSTDOUT:\n${run.stdout}\nSTDERR:\n${run.stderr}`);
+  assert.match(run.stdout, /DUAL_PIN_E2E_OK/);
 });

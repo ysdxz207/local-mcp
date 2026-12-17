@@ -53,10 +53,10 @@ function normalizeWindowBounds(raw) {
 function computeAdaptiveZoomFactor(contentWidth, contentHeight) {
   const w = Number(contentWidth) || 0;
   const h = Number(contentHeight) || 0;
-  if (w < 1360 || h < 760) return 1;
-  const raw = Math.min(w / 1480, h / 820);
+  if (w < 2360 || h < 1280) return 1;
+  const raw = Math.min(w / 2400, h / 1300);
   const quantized = Math.round(raw * 20) / 20;
-  return Math.max(1, Math.min(1.45, Number(quantized.toFixed(2))));
+  return Math.max(1, Math.min(1.15, Number(quantized.toFixed(2))));
 }
 
 function getGpuFallbackStatePath(userDataDir) {
@@ -257,13 +257,12 @@ async function reclaimMemoryAfterWindowClosed({
   app,
   session,
   backendPid = 0,
-  trimWorkingSet = process.platform === "win32",
+  trimWorkingSet = false,
 } = {}) {
   try {
     const defSession = session?.defaultSession;
     if (defSession) {
       await Promise.allSettled([
-        typeof defSession.clearCodeCaches === "function" ? defSession.clearCodeCaches({}) : Promise.resolve(),
         typeof defSession.clearCache === "function" ? defSession.clearCache() : Promise.resolve(),
         typeof defSession.closeAllConnections === "function" ? defSession.closeAllConnections() : Promise.resolve(),
       ]);

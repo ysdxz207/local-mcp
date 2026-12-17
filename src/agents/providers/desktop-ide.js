@@ -3,8 +3,14 @@ import os from "node:os";
 import path from "node:path";
 
 import { applyAvailabilityToProbe, evaluateEngineAvailability } from "../availability.js";
-import { launchProjectIdeWindow, pushViaCua } from "../cua-push.js";
+import { launchProjectIdeWindow, openDesktopDeepLink, pushViaCua, stopViaCua } from "../cua-push.js";
 import { resolveEngineDefaultModelOverride } from "../model-catalog.js";
+import { resolveCursorPermissionArgs } from "../permission-modes.js";
+import {
+  buildCursorDeepLink,
+  isCursorCloudAgentId,
+  parseCursorDeepLink,
+} from "../../ui/sessions/cursor.js";
 import {
   createBinResolver,
   findBundledAppExecutable,
@@ -28,7 +34,9 @@ export function createDesktopIdeAdapter({
   findBundled: findBundledOverride,
   spawnCli: spawnCliOverride,
   launchApp: launchAppOverride,
+  openDeepLink: openDeepLinkOverride,
   openWindowWaitMs,
+  deepLinkWaitMs = 500,
   cuaClient,
   checkQuarantine,
   homeDir: homeDirOverride,
@@ -49,6 +57,7 @@ export function createDesktopIdeAdapter({
       ? findBundledOverride()
       : findBundledAppExecutable(engine, { home: effectiveHome, env: effectiveEnv });
   const runSpawnCli = typeof spawnCliOverride === "function" ? spawnCliOverride : spawnAsyncCli;
+  const runOpenDeepLink = typeof openDeepLinkOverride === "function" ? openDeepLinkOverride : openDesktopDeepLink;
 
   return {
     name: engine,
@@ -73,6 +82,7 @@ export function createDesktopIdeAdapter({
         cliReady: Boolean(cli),
         desktopInstalled,
         desktopRunning: windowDetected,
+        desktopExecutable: bundledExe || "",
         available,
         supportsPush: available,
         foregroundPush: windowDetected,
@@ -105,14 +115,15 @@ export function createDesktopIdeAdapter({
       });
       return applyAvailabilityToProbe(baseProbe, availability);
     },
-    async dispatch({ prompt, cwd, model = "", strictProjectWindow, title = "", foreground = false, taskId, store }) {
+    async dispatch({ prompt, cwd, model = "", mode = "", strictProjectWindow, title = "", foreground = false, taskId, store }) {
       const targetCwd = resolveCwdPath(cwd);
       const cleanModel = String(model || "").trim() || resolveEngineDefaultModelOverride(engine, effectiveEnv);
       const enforceProject = strictProjectWindow !== undefined ? strictProjectWindow : Boolean(targetCwd);
       const cli = findHeadlessCli();
       if (!foreground && cli && taskId && store) {
         await guardMacAppQuarantine({ engine, bin: cli, checkQuarantine, allowCuaFallback: false });
-        const args = ["-p", prompt, ...(cleanModel ? ["--model", cleanModel] : []), "--output-format", "stream-json"];
+        const permArgs = engine === "cursor" ? resolveCursorPermissionArgs(mode) : [];
+        const args = ["-p", prompt, ...(cleanModel ? ["--model", cleanModel] : []), ...permArgs, "--output-format", "stream-json"];
         const child = runSpawnCli({ bin: cli, args, cwd: targetCwd || cwd, taskId, store });
         return {
           pid: child.pid || null,
@@ -151,12 +162,42 @@ export function createDesktopIdeAdapter({
       }
       throw new Error(`${label} desktop window is not running and no headless CLI was found.`);
     },
-    async pushMessage({ targetId = "", message, title = "", cwd, model = "", strictProjectWindow, foreground = false, taskId, store }) {
+    async steer({ targetId = "", message, title = "", cwd, strictProjectWindow } = {}) {
+      const targetCwd = resolveCwdPath(cwd);
+      const enforceProject = strictProjectWindow !== undefined ? strictProjectWindow : Boolean(targetCwd);
+      const cli = findHeadlessCli();
+      if (cli && targetId) {
+        return { supported: false, reason: `${engine}_cli_oneshot_no_steer` };
+      }
+      await winState.refresh();
+      if (winState.get().detected) {
+        return await pushViaCua({
+          engine,
+          message,
+          title,
+          cwd: targetCwd,
+          strictProjectWindow: enforceProject,
+          mode: "steer",
+          cuaClient,
+          openWindowWaitMs,
+        });
+      }
+      return { supported: false, reason: `${engine}_window_not_running` };
+    },
+    async pushMessage({ targetId = "", message, title = "", cwd, model = "", mode = "", strictProjectWindow, deliveryMode = "auto", foreground = false, taskId, store }) {
       const targetCwd = resolveCwdPath(cwd);
       const cleanModel = String(model || "").trim();
       const enforceProject = strictProjectWindow !== undefined ? strictProjectWindow : Boolean(targetCwd);
+      const cursorLink = engine === "cursor" ? parseCursorDeepLink(targetId) : null;
+      const effectiveTargetId = cursorLink?.sessionId || String(targetId || "").trim();
+      const isCursorCloudTarget =
+        engine === "cursor" &&
+        Boolean(cursorLink?.kind === "background-agent" || isCursorCloudAgentId(effectiveTargetId));
+      const cursorDeepLink = isCursorCloudTarget
+        ? cursorLink?.deeplink || buildCursorDeepLink(effectiveTargetId, { kind: "background-agent" })
+        : "";
       const cli = findHeadlessCli();
-      if (!foreground && cli && targetId) {
+      if (!foreground && !isCursorCloudTarget && cli && effectiveTargetId) {
         const guard = await guardMacAppQuarantine({
           engine,
           bin: cli,
@@ -168,7 +209,8 @@ export function createDesktopIdeAdapter({
           allowCuaFallback: true,
         });
         if (guard.cuaResult) return guard.cuaResult;
-        const args = ["-p", message, "--resume", targetId, ...(cleanModel ? ["--model", cleanModel] : []), "--output-format", "stream-json"];
+        const permArgs = engine === "cursor" ? resolveCursorPermissionArgs(mode) : [];
+        const args = ["-p", message, "--resume", effectiveTargetId, ...(cleanModel ? ["--model", cleanModel] : []), ...permArgs, "--output-format", "stream-json"];
         const child = runSpawnCli({ bin: cli, args, cwd: targetCwd || cwd, taskId, store });
         return {
           delivered: true,
@@ -179,31 +221,63 @@ export function createDesktopIdeAdapter({
       }
       const bundledExe = findBundled();
       await winState.refresh();
+      if (isCursorCloudTarget && cursorDeepLink && (winState.get().detected || bundledExe || typeof openDeepLinkOverride === "function")) {
+        const opened = await runOpenDeepLink({ executable: bundledExe, deeplink: cursorDeepLink, sessionId: effectiveTargetId });
+        if (opened) {
+          const waitMs = Math.max(0, Number(deepLinkWaitMs) || 0);
+          if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs));
+          if (!winState.get().detected) {
+            const deadline = Date.now() + Math.max(300, Number(openWindowWaitMs) || 5000);
+            while (Date.now() < deadline && !winState.get().detected) {
+              await new Promise((r) => setTimeout(r, 250));
+              await winState.refresh();
+            }
+          }
+        }
+      }
       const canLaunchProjectWindow = Boolean(
-        targetCwd &&
+        !isCursorCloudTarget &&
+          targetCwd &&
           enforceProject &&
           (typeof launchAppOverride === "function" || (bundledExe && Boolean(cuaClient)))
       );
       if (winState.get().detected || canLaunchProjectWindow) {
-        return await pushViaCua({
+        const cuaRes = await pushViaCua({
           engine,
           message,
           title,
-          cwd: targetCwd,
-          strictProjectWindow: enforceProject,
+          cwd: isCursorCloudTarget ? "" : targetCwd,
+          strictProjectWindow: isCursorCloudTarget ? false : enforceProject,
+          mode: deliveryMode === "interrupt" ? "interrupt" : deliveryMode === "steer" ? "steer" : "send",
           cuaClient,
           openWindowWaitMs,
           launchApp:
-            typeof launchAppOverride === "function"
+            isCursorCloudTarget
+              ? undefined
+              : typeof launchAppOverride === "function"
               ? launchAppOverride
               : bundledExe
               ? (dir) => launchProjectIdeWindow({ executable: bundledExe, cwd: dir })
               : undefined,
         });
+        return cursorDeepLink ? { ...cuaRes, deeplink: cursorDeepLink } : cuaRes;
       }
       throw new Error(`${label} desktop window is not running and no headless CLI was found.`);
     },
-    cancel: createCliProcessCanceller({ remoteStopFromPid: true }),
+    async cancel(task, reason = "") {
+      if (task?.pid) {
+        return await createCliProcessCanceller({ remoteStopFromPid: true })(task, reason);
+      }
+      if (task?.transport === "cua_ui" || !findHeadlessCli()) {
+        return await stopViaCua({
+          engine,
+          cwd: task?.cwd || "",
+          strictProjectWindow: Boolean(task?.strictProjectWindow),
+          cuaClient,
+        });
+      }
+      return await createCliProcessCanceller({ remoteStopFromPid: true })(task, reason);
+    },
   };
 }
 
@@ -222,6 +296,7 @@ export function discoveryProvider(name, dataDir, candidates = []) {
         cliReady: false,
         desktopInstalled: installed,
         desktopRunning: false,
+        desktopExecutable: executable || "",
         available: false,
         supportsPush: false,
         foregroundPush: false,
@@ -230,6 +305,8 @@ export function discoveryProvider(name, dataDir, candidates = []) {
         windowDetected: false,
         transport: "inbox",
         activationMode: installed ? "needs_desktop_open" : "not_installed",
+        canLaunch: installed,
+        desktopLaunchable: installed,
         foregroundHint: "Closed IDE without official external push IPC; use registered inbox or LocalMCP /remote/chat",
         detail: "Discovery only; use registered inbox or LocalMCP /remote/chat",
         dataDir: existsSync(dataDir) ? dataDir : "",

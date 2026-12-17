@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { buildServerManifestForVersion } from "./mcp-registry.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const pkg = JSON.parse(readFileSync(path.join(ROOT, "package.json"), "utf8"));
@@ -27,6 +28,8 @@ if (existsSync(versionJsonPath)) {
     winPortable: `${dlBase}/LocalMCP-${ver}-win-x64-portable.zip`,
     macZip: `${dlBase}/LocalMCP-${ver}-mac-arm64.zip`,
     macDmg: `${dlBase}/LocalMCP-${ver}-mac-arm64.dmg`,
+    appDeltaZip: `${dlBase}/LocalMCP-${ver}-app.zip`,
+    appManifest: `${dlBase}/LocalMCP-app-manifest.json`,
     checksums: `${dlBase}/SHA256SUMS.txt`,
   };
   writeFileSync(versionJsonPath, JSON.stringify(vj, null, 2) + "\n", "utf8");
@@ -42,8 +45,19 @@ if (existsSync(badgePath)) {
   writeFileSync(badgePath, nextSvg, "utf8");
 }
 
-// 3. Sync versioned installer links in README.md, docs/README_ZH.md, docs/README_JA.md
-for (const rel of ["README.md", "docs/README_ZH.md", "docs/README_JA.md"]) {
+// 3. Sync versioned installer links across all 9 localized READMEs
+const README_DOCS = [
+  "README.md",
+  "docs/README_ZH.md",
+  "docs/README_ZH_HANT.md",
+  "docs/README_JA.md",
+  "docs/README_ES.md",
+  "docs/README_KO.md",
+  "docs/README_FR.md",
+  "docs/README_DE.md",
+  "docs/README_PT.md",
+];
+for (const rel of README_DOCS) {
   const full = path.join(ROOT, rel);
   if (!existsSync(full)) continue;
   const prev = readFileSync(full, "utf8");
@@ -53,4 +67,12 @@ for (const rel of ["README.md", "docs/README_ZH.md", "docs/README_JA.md"]) {
   writeFileSync(full, next, "utf8");
 }
 
-console.log(`Synced version v${ver} across version.json, badge, and README download links.`);
+// 4. Sync Official MCP Registry server.json
+const serverJsonPath = path.join(ROOT, "server.json");
+if (existsSync(serverJsonPath)) {
+  const currentServer = JSON.parse(readFileSync(serverJsonPath, "utf8"));
+  const syncedServer = buildServerManifestForVersion(currentServer, ver);
+  writeFileSync(serverJsonPath, JSON.stringify(syncedServer, null, 2) + "\n", "utf8");
+}
+
+console.log(`Synced version v${ver} across version.json, server.json, badge, and README download links.`);

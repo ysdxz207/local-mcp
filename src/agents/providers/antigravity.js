@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 
+import { isAntigravityOfficialAcpOnly } from "../../core/config.js";
 import {
   ISSUE_CODES,
   applyAvailabilityToProbe,
@@ -18,12 +19,20 @@ import {
 } from "../model-catalog.js";
 import { isPidAlive, killProcessTree } from "../process-utils.js";
 import {
+  ensureAntigravityConfigProjectRegistered,
   readAntigravityWorkspaceMap,
   resolveAntigravityProjectId,
   toAntigravityWorkspaceUri,
   toStandardFileUri,
 } from "../projects.js";
 import { sanitizeSensitiveText } from "../store.js";
+import {
+  ANTIGRAVITY_PERMISSION_PRESETS,
+  buildAntigravityInteractionPayload,
+  extractAntigravityLiveInteraction,
+  normalizeAntigravityPresetFromEnum,
+  resolveAntigravityPresetToEnum,
+} from "./antigravity-interactions.js";
 import { appendTaskLogEvent } from "../task-log.js";
 import {
   PLATFORM,
@@ -185,6 +194,23 @@ export function extractAntigravityConversationId(stdout, stderr = "") {
   return "";
 }
 
+export function extractAntigravityPlanModelFromMetadata(meta) {
+  if (!meta || typeof meta !== "object") return "";
+  const convMeta = meta?.response?.conversationMetadata || meta?.conversationMetadata || meta;
+  const staticCfg = convMeta?.metadata?.staticConfig || convMeta?.staticConfig || {};
+  const candidates = [
+    staticCfg?.builtinAgent?.model,
+    staticCfg?.cascadeConfig?.plannerConfig?.planModel,
+    convMeta?.metadata?.cascadeConfig?.plannerConfig?.planModel,
+    convMeta?.cascadeConfig?.plannerConfig?.planModel,
+  ];
+  for (const val of candidates) {
+    const clean = String(val || "").trim();
+    if (clean) return clean;
+  }
+  return "";
+}
+
 export function createAntigravityAdapter({
   findLsExe: findLsExeOverride,
   findAgyCli: findAgyCliOverride,
@@ -192,6 +218,7 @@ export function createAntigravityAdapter({
   brainDir: brainDirOverride,
   homeDir: homeDirOverride,
   env: envOverride,
+  config = null,
   execAgentApi: execAgentApiOverride,
   fetchImpl: fetchOverride,
   spawnCli: spawnCliOverride,
@@ -209,10 +236,15 @@ export function createAntigravityAdapter({
   const runFetch = typeof fetchOverride === "function" ? fetchOverride : fetch;
   const resolvedHomeDir = homeDirOverride || os.homedir();
   const effectiveEnv = envOverride || process.env;
+  const isOfficialAcpOnly = () => isAntigravityOfficialAcpOnly(effectiveEnv, config);
   const resolveDaemonDir = () => resolveAntigravityDaemonDir(resolvedHomeDir);
   const resolveBrainDir = () => brainDirOverride || resolveAntigravityBrainDir(resolvedHomeDir);
-  const findActiveHub = () =>
-    typeof findActiveHubOverride === "function" ? findActiveHubOverride() : findActiveAntigravityHub(resolveDaemonDir());
+  const findActiveHub = () => {
+    if (isOfficialAcpOnly()) return null;
+    return typeof findActiveHubOverride === "function"
+      ? findActiveHubOverride()
+      : findActiveAntigravityHub(resolveDaemonDir());
+  };
   const runSpawnCli = typeof spawnCliOverride === "function" ? spawnCliOverride : spawnAsyncCli;
 
   const resolveModelForCall = async ({ model = "", effort = "", activeHub = null, allowDefaultFallback = true } = {}) => {
@@ -233,10 +265,11 @@ export function createAntigravityAdapter({
       ((!resolved.slugModel && !resolved.enumModel && allowDefaultFallback) ||
         (Boolean(resolved.enumModel) && !resolved.slugModel) ||
         (Boolean(resolved.slugModel) && !resolved.enumModel && !isShortAlias));
-    if (needsHubEnrich) {
+    if (needsHubEnrich && !isOfficialAcpOnly()) {
       const liveHubConfigs = await fetchAgyHubModelConfigsCached(resolvedHomeDir, {
         hub: activeHub,
         fetchImpl: runFetch,
+        env: effectiveEnv,
         timeoutMs: 1500,
       }).catch(() => null);
       if (liveHubConfigs) {
@@ -282,6 +315,9 @@ export function createAntigravityAdapter({
   };
 
   const postConnectRpc = async (hub, servicePath, csrfHeader, errorPrefix, method, payload = {}, timeoutMs = 15_000) => {
+    if (isOfficialAcpOnly()) {
+      throw new Error("Antigravity ConnectRPC is disabled in Official ACP Only mode.");
+    }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -325,6 +361,9 @@ export function createAntigravityAdapter({
     postConnectRpc(hub, "product.v1.ConversationService", "x-antigravity-csrf-token", "ConversationService", method, payload, timeoutMs);
 
   const runAgentApi = async (args, timeoutMs = 20_000) => {
+    if (isOfficialAcpOnly()) {
+      throw new Error("Antigravity agentapi is disabled in Official ACP Only mode.");
+    }
     const lsExe = findLsExe();
     if (!lsExe) {
       throw new Error("Antigravity language_server binary not found on this machine.");
@@ -367,9 +406,47 @@ export function createAntigravityAdapter({
     },
 
     probe() {
-      const lsExe = findLsExe();
       const agyCli = findAgyCli();
-      const desktopExe = lsExe || findBundledAppExecutable("antigravity");
+      if (isOfficialAcpOnly()) {
+        const available = Boolean(agyCli);
+        const baseProbe = {
+          engine: "antigravity",
+          available,
+          installed: available,
+          running: available,
+          cliInstalled: available,
+          cliReady: available,
+          desktopInstalled: false,
+          desktopRunning: false,
+          desktopExecutable: "",
+          supportsPush: available,
+          foregroundPush: false,
+          queueSupported: false,
+          steerSupported: false,
+          interruptSupported: available,
+          bundledBin: available,
+          windowDetected: false,
+          hasAgyCli: available,
+          executable: agyCli || "",
+          dataDir: resolveDaemonDir(),
+          transport: available ? "acp" : "none",
+          foregroundHint: available
+            ? "Official ACP mode via agy acp (desktop hub disabled)"
+            : "Official ACP mode enabled; install agy CLI to use Antigravity",
+          detail: available
+            ? "Antigravity official ACP mode (agy acp)"
+            : "Antigravity official ACP mode enabled, but agy CLI not installed",
+        };
+        const onPath = agyCli ? Boolean(findExecutableOnPath(["agy"])) : true;
+        const availability = evaluateEngineAvailability(baseProbe, {
+          onPath,
+          cliEntry: agyCli || "",
+        });
+        return applyAvailabilityToProbe(baseProbe, availability);
+      }
+      const lsExe = findLsExe();
+      const guiExe = findBundledAppExecutable("antigravity");
+      const desktopExe = lsExe || guiExe;
       const hub = lsExe ? findActiveHub() : null;
       const agentApiReady = Boolean(lsExe && hub);
       const win = winState.get();
@@ -387,9 +464,12 @@ export function createAntigravityAdapter({
         cliReady: Boolean(agyCli),
         desktopInstalled,
         desktopRunning,
+        desktopExecutable: guiExe || "",
         supportsPush: available,
         foregroundPush: Boolean(agentApiReady || windowDetected),
         queueSupported: agentApiReady,
+        steerSupported: Boolean(agentApiReady || (!agyCli && windowDetected)),
+        interruptSupported: Boolean(agentApiReady || agyCli || windowDetected),
         bundledBin: Boolean(lsExe || agyCli),
         windowDetected,
         hasAgyCli: Boolean(agyCli),
@@ -424,7 +504,8 @@ export function createAntigravityAdapter({
     listSessions({ limit = 10 } = {}) {
       const brainDir = resolveBrainDir();
       if (!existsSync(brainDir)) return [];
-      const agentApiReady = Boolean(findLsExe() && findActiveHub());
+      const officialAcpOnly = isOfficialAcpOnly();
+      const agentApiReady = !officialAcpOnly && Boolean(findLsExe() && findActiveHub());
       const agyCli = findAgyCli();
       const pushReady = Boolean(agentApiReady || agyCli);
       let dirs = [];
@@ -460,7 +541,7 @@ export function createAntigravityAdapter({
           supportsPush: pushReady,
           foregroundPush: agentApiReady,
           queueSupported: agentApiReady,
-          transport: agentApiReady ? "agentapi" : agyCli ? "agy_cli" : "none",
+          transport: agentApiReady ? "agentapi" : agyCli ? (officialAcpOnly ? "acp" : "agy_cli") : "none",
           updatedAt: new Date(mtimeMs || d.mtimeMs).toISOString(),
           preview: inferred.summary.slice(0, 140),
         };
@@ -501,18 +582,27 @@ export function createAntigravityAdapter({
     },
 
     async registerWorkspace(projectDir) {
-      const activeHub = findActiveHub();
-      if (!activeHub || !projectDir) return null;
+      if (!projectDir) return null;
       const resolvedDir = resolveCwdPath(projectDir);
-      const stdUri = toStandardFileUri(resolvedDir);
-      const ok = await callConnectRpc(activeHub, "AddTrackedWorkspace", { workspace: resolvedDir })
-        .then(() => true)
-        .catch(() =>
-          callConnectRpc(activeHub, "AddTrackedWorkspace", { workspace: stdUri })
-            .then(() => true)
-            .catch(() => false)
-        );
-      return ok ? { ok: true, workspace: resolvedDir } : null;
+      const configRes = ensureAntigravityConfigProjectRegistered(resolvedDir, resolvedHomeDir);
+      const activeHub = findActiveHub();
+      let rpcOk = false;
+      if (activeHub) {
+        const stdUri = toStandardFileUri(resolvedDir);
+        rpcOk = await callConnectRpc(activeHub, "AddTrackedWorkspace", { workspace: resolvedDir })
+          .then(() => true)
+          .catch(() =>
+            callConnectRpc(activeHub, "AddTrackedWorkspace", { workspace: stdUri })
+              .then(() => true)
+              .catch(() => false)
+          );
+      }
+      if (!rpcOk && !configRes.updated && !configRes.alreadyPresent) return null;
+      return {
+        ok: true,
+        workspace: resolvedDir,
+        ...(configRes.projectId ? { projectId: configRes.projectId } : {}),
+      };
     },
 
     async dispatch({ prompt, cwd, title = "MCP Agent Task", model = "", effort = "", profile = "", mode = "", headless = false, taskId, store }) {
@@ -608,21 +698,10 @@ export function createAntigravityAdapter({
                     20_000
                   );
                 } catch {
-                  try {
-                    const fallbackSendArgs = [
-                      "send-message",
-                      `--title=${title || "MCP Agent Task"}`,
-                      "--as-user",
-                    ];
-                    if (resolvedModel.slugModel) fallbackSendArgs.push(`--model=${resolvedModel.slugModel}`);
-                    fallbackSendArgs.push(cascadeId, prompt);
-                    await runAgentApi(fallbackSendArgs, 20_000);
-                  } catch {
-                    await runAgentApi(
-                      ["send-message", `--title=${title || "MCP Agent Task"}`, cascadeId, prompt],
-                      20_000
-                    );
-                  }
+                  const fallbackSendArgs = ["send-message", `--title=${title || "MCP Agent Task"}`];
+                  if (resolvedModel.slugModel) fallbackSendArgs.push(`--model=${resolvedModel.slugModel}`);
+                  fallbackSendArgs.push(cascadeId, prompt);
+                  await runAgentApi(fallbackSendArgs, 20_000);
                 }
                 return {
                   sessionId: cascadeId,
@@ -735,12 +814,51 @@ export function createAntigravityAdapter({
       if (!task.sessionId) {
         return { status: task.status, statusMessage: task.statusMessage };
       }
+      const activeHubForInspect = findActiveHub();
+      if (activeHubForInspect && isUuid(task.sessionId)) {
+        try {
+          const trajRes = await callConnectRpc(
+            activeHubForInspect,
+            "GetCascadeTrajectory",
+            { cascadeId: task.sessionId },
+            5_000
+          );
+          const live = extractAntigravityLiveInteraction(trajRes, task.sessionId);
+          if (live.waiting) {
+            const summary =
+              live.pendingPermission?.title ||
+              live.pendingQuestion?.questions?.[0]?.question ||
+              "Waiting for user confirmation";
+            return {
+              status: "input_required",
+              statusMessage: summary.slice(0, 200),
+              inputRequests: live.pendingPermission
+                ? { antigravity_permission: live.pendingPermission }
+                : live.pendingQuestion
+                ? { antigravity_question: live.pendingQuestion }
+                : { approval: { kind: "approval", summary } },
+            };
+          }
+          if (live.running) {
+            const tailRunning = readTranscriptTail(task.sessionId, 8, resolveBrainDir());
+            const inferredRunning = inferAntigravityState(tailRunning.entries, tailRunning.mtimeMs, getNow());
+            return {
+              status: "working",
+              statusMessage: inferredRunning.summary.slice(0, 200) || "Antigravity conversation is running",
+            };
+          }
+        } catch {
+          // Fall through to metadata + transcript inspection.
+        }
+      }
       let metadataText = "";
-      try {
-        const { stdout } = await runAgentApi(["get-conversation-metadata", task.sessionId], 10_000);
-        metadataText = stdout.trim();
-      } catch {
-        // Fallback purely to transcript if metadata call fails transiently.
+      if (!isOfficialAcpOnly()) {
+        try {
+          const { stdout } = await runAgentApi(["get-conversation-metadata", task.sessionId], 10_000);
+          metadataText = stdout.trim();
+        } catch {
+          // Fallback purely to transcript if metadata call fails transiently.
+        }
       }
       const nowMs = getNow();
       const tail = readTranscriptTail(task.sessionId, 16, resolveBrainDir());
@@ -815,6 +933,232 @@ export function createAntigravityAdapter({
       };
     },
 
+    async getLiveInteraction(sessionId) {
+      const cleanSid = String(sessionId || "").trim();
+      if (!cleanSid || !isUuid(cleanSid)) {
+        return {
+          sessionId: cleanSid,
+          trajectoryId: "",
+          runStatus: "",
+          running: false,
+          waiting: false,
+          stepIndex: -1,
+          pendingPermission: null,
+          pendingQuestion: null,
+        };
+      }
+      const activeHub = findActiveHub();
+      if (!activeHub) {
+        return {
+          sessionId: cleanSid,
+          trajectoryId: "",
+          runStatus: "",
+          running: false,
+          waiting: false,
+          stepIndex: -1,
+          pendingPermission: null,
+          pendingQuestion: null,
+        };
+      }
+      const trajRes = await callConnectRpc(activeHub, "GetCascadeTrajectory", { cascadeId: cleanSid }, 5_000);
+      return extractAntigravityLiveInteraction(trajRes, cleanSid);
+    },
+
+    async getAllLiveStatuses({ maxDetailProbes = 12 } = {}) {
+      const activeHub = findActiveHub();
+      if (!activeHub) return null;
+      const allRes = await callConnectRpc(activeHub, "GetAllCascadeTrajectories", {}, 2_500);
+      const summaries =
+        allRes?.trajectorySummaries && typeof allRes.trajectorySummaries === "object"
+          ? allRes.trajectorySummaries
+          : {};
+      const bySessionId = new Map();
+      const activeCandidates = [];
+      for (const [rawId, meta] of Object.entries(summaries)) {
+        const sid = String(rawId || "").trim();
+        if (!sid || !meta || typeof meta !== "object") continue;
+        const runStatus = String(meta.status || "").trim();
+        const isWaiting = /WAITING/i.test(runStatus);
+        const isRunning = !isWaiting && /RUNNING|IN_PROGRESS/i.test(runStatus);
+        const isIdle = !isWaiting && !isRunning && /IDLE|COMPLETED|DONE/i.test(runStatus);
+        const lastModifiedMs = Date.parse(String(meta.lastModifiedTime || "")) || 0;
+        const entry = {
+          sessionId: sid,
+          trajectoryId: String(meta.trajectoryId || "").trim(),
+          runStatus,
+          running: isRunning,
+          waiting: isWaiting,
+          idle: isIdle,
+          lastModifiedMs,
+          stepIndex: -1,
+          pendingPermission: null,
+          pendingQuestion: null,
+        };
+        bySessionId.set(sid, entry);
+        if (isRunning || isWaiting) {
+          activeCandidates.push(entry);
+        }
+      }
+      if (activeCandidates.length > 0 && maxDetailProbes > 0) {
+        activeCandidates.sort((a, b) => (b.lastModifiedMs || 0) - (a.lastModifiedMs || 0));
+        const toProbe = activeCandidates.slice(0, maxDetailProbes);
+        await Promise.allSettled(
+          toProbe.map(async (item) => {
+            const trajRes = await callConnectRpc(
+              activeHub,
+              "GetCascadeTrajectory",
+              { cascadeId: item.sessionId },
+              2_500
+            );
+            const live = extractAntigravityLiveInteraction(trajRes, item.sessionId);
+            if (!live) return;
+            bySessionId.set(item.sessionId, {
+              ...item,
+              ...live,
+              lastModifiedMs: item.lastModifiedMs,
+            });
+          })
+        );
+      }
+      return {
+        fetchedAt: Date.now(),
+        bySessionId,
+      };
+    },
+
+    async respondToInteraction({
+      sessionId,
+      trajectoryId = "",
+      stepIndex,
+      interactionType = "",
+      optionId = "",
+      allow,
+      scope = "",
+      cancelled = false,
+      userDenyInstruction = "",
+      absolutePathUri = "",
+      proposedCommandLine = "",
+      responses = null,
+    } = {}) {
+      const cleanSid = String(sessionId || "").trim();
+      if (!cleanSid || !isUuid(cleanSid)) {
+        throw new Error("Invalid Antigravity session ID.");
+      }
+      const activeHub = findActiveHub();
+      if (!activeHub) {
+        throw new Error("Antigravity desktop daemon is not running.");
+      }
+      let resolvedTrajId = String(trajectoryId || "").trim();
+      let resolvedStepIndex = Number.isInteger(Number(stepIndex)) ? Number(stepIndex) : -1;
+      let resolvedType = String(interactionType || "").trim();
+      let resolvedAbsUri = String(absolutePathUri || "").trim();
+      let resolvedCmd = String(proposedCommandLine || "").trim();
+      let resolvedResponses = responses;
+
+      if (!resolvedTrajId || resolvedStepIndex < 0 || !resolvedType) {
+        const trajRes = await callConnectRpc(activeHub, "GetCascadeTrajectory", { cascadeId: cleanSid }, 5_000);
+        const live = extractAntigravityLiveInteraction(trajRes, cleanSid);
+        if (!live.waiting) {
+          return { ok: false, error: "当前会话没有待确认的 Antigravity 交互请求" };
+        }
+        resolvedTrajId = resolvedTrajId || live.trajectoryId;
+        if (resolvedStepIndex < 0) resolvedStepIndex = live.stepIndex;
+        if (!resolvedType) {
+          resolvedType = live.pendingQuestion
+            ? "ask_question"
+            : live.pendingPermission?.interactionType || "permission";
+        }
+        if (!resolvedAbsUri && live.pendingPermission?.absolutePathUri) {
+          resolvedAbsUri = live.pendingPermission.absolutePathUri;
+        }
+        if (!resolvedCmd && live.pendingPermission?.proposedCommandLine) {
+          resolvedCmd = live.pendingPermission.proposedCommandLine;
+        }
+        if (resolvedType === "ask_question" && !Array.isArray(resolvedResponses) && live.pendingQuestion?.questions) {
+          resolvedResponses = live.pendingQuestion.questions.map((q) => ({
+            question: q.question,
+            options: q.options,
+            isMultiSelect: q.multiSelect,
+            selectedOptionIds: [],
+            writeInResponse: "",
+            skipped: false,
+          }));
+        }
+      }
+
+      const interaction = buildAntigravityInteractionPayload({
+        trajectoryId: resolvedTrajId,
+        stepIndex: resolvedStepIndex,
+        interactionType: resolvedType,
+        optionId,
+        allow,
+        scope,
+        cancelled,
+        userDenyInstruction,
+        absolutePathUri: resolvedAbsUri,
+        proposedCommandLine: resolvedCmd,
+        responses: resolvedResponses,
+      });
+
+      await callConnectRpc(
+        activeHub,
+        "HandleCascadeUserInteraction",
+        {
+          cascadeId: cleanSid,
+          interaction,
+        },
+        15_000
+      );
+
+      return {
+        ok: true,
+        engine: "antigravity",
+        sessionId: cleanSid,
+        trajectoryId: resolvedTrajId,
+        stepIndex: resolvedStepIndex,
+        interactionType: resolvedType,
+      };
+    },
+
+    async getPermissionSettings() {
+      const activeHub = findActiveHub();
+      if (!activeHub) {
+        return {
+          available: false,
+          preset: "",
+          presetEnum: "",
+          artifactReviewMode: "",
+          presets: ANTIGRAVITY_PERMISSION_PRESETS.map((p) => p.id),
+        };
+      }
+      const res = await callConnectRpc(activeHub, "GetPermissionSettings", {}, 5_000);
+      const presetEnum = String(res?.globalPreset || "").trim();
+      return {
+        available: true,
+        preset: normalizeAntigravityPresetFromEnum(presetEnum),
+        presetEnum,
+        artifactReviewMode: String(res?.globalArtifactReviewMode || "").trim(),
+        presets: ANTIGRAVITY_PERMISSION_PRESETS.map((p) => p.id),
+      };
+    },
+
+    async updatePermissionSettings({ preset = "" } = {}) {
+      const presetEnum = resolveAntigravityPresetToEnum(preset);
+      if (!presetEnum) {
+        throw new Error(`Unsupported Antigravity permission preset: ${preset}`);
+      }
+      const activeHub = findActiveHub();
+      if (!activeHub) {
+        throw new Error("Antigravity desktop daemon is not running.");
+      }
+      await callConnectRpc(activeHub, "UpdatePermissionSettings", { preset: presetEnum }, 8_000);
+      return {
+        ok: true,
+        preset: normalizeAntigravityPresetFromEnum(presetEnum),
+        presetEnum,
+      };
+    },
+
     async getSessionStatus(sessionId) {
       const cleanSid = String(sessionId || "").trim();
       if (!cleanSid || !isUuid(cleanSid)) {
@@ -824,7 +1168,31 @@ export function createAntigravityAdapter({
       let metaWaiting = false;
       let metaKnownIdle = false;
       const hasBrainDir = existsSync(path.join(resolveBrainDir(), cleanSid));
-      if (hasBrainDir && findLsExe() && findActiveHub()) {
+      const activeHub = findActiveHub();
+      if (hasBrainDir && activeHub) {
+        try {
+          const trajRes = await callConnectRpc(activeHub, "GetCascadeTrajectory", { cascadeId: cleanSid }, 4_000);
+          const live = extractAntigravityLiveInteraction(trajRes, cleanSid);
+          if (live.waiting) {
+            return {
+              status: "waiting",
+              busy: true,
+              waiting: true,
+              reason: "antigravity live trajectory waiting confirmation",
+              pendingPermission: live.pendingPermission,
+              pendingQuestion: live.pendingQuestion,
+            };
+          }
+          if (live.running) {
+            metaRunning = true;
+          } else if (live.runStatus && /IDLE|DONE|COMPLETED|CANCEL/i.test(live.runStatus)) {
+            metaKnownIdle = true;
+          }
+        } catch {
+          // Fall back to agentapi metadata probe below.
+        }
+      }
+      if (!metaRunning && !metaKnownIdle && hasBrainDir && findLsExe() && activeHub) {
         try {
           const { stdout } = await runAgentApi(["get-conversation-metadata", cleanSid], 5_000);
           const text = String(stdout || "").trim();
@@ -856,6 +1224,112 @@ export function createAntigravityAdapter({
       return { status: "idle", busy: false, waiting: false };
     },
 
+    async steer({
+      targetId,
+      title = "Steering Guidance",
+      message,
+      cwd = "",
+      model = "",
+      effort = "",
+      asUser = true,
+      headless = false,
+    }) {
+      const cleanTargetId = String(targetId || "").trim();
+      if (isOfficialAcpOnly()) {
+        return { supported: false, reason: "antigravity_official_acp_only" };
+      }
+      const activeHub = findActiveHub();
+      const agentApiReady = Boolean(findLsExe() && activeHub);
+      const canUseLiveRpc =
+        Boolean(activeHub) &&
+        (typeof execAgentApiOverride !== "function" || typeof fetchOverride === "function");
+      if (!headless && cleanTargetId && isUuid(cleanTargetId) && agentApiReady) {
+        if (canUseLiveRpc) {
+          const live = await this.getLiveInteraction(cleanTargetId).catch(() => null);
+          if (live?.waiting) {
+            return { supported: false, reason: "waiting_interaction" };
+          }
+          if (asUser !== false) {
+            try {
+              const resolvedModel = await resolveModelForCall({
+                model,
+                effort,
+                activeHub,
+                allowDefaultFallback: true,
+              });
+              let enumPlanModel = resolvedModel.enumModel || "";
+              if (!enumPlanModel && findLsExe()) {
+                try {
+                  const { stdout } = await runAgentApi(["get-conversation-metadata", cleanTargetId], 5_000);
+                  const meta = JSON.parse(String(stdout || "{}"));
+                  enumPlanModel = extractAntigravityPlanModelFromMetadata(meta);
+                } catch {}
+              }
+              if (!enumPlanModel) {
+                enumPlanModel = readAntigravityDefaultPlanModel(resolvedHomeDir);
+              }
+              if (enumPlanModel) {
+                const baseline = captureTranscriptBaseline(cleanTargetId, resolveBrainDir(), getNow());
+                await callConnectRpc(
+                  activeHub,
+                  "SendUserCascadeMessage",
+                  {
+                    cascadeId: cleanTargetId,
+                    items: [{ text: message }],
+                    metadata: { ideName: "antigravity" },
+                    cascadeConfig: {
+                      plannerConfig: {
+                        planModel: enumPlanModel,
+                      },
+                    },
+                  },
+                  20_000
+                );
+                return {
+                  delivered: true,
+                  transport: "agentapi_connectrpc",
+                  foregroundVisible: true,
+                  asUser: true,
+                  output: `Steered Antigravity conversation (${cleanTargetId.slice(0, 8)})`,
+                  baseline,
+                  steered: true,
+                  steerStrategy: "agentapi_inject",
+                };
+              }
+            } catch {
+              // Fall back to agentapi send-message below if direct Connect-RPC fails.
+            }
+          }
+        }
+        const res = await this.pushMessage({
+          targetId: cleanTargetId,
+          title,
+          message,
+          cwd,
+          model,
+          effort,
+          asUser,
+          headless: false,
+          noCliFallback: true,
+        });
+        if (!res?.delivered || res?.transport === "agy_cli") {
+          return { supported: false, reason: "antigravity_live_inject_failed" };
+        }
+        return {
+          ...res,
+          steered: true,
+          steerStrategy: "agentapi_inject",
+        };
+      }
+      if (!headless && !agentApiReady && !findAgyCli()) {
+        await winState.refresh();
+        if (winState.get().detected && cuaClient) {
+          return await pushViaCua({ engine: "antigravity", message, title, cwd, mode: "steer", cuaClient });
+        }
+      }
+      return { supported: false, reason: "antigravity_daemon_offline" };
+    },
+
     async pushMessage({
       targetId,
       title = "External Notification",
@@ -865,6 +1339,7 @@ export function createAntigravityAdapter({
       effort = "",
       asUser = true,
       headless = false,
+      noCliFallback = false,
       taskId = null,
       store = null,
     }) {
@@ -894,8 +1369,9 @@ export function createAntigravityAdapter({
       }
 
       const baseline = captureTranscriptBaseline(cleanTargetId, resolveBrainDir(), getNow());
-      const activeHub = findActiveHub();
-      const agentApiReady = Boolean(findLsExe() && activeHub);
+      const officialAcpOnly = isOfficialAcpOnly();
+      const activeHub = officialAcpOnly ? null : findActiveHub();
+      const agentApiReady = !officialAcpOnly && Boolean(findLsExe() && activeHub);
       const agyCli = findAgyCli();
       const hasExplicitModelOrEffort = Boolean(String(model || "").trim() || String(effort || "").trim());
       const resolvedFollowUp = hasExplicitModelOrEffort
@@ -905,36 +1381,14 @@ export function createAntigravityAdapter({
             activeHub,
             allowDefaultFallback: Boolean(String(effort || "").trim()),
           })
-        : { slugModel: "", effort: "" };
+        : { slugModel: "", enumModel: "", effort: "" };
 
       const sendViaAgentApi = async () => {
         const cleanTitle = title || "External Notification";
-        const wantAsUser = asUser !== false;
-        if (wantAsUser) {
-          const asUserArgs = ["send-message", `--title=${cleanTitle}`, "--as-user"];
-          if (resolvedFollowUp.slugModel) asUserArgs.push(`--model=${resolvedFollowUp.slugModel}`);
-          asUserArgs.push(cleanTargetId, message);
-          try {
-            const { stdout, stderr } = await runAgentApi(asUserArgs, 20_000);
-            const rawOut = `${stdout}\n${stderr}`.trim();
-            return {
-              delivered: true,
-              transport: "agentapi",
-              foregroundVisible: true,
-              asUser: true,
-              output: isAntigravityRpcEnvelope(rawOut)
-                ? `Dispatched message to Antigravity (${cleanTargetId.slice(0, 8)})`
-                : rawOut.slice(0, 400),
-              baseline,
-            };
-          } catch {
-            // Older language_server or non-sidecar context may reject --as-user; retry without it.
-          }
-        }
-        const { stdout, stderr } = await runAgentApi(
-          ["send-message", `--title=${cleanTitle}`, cleanTargetId, message],
-          20_000
-        );
+        const sendArgs = ["send-message", `--title=${cleanTitle}`];
+        if (resolvedFollowUp.slugModel) sendArgs.push(`--model=${resolvedFollowUp.slugModel}`);
+        sendArgs.push(cleanTargetId, message);
+        const { stdout, stderr } = await runAgentApi(sendArgs, 20_000);
         const rawOut = `${stdout}\n${stderr}`.trim();
         return {
           delivered: true,
@@ -948,7 +1402,61 @@ export function createAntigravityAdapter({
         };
       };
 
-      if (!headless && cleanTargetId && agentApiReady) {
+      const canUseLiveRpc =
+        Boolean(activeHub) &&
+        (typeof execAgentApiOverride !== "function" || typeof fetchOverride === "function");
+
+      if (!officialAcpOnly && !headless && cleanTargetId && agentApiReady) {
+        if (asUser !== false && canUseLiveRpc) {
+          try {
+            const resolvedModel = hasExplicitModelOrEffort
+              ? resolvedFollowUp
+              : await resolveModelForCall({
+                  model,
+                  effort,
+                  activeHub,
+                  allowDefaultFallback: true,
+                });
+            let enumPlanModel = resolvedModel.enumModel || "";
+            if (!enumPlanModel && findLsExe()) {
+              try {
+                const { stdout } = await runAgentApi(["get-conversation-metadata", cleanTargetId], 5_000);
+                const meta = JSON.parse(String(stdout || "{}"));
+                enumPlanModel = extractAntigravityPlanModelFromMetadata(meta);
+              } catch {}
+            }
+            if (!enumPlanModel) {
+              enumPlanModel = readAntigravityDefaultPlanModel(resolvedHomeDir);
+            }
+            if (enumPlanModel) {
+              await callConnectRpc(
+                activeHub,
+                "SendUserCascadeMessage",
+                {
+                  cascadeId: cleanTargetId,
+                  items: [{ text: message }],
+                  metadata: { ideName: "antigravity" },
+                  cascadeConfig: {
+                    plannerConfig: {
+                      planModel: enumPlanModel,
+                    },
+                  },
+                },
+                20_000
+              );
+              return {
+                delivered: true,
+                transport: "agentapi_connectrpc",
+                foregroundVisible: true,
+                asUser: true,
+                output: `Dispatched user message to Antigravity (${cleanTargetId.slice(0, 8)})`,
+                baseline,
+              };
+            }
+          } catch {
+            // Fall back to agentapi send-message below if ConnectRPC fails.
+          }
+        }
         try {
           return await sendViaAgentApi();
         } catch (err) {
@@ -959,11 +1467,11 @@ export function createAntigravityAdapter({
             }
             throw err;
           }
-          if (!agyCli) throw err;
+          if (!agyCli || noCliFallback) throw err;
         }
       }
 
-      if (agyCli && cleanTargetId) {
+      if (agyCli && cleanTargetId && !noCliFallback) {
         const guard = await guardMacAppQuarantine({
           engine: "antigravity",
           bin: agyCli,
@@ -1003,6 +1511,17 @@ export function createAntigravityAdapter({
         throw new Error("Antigravity agy CLI failed to spawn.");
       }
 
+      if (officialAcpOnly) {
+        throw createStructuredError(
+          "Antigravity official ACP mode requires agy CLI for follow-up messages.",
+          {
+            engine: "antigravity",
+            issue: "not_installed",
+            nextStep: "Install agy CLI or disable Antigravity Official ACP Only mode.",
+          }
+        );
+      }
+
       return sendViaAgentApi();
     },
 
@@ -1036,7 +1555,7 @@ export function createAntigravityAdapter({
           }
         }
       }
-      if (sessionId && reason) {
+      if (!isOfficialAcpOnly() && sessionId && reason) {
         await runAgentApi(
           ["send-message", "--title=Task Cancelled", sessionId, `[Cancelled] ${reason}`],
           10_000

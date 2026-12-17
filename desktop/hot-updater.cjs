@@ -10,19 +10,55 @@ const { countActiveAgentTasks } = require("../src/core/update-state.cjs");
 
 const execFileAsync = promisify(execFile);
 
+function parseSemverParts(raw) {
+  const clean = String(raw || "0.0.0")
+    .trim()
+    .replace(/^v/i, "")
+    .split("+")[0];
+  const dashIdx = clean.indexOf("-");
+  const coreStr = dashIdx >= 0 ? clean.slice(0, dashIdx) : clean;
+  const preStr = dashIdx >= 0 ? clean.slice(dashIdx + 1) : "";
+  const core = coreStr.split(".").map((n) => parseInt(n, 10) || 0);
+  const pre = preStr
+    ? preStr
+        .split(".")
+        .map((part) => part.trim())
+        .filter(Boolean)
+    : [];
+  return { core, pre };
+}
+
 function compareSemver(a, b) {
-  const pa = String(a || "0.0.0")
-    .replace(/^v/i, "")
-    .split(".")
-    .map((n) => parseInt(n, 10) || 0);
-  const pb = String(b || "0.0.0")
-    .replace(/^v/i, "")
-    .split(".")
-    .map((n) => parseInt(n, 10) || 0);
+  const pa = parseSemverParts(a);
+  const pb = parseSemverParts(b);
   for (let i = 0; i < 3; i += 1) {
-    if ((pa[i] || 0) !== (pb[i] || 0)) {
-      return (pa[i] || 0) > (pb[i] || 0) ? 1 : -1;
+    if ((pa.core[i] || 0) !== (pb.core[i] || 0)) {
+      return (pa.core[i] || 0) > (pb.core[i] || 0) ? 1 : -1;
     }
+  }
+  const aHasPre = pa.pre.length > 0;
+  const bHasPre = pb.pre.length > 0;
+  if (!aHasPre && !bHasPre) return 0;
+  if (!aHasPre && bHasPre) return 1;
+  if (aHasPre && !bHasPre) return -1;
+  const len = Math.max(pa.pre.length, pb.pre.length);
+  for (let i = 0; i < len; i += 1) {
+    if (i >= pa.pre.length) return -1;
+    if (i >= pb.pre.length) return 1;
+    const ia = pa.pre[i];
+    const ib = pb.pre[i];
+    if (ia === ib) continue;
+    const aNum = /^\d+$/.test(ia);
+    const bNum = /^\d+$/.test(ib);
+    if (aNum && bNum) {
+      const na = Number(ia);
+      const nb = Number(ib);
+      if (na !== nb) return na > nb ? 1 : -1;
+      continue;
+    }
+    if (aNum && !bNum) return -1;
+    if (!aNum && bNum) return 1;
+    return ia > ib ? 1 : -1;
   }
   return 0;
 }
@@ -52,13 +88,16 @@ function readPackagedBinVersions(pkg = null, appDir = "") {
   return null;
 }
 
+// b6 ABI semantics: app-delta archives always ship node_modules, so direct dependency versions do
+// not affect the runtime ABI. Hash only the exact Electron version plus the resources/bin versions
+// (a patch/major Electron bump or a bundled binary bump must invalidate hot updates). Bumping b5 -> b6
+// also automatically routes older v0.3.0-beta.21..beta.23 clients past their broken smoke-check onto
+// the silent full installer (MSI/Portable/macOS ZIP) on next update check.
 function computeRuntimeAbi(pkg, electronVersion, binVersions = null) {
-  const electronMajor = String(electronVersion || "")
+  const electronExact = String(electronVersion || "")
     .replace(/^[^\d]*/, "")
-    .split(".")[0] || "0";
-  const deps = Object.entries((pkg && pkg.dependencies) || {})
-    .filter(([k]) => k !== "cloudflared")
-    .sort(([a], [b]) => a.localeCompare(b));
+    .trim();
+  const electronMajor = electronExact.split(".")[0] || "0";
   const resolvedBins =
     binVersions && typeof binVersions === "object" && !Array.isArray(binVersions)
       ? Object.keys(binVersions)
@@ -68,16 +107,20 @@ function computeRuntimeAbi(pkg, electronVersion, binVersions = null) {
             return acc;
           }, {})
       : readPackagedBinVersions(pkg);
-  const hashPayload =
-    resolvedBins && Object.keys(resolvedBins).length > 0 ? { deps, bins: resolvedBins } : deps;
+  const hashPayload = {
+    electron: electronExact || "0.0.0",
+    ...(resolvedBins && Object.keys(resolvedBins).length > 0 ? { bins: resolvedBins } : {}),
+  };
   const digest = crypto.createHash("sha256").update(JSON.stringify(hashPayload)).digest("hex").slice(0, 16);
-  return `abi-e${electronMajor}-b4-${digest}`;
+  return `abi-e${electronMajor}-b6-${digest}`;
 }
 
 function computeMainProcessHash(appDir) {
   if (!appDir) return "";
   const h = crypto.createHash("sha256");
-  for (const rel of ["desktop/main.cjs", "desktop/preload.cjs", "desktop/hot-updater.cjs"]) {
+  const coreFiles = ["desktop/main.cjs", "desktop/preload.cjs", "desktop/hot-updater.cjs"];
+  const coreSet = new Set(coreFiles);
+  for (const rel of coreFiles) {
     const fp = path.join(appDir, rel);
     if (!fs.existsSync(fp)) return "";
     const norm = fs.readFileSync(fp, "utf8").replace(/\r\n/g, "\n");
@@ -85,7 +128,19 @@ function computeMainProcessHash(appDir) {
     h.update(norm);
     h.update("\n");
   }
-  for (const optRel of ["desktop/perf-profile.cjs", "desktop/runtime-manager.cjs", "desktop/device-icon.cjs", "desktop/mac-menu.cjs"]) {
+  const desktopDir = path.join(appDir, "desktop");
+  let extraDesktopFiles = [];
+  try {
+    extraDesktopFiles = fs
+      .readdirSync(desktopDir, { withFileTypes: true })
+      .filter((ent) => ent.isFile() && ent.name.endsWith(".cjs"))
+      .map((ent) => `desktop/${ent.name}`)
+      .filter((rel) => !coreSet.has(rel))
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  } catch {
+    extraDesktopFiles = [];
+  }
+  for (const optRel of extraDesktopFiles) {
     const optFile = path.join(appDir, optRel);
     if (fs.existsSync(optFile)) {
       const norm = fs.readFileSync(optFile, "utf8").replace(/\r\n/g, "\n");
@@ -204,52 +259,118 @@ function cleanupLegacyHotUpdateArtifacts(dataDir) {
 }
 
 /**
+ * Remove legacy electron-updater cache directory (e.g. %LOCALAPPDATA%\local-mcp-updater\installer.exe).
+ */
+function cleanupLegacyElectronUpdaterCache({
+  platform = process.platform,
+  env = process.env,
+  homeDir = os.homedir(),
+} = {}) {
+  const candidates = [];
+  if (platform === "win32") {
+    const localAppData = env?.LOCALAPPDATA || (homeDir ? path.win32.join(homeDir, "AppData", "Local") : "");
+    if (localAppData) {
+      candidates.push(path.win32.join(localAppData, "local-mcp-updater"));
+    }
+  } else if (platform === "darwin" && homeDir) {
+    candidates.push(
+      path.posix.join(homeDir, "Library", "Caches", "local-mcp-updater"),
+      path.posix.join(homeDir, "Library", "Application Support", "Caches", "local-mcp-updater")
+    );
+  } else if (homeDir) {
+    const xdgCache = env?.XDG_CACHE_HOME || path.posix.join(homeDir, ".cache");
+    candidates.push(path.posix.join(xdgCache, "local-mcp-updater"));
+  }
+
+  const removed = [];
+  for (const target of candidates) {
+    if (!target || !fs.existsSync(target)) continue;
+    const base = (platform === "win32" ? path.win32 : path.posix).basename(target).toLowerCase();
+    if (base !== "local-mcp-updater") continue;
+    if (isProtectedSystemOrUserRoot(target, { platform, env })) continue;
+    if (safeRemoveDirSync(target)) {
+      removed.push(target);
+    }
+  }
+  return { cleaned: removed.length > 0, removed };
+}
+
+/**
  * Clean up LKG backup and temporary staging directories after healthy boot confirmation.
  */
-function cleanupStaleLkgArtifacts({ execPath = "", mode = "installed", platform = process.platform, env = process.env } = {}) {
+function cleanupStaleLkgArtifacts({
+  execPath = "",
+  mode = "installed",
+  platform = process.platform,
+  env = process.env,
+  preservePaths = [],
+  skipStageDirs = false,
+} = {}) {
   if (platform !== "win32" || !execPath) return { cleaned: [] };
   const cleaned = [];
   const installDir = path.win32.dirname(path.win32.resolve(String(execPath)));
+  const preservedNorms = (Array.isArray(preservePaths) ? preservePaths : [])
+    .map((p) => normalizeCmpPath(p, platform))
+    .filter(Boolean);
+  const sep = platform === "win32" ? "\\" : "/";
+  const isPreservedTarget = (target) => {
+    const norm = normalizeCmpPath(target, platform);
+    if (!norm || preservedNorms.length === 0) return false;
+    return preservedNorms.some((p) => p === norm || p.startsWith(`${norm}${sep}`));
+  };
   const candidates = [];
   if (mode === "installed") {
     const safeCheck = validateSafeInstallDir(installDir, { expectedMode: "installed", env });
     if (safeCheck.ok) {
       candidates.push(path.win32.join(path.win32.dirname(safeCheck.resolved), "LocalMCP.lkg"));
-      try {
-        for (const entry of fs.readdirSync(path.win32.dirname(safeCheck.resolved), { withFileTypes: true })) {
-          if (entry.isDirectory() && entry.name.startsWith(".LocalMCP-stage-")) {
-            candidates.push(path.win32.join(path.win32.dirname(safeCheck.resolved), entry.name));
+      if (!skipStageDirs) {
+        try {
+          for (const entry of fs.readdirSync(path.win32.dirname(safeCheck.resolved), { withFileTypes: true })) {
+            if (entry.isDirectory() && entry.name.startsWith(".LocalMCP-stage-")) {
+              candidates.push(path.win32.join(path.win32.dirname(safeCheck.resolved), entry.name));
+            }
           }
-        }
-      } catch {}
+        } catch {}
+      }
     }
   } else if (mode === "portable") {
     const safeCheck = validateSafeInstallDir(installDir, { expectedMode: "portable", env });
     if (safeCheck.ok) {
       candidates.push(path.win32.join(safeCheck.resolved, ".LocalMCP-lkg"));
-      try {
-        for (const entry of fs.readdirSync(safeCheck.resolved, { withFileTypes: true })) {
-          if (entry.isDirectory() && entry.name.startsWith(".LocalMCP-stage-")) {
-            candidates.push(path.win32.join(safeCheck.resolved, entry.name));
+      if (!skipStageDirs) {
+        try {
+          for (const entry of fs.readdirSync(safeCheck.resolved, { withFileTypes: true })) {
+            if (entry.isDirectory() && entry.name.startsWith(".LocalMCP-stage-")) {
+              candidates.push(path.win32.join(safeCheck.resolved, entry.name));
+            }
           }
-        }
-      } catch {}
+        } catch {}
+      }
     }
   }
   const resDir = path.win32.join(installDir, "resources");
   candidates.push(path.win32.join(resDir, "app.lkg"));
-  try {
-    if (fs.existsSync(resDir)) {
-      for (const entry of fs.readdirSync(resDir, { withFileTypes: true })) {
-        if (entry.isDirectory() && entry.name.startsWith(".app-stage-")) {
-          candidates.push(path.win32.join(resDir, entry.name));
+  if (!skipStageDirs) {
+    try {
+      if (fs.existsSync(resDir)) {
+        for (const entry of fs.readdirSync(resDir, { withFileTypes: true })) {
+          if (entry.isDirectory() && entry.name.startsWith(".app-stage-")) {
+            candidates.push(path.win32.join(resDir, entry.name));
+          }
         }
       }
-    }
-  } catch {}
+    } catch {}
+  }
 
   for (const target of candidates) {
-    if (!target || !fs.existsSync(target) || isProtectedSystemOrUserRoot(target, { platform, env })) continue;
+    if (
+      !target ||
+      isPreservedTarget(target) ||
+      !fs.existsSync(target) ||
+      isProtectedSystemOrUserRoot(target, { platform, env })
+    ) {
+      continue;
+    }
     try {
       if (safeRemoveDirSync(target)) cleaned.push(target);
     } catch {}
@@ -767,6 +888,8 @@ function isSafeIdleWindow({
   dataDir,
   startedAtMs,
   isWindowActive,
+  lastWindowActiveAtMs = 0,
+  windowBlurGraceMs = 2 * 60 * 1000,
   now = new Date(),
   staleTaskMaxAgeMs = 6 * 60 * 60 * 1000,
 }) {
@@ -774,6 +897,9 @@ function isSafeIdleWindow({
     return { safe: false, reason: "window_active" };
   }
   const nowMs = now.getTime();
+  if (lastWindowActiveAtMs > 0 && nowMs - lastWindowActiveAtMs < windowBlurGraceMs) {
+    return { safe: false, reason: "window_recently_active" };
+  }
   if (nowMs - startedAtMs < 3 * 60 * 1000) {
     return { safe: false, reason: "recently_started" };
   }
@@ -1288,12 +1414,25 @@ function buildPsUpdaterSafetyHelpers() {
     "function Stop-LocalMcpProcessesInPrefix([string]$dirPath) {",
     "  $normPrefix = Normalize-DirPrefix $dirPath",
     "  if (-not $normPrefix) { return }",
-    "  foreach ($procName in @('LocalMCP', 'cloudflared', 'frpc', 'Everything', 'cua-driver', 'node')) {",
+    "  try {",
+    "    Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ForEach-Object {",
+    "      if ($_.ProcessId -and $_.ProcessId -ne $PID) {",
+    "        $execPath = ''",
+    "        try { $execPath = [string]$_.ExecutablePath } catch {}",
+    "        if ($execPath -and $execPath.ToLowerInvariant().StartsWith($normPrefix)) {",
+    "          Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue",
+    "        }",
+    "      }",
+    "    }",
+    "  } catch {}",
+    "  foreach ($procName in @('LocalMCP', 'cloudflared', 'frpc', 'Everything', 'cua-driver', 'cua-driver-uia', 'localmcp-tsfunnel', 'ssh', 'node')) {",
     "    Get-Process -Name $procName -ErrorAction SilentlyContinue | ForEach-Object {",
-    "      $procPath = ''",
-    "      try { $procPath = [string]$_.Path } catch {}",
-    "      if ($procPath -and $procPath.ToLowerInvariant().StartsWith($normPrefix)) {",
-    "        Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue",
+    "      if ($_.Id -ne $PID) {",
+    "        $procPath = ''",
+    "        try { $procPath = [string]$_.Path } catch {}",
+    "        if ($procPath -and $procPath.ToLowerInvariant().StartsWith($normPrefix)) {",
+    "          Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue",
+    "        }",
     "      }",
     "    }",
     "  }",
@@ -1481,17 +1620,25 @@ function buildPsInstalledPostHelpers() {
     "  try {",
     "    $wsh = New-Object -ComObject WScript.Shell",
     "    $hadDeadPubDesk = $false",
-    "    foreach ($pubLnk in @('C:\\Users\\Public\\Desktop\\本地智控.lnk', 'C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\本地智控.lnk')) {",
+    "    $hadLegacyUserDesk = $false",
+    "    foreach ($pubLnk in @('C:\\Users\\Public\\Desktop\\LocalMCP.lnk', 'C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\LocalMCP.lnk', 'C:\\Users\\Public\\Desktop\\本地智控.lnk', 'C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\本地智控.lnk')) {",
     "      if (Test-Path -LiteralPath $pubLnk) {",
     "        $psc = $wsh.CreateShortcut($pubLnk)",
     "        $ptp = [string]$psc.TargetPath",
-    "        if (-not $ptp -or -not (Test-Path -LiteralPath $ptp) -or ($ptp -ne $targetExe)) {",
+    "        $isLegacyPub = $pubLnk -like '*本地智控.lnk'",
+    "        if ($isLegacyPub -or -not $ptp -or -not (Test-Path -LiteralPath $ptp) -or ($ptp -ne $targetExe)) {",
     "          if ($pubLnk -like '*Desktop*') { $hadDeadPubDesk = $true }",
     "          Remove-Item -LiteralPath $pubLnk -Force -ErrorAction SilentlyContinue",
     "        }",
     "      }",
     "    }",
-    "    $smLnk = Join-Path ([Environment]::GetFolderPath('Programs')) '本地智控.lnk'",
+    "    foreach ($legUsr in @((Join-Path ([Environment]::GetFolderPath('Desktop')) '本地智控.lnk'), (Join-Path ([Environment]::GetFolderPath('Programs')) '本地智控.lnk'))) {",
+    "      if (Test-Path -LiteralPath $legUsr) {",
+    "        if ($legUsr -like '*Desktop*') { $hadLegacyUserDesk = $true }",
+    "        Remove-Item -LiteralPath $legUsr -Force -ErrorAction SilentlyContinue",
+    "      }",
+    "    }",
+    "    $smLnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'LocalMCP.lnk'",
     "    $smSc = if (Test-Path -LiteralPath $smLnk) { $wsh.CreateShortcut($smLnk) } else { $null }",
     "    if (-not $smSc -or -not $smSc.TargetPath -or -not (Test-Path -LiteralPath $smSc.TargetPath) -or ($smSc.TargetPath -ne $targetExe)) {",
     "      if (Test-Path -LiteralPath $smLnk) { Remove-Item -LiteralPath $smLnk -Force -ErrorAction SilentlyContinue }",
@@ -1501,10 +1648,10 @@ function buildPsInstalledPostHelpers() {
     "      $nsc.IconLocation = \"$targetExe,0\"",
     "      $nsc.Save()",
     "    }",
-    "    $dkLnk = Join-Path ([Environment]::GetFolderPath('Desktop')) '本地智控.lnk'",
+    "    $dkLnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'LocalMCP.lnk'",
     "    $dkExists = Test-Path -LiteralPath $dkLnk",
     "    $dkTp = if ($dkExists) { [string]($wsh.CreateShortcut($dkLnk).TargetPath) } else { '' }",
-    "    if (($dkExists -and (-not $dkTp -or -not (Test-Path -LiteralPath $dkTp) -or ($dkTp -ne $targetExe))) -or (-not $dkExists -and $hadDeadPubDesk)) {",
+    "    if (($dkExists -and (-not $dkTp -or -not (Test-Path -LiteralPath $dkTp) -or ($dkTp -ne $targetExe))) -or (-not $dkExists -and ($hadDeadPubDesk -or $hadLegacyUserDesk))) {",
     "      if ($dkExists) { Remove-Item -LiteralPath $dkLnk -Force -ErrorAction SilentlyContinue }",
     "      $dsc = $wsh.CreateShortcut($dkLnk)",
     "      $dsc.TargetPath = $targetExe",
@@ -1560,12 +1707,16 @@ function buildPsInstalledPostHelpers() {
     "    $zip.Dispose()",
     "  }",
     "}",
+    "$script:lastMoveError = ''",
     "function Move-DirectoryAtomicWithRetry([string]$srcPath, [string]$dstPath) {",
-    "  for ($r = 0; $r -lt 20; $r++) {",
+    "  $script:lastMoveError = ''",
+    "  for ($r = 0; $r -lt 24; $r++) {",
     "    try {",
     "      [System.IO.Directory]::Move($srcPath, $dstPath)",
     "      return $true",
     "    } catch {",
+    "      $script:lastMoveError = [string]$_.Exception.Message",
+    "      if ($r -eq 4 -or $r -eq 10) { Stop-LocalMcpProcessesInPrefix $srcPath }",
     "      Start-Sleep -Milliseconds 150",
     "    }",
     "  }",
@@ -1577,6 +1728,8 @@ function buildPsInstalledPostHelpers() {
 function buildWinCutoverOverlayPs() {
   return [
     "$ErrorActionPreference = 'SilentlyContinue'",
+    "$tempRoot = if ($env:TEMP -and $env:TEMP.Trim()) { $env:TEMP.Trim() } else { [System.IO.Path]::GetTempPath() }",
+    "if ($tempRoot -and (Test-Path -LiteralPath $tempRoot)) { try { Set-Location -LiteralPath $tempRoot } catch {}; try { [System.Environment]::CurrentDirectory = $tempRoot } catch {} }",
     "$lockFile = $env:__MCP_UPD_OVERLAY_LOCK",
     "$uiText = if ($env:__MCP_UPD_UI_TEXT) { $env:__MCP_UPD_UI_TEXT } else { 'LocalMCP · Updating...' }",
     "$theme = if ($env:__MCP_UPD_THEME -eq 'light') { 'light' } else { 'dark' }",
@@ -1665,6 +1818,7 @@ function buildWindowsSilentUpdateScript() {
     "$appData = Get-SafeEnvOrFolder $env:APPDATA 'ApplicationData'",
     "$localAppData = Get-SafeEnvOrFolder $env:LOCALAPPDATA 'LocalApplicationData'",
     "$tempRoot = if ($env:TEMP -and $env:TEMP.Trim()) { $env:TEMP.Trim() } else { [System.IO.Path]::GetTempPath() }",
+    "if ($tempRoot -and (Test-Path -LiteralPath $tempRoot)) { try { Set-Location -LiteralPath $tempRoot } catch {}; try { [System.Environment]::CurrentDirectory = $tempRoot } catch {} }",
     "$dataDir = if ($env:__MCP_UPD_DATA_DIR -and $env:__MCP_UPD_DATA_DIR.Trim()) { $env:__MCP_UPD_DATA_DIR.Trim() } elseif ($appData) { Join-Path $appData 'local-mcp' } else { '' }",
     "$logDir = if ($dataDir) { Join-Path $dataDir '.mcp-logs' } else { $tempRoot }",
     "New-Item -ItemType Directory -Force -Path $logDir | Out-Null",
@@ -1812,6 +1966,7 @@ function buildWindowsFastSwapScript() {
     "$appData = Get-SafeEnvOrFolder $env:APPDATA 'ApplicationData'",
     "$localAppData = Get-SafeEnvOrFolder $env:LOCALAPPDATA 'LocalApplicationData'",
     "$tempRoot = if ($env:TEMP -and $env:TEMP.Trim()) { $env:TEMP.Trim() } else { [System.IO.Path]::GetTempPath() }",
+    "if ($tempRoot -and (Test-Path -LiteralPath $tempRoot)) { try { Set-Location -LiteralPath $tempRoot } catch {}; try { [System.Environment]::CurrentDirectory = $tempRoot } catch {} }",
     "if (-not $dataDir) {",
     "  if ($mode -eq 'portable_zip' -and $installDir) { $dataDir = Join-Path $installDir 'data' }",
     "  elseif ($appData) { $dataDir = Join-Path $appData 'local-mcp' }",
@@ -1830,7 +1985,7 @@ function buildWindowsFastSwapScript() {
     "if (($env:__MCP_UPD_SILENT -ne '1') -and ($env:__MCP_UPD_SKIP_RELAUNCH -ne '1') -and $overlayScript -and (Test-Path -LiteralPath $overlayScript)) {",
     "  if ($overlayLock) { Set-Content -LiteralPath $overlayLock -Value '1' -Encoding ASCII -ErrorAction SilentlyContinue }",
     "  $overlayArgStr = (@('-NoLogo','-NoProfile','-NonInteractive','-WindowStyle','Hidden','-STA','-File',$overlayScript) | ForEach-Object { Format-WinProcessArg $_ }) -join ' '",
-    "  $overlayProc = Start-Process -FilePath 'powershell.exe' -ArgumentList $overlayArgStr -PassThru -WindowStyle Hidden",
+    "  $overlayProc = Start-Process -FilePath 'powershell.exe' -ArgumentList $overlayArgStr -WorkingDirectory $tempRoot -PassThru -WindowStyle Hidden",
     "}",
     "Write-UpdLog \"[fast-swap] start mode=$mode pid=$targetPid ver=$targetVer staged=$stagedRoot installDir=$installDir\"",
     "for ($i = 0; $i -lt 120; $i++) {",
@@ -1909,7 +2064,7 @@ function buildWindowsFastSwapScript() {
     "      Remove-SafeReparseOrTree (Join-Path $stagedRoot 'data')",
     "      Remove-SafeReparseOrTree $lkgDir",
     "      $hasLkg = Move-DirectoryAtomicWithRetry $installDir $lkgDir",
-    "      if (-not $hasLkg) { throw \"Failed to move $installDir to $lkgDir\" }",
+    "      if (-not $hasLkg) { throw \"Failed to move $installDir to $lkgDir ($($script:lastMoveError))\" }",
     "      if (-not (Move-DirectoryAtomicWithRetry $stagedRoot $installDir)) {",
     "        [void](Move-DirectoryAtomicWithRetry $lkgDir $installDir)",
     "        throw \"Failed to rename $stagedRoot to $installDir\"",
@@ -2025,9 +2180,11 @@ function buildWindowsFastSwapScript() {
 }
 
 function spawnDetachedWindowsPsScript({ scriptPath, env = process.env, spawnFn = spawn }) {
+  const safeCwd = path.dirname(scriptPath) || os.tmpdir();
   const vbsPath = `${scriptPath}.vbs`;
   const vbsBody = [
     'Set sh = CreateObject("WScript.Shell")',
+    `On Error Resume Next : sh.CurrentDirectory = "${safeCwd.replace(/"/g, '""')}" : On Error GoTo 0`,
     'sh.Run "powershell.exe -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File """ & WScript.Arguments(0) & """", 0, False',
   ].join("\r\n") + "\r\n";
   fs.writeFileSync(vbsPath, vbsBody, "ascii");
@@ -2035,6 +2192,7 @@ function spawnDetachedWindowsPsScript({ scriptPath, env = process.env, spawnFn =
   delete childEnv.LOCAL_MCP_HOT_OVERRIDE_ACTIVE;
   delete childEnv.LOCAL_MCP_BUNDLED_APP_DIR;
   const child = spawnFn("wscript.exe", ["//B", "//NoLogo", vbsPath, scriptPath], {
+    cwd: safeCwd,
     detached: true,
     stdio: "ignore",
     windowsHide: true,
@@ -2164,6 +2322,7 @@ function buildWindowsPortableUpdateScript() {
     ...buildPsUpdaterSafetyHelpers(),
     ...buildPsInstalledPostHelpers(),
     "$tempRoot = if ($env:TEMP -and $env:TEMP.Trim()) { $env:TEMP.Trim() } else { [System.IO.Path]::GetTempPath() }",
+    "if ($tempRoot -and (Test-Path -LiteralPath $tempRoot)) { try { Set-Location -LiteralPath $tempRoot } catch {}; try { [System.Environment]::CurrentDirectory = $tempRoot } catch {} }",
     "$dataDir = if ($env:__MCP_UPD_DATA_DIR -and $env:__MCP_UPD_DATA_DIR.Trim()) { $env:__MCP_UPD_DATA_DIR.Trim() } elseif ($installDir) { Join-Path $installDir 'data' } else { '' }",
     "$logDir = if ($dataDir) { Join-Path $dataDir '.mcp-logs' } else { $tempRoot }",
     "New-Item -ItemType Directory -Force -Path $logDir | Out-Null",
@@ -2343,11 +2502,16 @@ function healWindowsInstalledShortcuts({
   const publicProgramsDir =
     dirs.publicProgramsDir || path.join(programData, "Microsoft", "Windows", "Start Menu", "Programs");
 
-  const shortcutFile = "本地智控.lnk";
+  const shortcutFile = "LocalMCP.lnk";
+  const legacyShortcutFile = "本地智控.lnk";
   const userDesktopLnk = path.join(userDesktopDir, shortcutFile);
   const userStartMenuLnk = path.join(userProgramsDir, shortcutFile);
   const publicDesktopLnk = path.join(publicDesktopDir, shortcutFile);
   const publicStartMenuLnk = path.join(publicProgramsDir, shortcutFile);
+  const legacyUserDesktopLnk = path.join(userDesktopDir, legacyShortcutFile);
+  const legacyUserStartMenuLnk = path.join(userProgramsDir, legacyShortcutFile);
+  const legacyPublicDesktopLnk = path.join(publicDesktopDir, legacyShortcutFile);
+  const legacyPublicStartMenuLnk = path.join(publicProgramsDir, legacyShortcutFile);
 
   const inspectLnk = (lnkPath) => {
     if (!lnkPath || !fs.existsSync(lnkPath)) {
@@ -2372,7 +2536,7 @@ function healWindowsInstalledShortcuts({
     cwd: workDir,
     icon: execPath,
     iconIndex: 0,
-    description: "本地智控 (LocalMCP)",
+    description: "LocalMCP",
     appUserModelId: "dev.localmcp.desktop",
   };
 
@@ -2391,23 +2555,43 @@ function healWindowsInstalledShortcuts({
   const removedDuplicates = [];
   const repaired = [];
   let hadBrokenPublicDesktop = false;
+  let hadLegacyUserDesktop = false;
 
-  for (const pubLnk of [publicDesktopLnk, publicStartMenuLnk]) {
+  for (const pubLnk of [publicDesktopLnk, publicStartMenuLnk, legacyPublicDesktopLnk, legacyPublicStartMenuLnk]) {
     const st = inspectLnk(pubLnk);
-    if (st.exists && !st.valid) {
-      if (pubLnk === publicDesktopLnk) hadBrokenPublicDesktop = true;
+    const isLegacy = pubLnk === legacyPublicDesktopLnk || pubLnk === legacyPublicStartMenuLnk;
+    if (st.exists && (isLegacy || !st.valid)) {
+      if (pubLnk === publicDesktopLnk || pubLnk === legacyPublicDesktopLnk) hadBrokenPublicDesktop = true;
       try {
         fs.unlinkSync(pubLnk);
         removedPublic.push(pubLnk);
       } catch {
-        try {
-          if (shellApi.writeShortcutLink(pubLnk, "replace", details)) {
-            repaired.push(pubLnk);
-            if (pubLnk === publicDesktopLnk) hadBrokenPublicDesktop = false;
-          }
-        } catch {}
+        if (!isLegacy) {
+          try {
+            if (shellApi.writeShortcutLink(pubLnk, "replace", details)) {
+              repaired.push(pubLnk);
+              if (pubLnk === publicDesktopLnk) hadBrokenPublicDesktop = false;
+            }
+          } catch {}
+        }
       }
     }
+  }
+
+  for (const legLnk of [legacyUserDesktopLnk, legacyUserStartMenuLnk]) {
+    const st = inspectLnk(legLnk);
+    if (!st.exists) continue;
+    const isOwnedOrBroken =
+      !st.target ||
+      !fs.existsSync(st.target) ||
+      st.valid ||
+      /localmcp\.exe$/i.test(path.win32.basename(st.target));
+    if (!isOwnedOrBroken) continue;
+    try {
+      fs.unlinkSync(legLnk);
+      removedDuplicates.push(legLnk);
+      if (legLnk === legacyUserDesktopLnk) hadLegacyUserDesktop = true;
+    } catch {}
   }
 
   let hadDuplicateUserDesktop = false;
@@ -2450,7 +2634,7 @@ function healWindowsInstalledShortcuts({
   const dkState = inspectLnk(userDesktopLnk);
   if (
     (dkState.exists && !dkState.valid) ||
-    (!dkState.exists && (hadBrokenPublicDesktop || hadDuplicateUserDesktop))
+    (!dkState.exists && (hadBrokenPublicDesktop || hadDuplicateUserDesktop || hadLegacyUserDesktop))
   ) {
     try {
       if (writeFreshShortcut(userDesktopLnk)) {
@@ -2504,6 +2688,10 @@ function cleanupLegacyProgramFilesInstall({
     "if ($currentExe -and (Test-Path -LiteralPath $currentExe)) {",
     "  $wsh = New-Object -ComObject WScript.Shell",
     "  $userLnks = @(",
+    "    (Join-Path ([Environment]::GetFolderPath('Desktop')) 'LocalMCP.lnk'),",
+    "    (Join-Path ([Environment]::GetFolderPath('Programs')) 'LocalMCP.lnk'),",
+    "    'C:\\Users\\Public\\Desktop\\LocalMCP.lnk',",
+    "    'C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\LocalMCP.lnk',",
     "    (Join-Path ([Environment]::GetFolderPath('Desktop')) '本地智控.lnk'),",
     "    (Join-Path ([Environment]::GetFolderPath('Programs')) '本地智控.lnk'),",
     "    'C:\\Users\\Public\\Desktop\\本地智控.lnk',",
@@ -2511,6 +2699,10 @@ function cleanupLegacyProgramFilesInstall({
     "  )",
     "  foreach ($lnk in $userLnks) {",
     "    if (Test-Path -LiteralPath $lnk) {",
+    "      if ($lnk -like '*本地智控.lnk') {",
+    "        Remove-Item -LiteralPath $lnk -Force -ErrorAction SilentlyContinue",
+    "        continue",
+    "      }",
     "      $sc = $wsh.CreateShortcut($lnk)",
     "      if ($sc.TargetPath -match 'Program Files\\\\LocalMCP') {",
     "        try {",
@@ -2521,8 +2713,8 @@ function cleanupLegacyProgramFilesInstall({
     "      }",
     "    }",
     "  }",
-    "  $userDeskLnk = Join-Path ([Environment]::GetFolderPath('Desktop')) '本地智控.lnk'",
-    "  if (-not (Test-Path -LiteralPath $userDeskLnk) -and -not (Test-Path -LiteralPath 'C:\\Users\\Public\\Desktop\\本地智控.lnk')) {",
+    "  $userDeskLnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'LocalMCP.lnk'",
+    "  if (-not (Test-Path -LiteralPath $userDeskLnk) -and -not (Test-Path -LiteralPath 'C:\\Users\\Public\\Desktop\\LocalMCP.lnk')) {",
     "    try {",
     "      $sc = $wsh.CreateShortcut($userDeskLnk)",
     "      $sc.TargetPath = $currentExe",
@@ -2602,8 +2794,12 @@ function cleanupLegacyNsisUserInstall({
     "  if ($currentExe -and (Test-Path -LiteralPath $currentExe)) {",
     "    try {",
     "      $wsh = New-Object -ComObject WScript.Shell",
-    "      foreach ($lnk in @((Join-Path ([Environment]::GetFolderPath('Desktop')) '本地智控.lnk'), (Join-Path ([Environment]::GetFolderPath('Programs')) '本地智控.lnk'))) {",
+    "      foreach ($lnk in @((Join-Path ([Environment]::GetFolderPath('Desktop')) 'LocalMCP.lnk'), (Join-Path ([Environment]::GetFolderPath('Programs')) 'LocalMCP.lnk'), (Join-Path ([Environment]::GetFolderPath('Desktop')) '本地智控.lnk'), (Join-Path ([Environment]::GetFolderPath('Programs')) '本地智控.lnk'))) {",
     "        if (Test-Path -LiteralPath $lnk) {",
+    "          if ($lnk -like '*本地智控.lnk') {",
+    "            Remove-Item -LiteralPath $lnk -Force -ErrorAction SilentlyContinue",
+    "            continue",
+    "          }",
     "          $sc = $wsh.CreateShortcut($lnk)",
     "          if ($sc.TargetPath -match '(?i)Programs\\\\local-mcp\\\\LocalMCP\\.exe$') {",
     "            $sc.TargetPath = $currentExe",
@@ -2777,14 +2973,24 @@ async function runStagedExecutableSmokeTest(
   const smokeTmp = await fs.promises.mkdtemp(path.join(os.tmpdir(), "localmcp-staged-smoke-"));
   const smokeDataDir = path.join(smokeTmp, "data");
   const smokeHomeDir = path.join(smokeTmp, "home");
+  const smokeAppDataDir = path.join(smokeHomeDir, "AppData", "Roaming");
+  const smokeLocalAppDataDir = path.join(smokeHomeDir, "AppData", "Local");
+  const smokeXdgConfigDir = path.join(smokeHomeDir, ".config");
+  const smokeMacSupportDir = path.join(smokeHomeDir, "Library", "Application Support");
   await fs.promises.mkdir(smokeDataDir, { recursive: true });
-  await fs.promises.mkdir(smokeHomeDir, { recursive: true });
+  await fs.promises.mkdir(smokeAppDataDir, { recursive: true });
+  await fs.promises.mkdir(smokeLocalAppDataDir, { recursive: true });
+  await fs.promises.mkdir(smokeXdgConfigDir, { recursive: true });
+  await fs.promises.mkdir(smokeMacSupportDir, { recursive: true });
 
   const childEnv = {
     ...process.env,
     LOCAL_MCP_SMOKE_DATA_DIR: smokeDataDir,
     HOME: smokeHomeDir,
     USERPROFILE: smokeHomeDir,
+    APPDATA: smokeAppDataDir,
+    LOCALAPPDATA: smokeLocalAppDataDir,
+    XDG_CONFIG_HOME: smokeXdgConfigDir,
   };
   delete childEnv.ELECTRON_RUN_AS_NODE;
   delete childEnv.LOCAL_MCP_HOT_OVERRIDE_ACTIVE;
@@ -2898,18 +3104,30 @@ async function findFileUnderStage(stageDir, targetRelSegments, maxDepth = 3) {
   return null;
 }
 
-async function extractWinZipWithTarOrPs(zipPath, stageDir, { signal = null, execFileFn = execFileAsync } = {}) {
+async function extractWinZipWithTarOrPs(
+  zipPath,
+  stageDir,
+  { signal = null, execFileFn = execFileAsync, timeoutMs = 120_000 } = {}
+) {
+  const extractTimeoutMs = Math.max(1000, Number(timeoutMs) || 120_000);
   await inspectZipEntriesSafe(zipPath, stageDir);
   safeRemoveDirSync(stageDir);
   await fs.promises.mkdir(stageDir, { recursive: true });
+  const signalOpt = signal ? { signal } : {};
   let tarOk = false;
   try {
     await execFileFn("tar.exe", ["-xf", zipPath, "-C", stageDir], {
-      signal,
+      ...signalOpt,
+      timeout: extractTimeoutMs,
       windowsHide: true,
       maxBuffer: 8 * 1024 * 1024,
     });
-    tarOk = true;
+    if (fs.existsSync(stageDir)) {
+      const extractedEntries = await fs.promises.readdir(stageDir).catch(() => []);
+      if (extractedEntries.length > 0) {
+        tarOk = true;
+      }
+    }
   } catch (err) {
     if (signal?.aborted) throw err;
   }
@@ -2922,7 +3140,8 @@ async function extractWinZipWithTarOrPs(zipPath, stageDir, { signal = null, exec
       "powershell.exe",
       ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", psCmd],
       {
-        signal,
+        ...signalOpt,
+        timeout: extractTimeoutMs,
         windowsHide: true,
         env: { ...process.env, __MCP_ZIP: zipPath, __MCP_STAGE: stageDir },
         maxBuffer: 8 * 1024 * 1024,
@@ -2986,7 +3205,11 @@ async function prestageWinZipUpdate({
 /**
  * Verify staged App-Layer delta directory syntax & core module loadability before swap cutover.
  */
-async function verifyStagedAppDirSmoke(appDir, { nodeBinary = process.execPath, signal = null, execFileFn = execFileAsync } = {}) {
+async function verifyStagedAppDirSmoke(
+  appDir,
+  { nodeBinary = process.execPath, signal = null, execFileFn = execFileAsync, timeoutMs = 20_000 } = {}
+) {
+  const smokeTimeoutMs = Math.max(1000, Number(timeoutMs) || 20_000);
   for (const rel of [
     "package.json",
     "desktop/main.cjs",
@@ -3002,21 +3225,31 @@ async function verifyStagedAppDirSmoke(appDir, { nodeBinary = process.execPath, 
   const env = { ...process.env, ELECTRON_RUN_AS_NODE: "1" };
   delete env.LOCAL_MCP_HOT_OVERRIDE_ACTIVE;
   delete env.LOCAL_MCP_BUNDLED_APP_DIR;
-  await execFileFn(
-    nodeBinary || process.execPath,
-    [
-      "--check",
-      path.join(appDir, "desktop", "main.cjs"),
-    ],
-    { cwd: appDir, env, signal, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }
-  );
+  const execOpts = {
+    cwd: appDir,
+    env,
+    ...(signal ? { signal } : {}),
+    timeout: smokeTimeoutMs,
+    windowsHide: true,
+    maxBuffer: 4 * 1024 * 1024,
+  };
+  for (const checkRel of [
+    ["desktop", "main.cjs"],
+    ["desktop", "hot-updater.cjs"],
+    ["desktop", "runtime-manager.cjs"],
+    ["src", "server.js"],
+  ]) {
+    await execFileFn(nodeBinary || process.execPath, ["--check", path.join(appDir, ...checkRel)], execOpts);
+  }
+  // Never import('./src/server.js') here: server.js has top-level server/P2P bootstrap that keeps
+  // the event loop open indefinitely. Verify pure side-effect-free CJS modules and exit cleanly.
   await execFileFn(
     nodeBinary || process.execPath,
     [
       "-e",
-      "require('./src/core/update-state.cjs');require('./desktop/hot-updater.cjs');import('./src/server.js').catch(()=>{});",
+      "require('./src/core/update-state.cjs');require('./desktop/hot-updater.cjs');process.exit(0);",
     ],
-    { cwd: appDir, env, signal, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }
+    execOpts
   );
 }
 
@@ -3032,6 +3265,8 @@ async function prestageAppDeltaZip({
   signal = null,
   execFileFn = execFileAsync,
   smokeCheckFn = null,
+  extractTimeoutMs = 120_000,
+  smokeTimeoutMs = 20_000,
 } = {}) {
   if (!zipPath || !fs.existsSync(zipPath)) {
     throw new Error("app_delta_zip_missing: delta archive not found");
@@ -3041,13 +3276,14 @@ async function prestageAppDeltaZip({
   }
   try {
     if (platform === "win32") {
-      await extractWinZipWithTarOrPs(zipPath, stageDir, { signal, execFileFn });
+      await extractWinZipWithTarOrPs(zipPath, stageDir, { signal, execFileFn, timeoutMs: extractTimeoutMs });
     } else {
       await inspectZipEntriesSafe(zipPath, stageDir);
       safeRemoveDirSync(stageDir);
       await fs.promises.mkdir(stageDir, { recursive: true });
       await execFileFn("/usr/bin/ditto", ["-x", "-k", zipPath, stageDir], {
-        signal,
+        ...(signal ? { signal } : {}),
+        timeout: Math.max(1000, Number(extractTimeoutMs) || 120_000),
         maxBuffer: 8 * 1024 * 1024,
       });
       await assertNoEscapingSymlinks(stageDir);
@@ -3055,13 +3291,22 @@ async function prestageAppDeltaZip({
     const found = await findFileUnderStage(stageDir, ["desktop", "main.cjs"], 2);
     const stagedAppDir = found?.root || "";
     if (!stagedAppDir) {
-      throw new Error("app_delta_invalid: missing desktop/main.cjs in staged delta archive");
+      let hint = "";
+      try {
+        if (!fs.existsSync(stageDir)) {
+          hint = " (stageDir missing)";
+        } else {
+          const top = await fs.promises.readdir(stageDir).catch(() => []);
+          hint = ` (entries=${top.slice(0, 6).join(",") || "empty"})`;
+        }
+      } catch {}
+      throw new Error(`app_delta_invalid: missing desktop/main.cjs in staged delta archive${hint}`);
     }
     if (runSmokeCheck) {
       if (typeof smokeCheckFn === "function") {
-        await smokeCheckFn(stagedAppDir, { signal });
+        await smokeCheckFn(stagedAppDir, { signal, timeoutMs: smokeTimeoutMs });
       } else {
-        await verifyStagedAppDirSmoke(stagedAppDir, { nodeBinary, signal, execFileFn });
+        await verifyStagedAppDirSmoke(stagedAppDir, { nodeBinary, signal, execFileFn, timeoutMs: smokeTimeoutMs });
       }
     }
     return { ok: true, stageDir, stagedAppDir };
@@ -3094,7 +3339,7 @@ async function prestageMacZipUpdate({
 
   // 1. Optional zipinfo Zip Slip precheck when zipinfo binary is available
   try {
-    const zipRes = await execFileFn("zipinfo", ["-1", zipPath], { ...signalOpt, maxBuffer: 8 * 1024 * 1024 });
+    const zipRes = await execFileFn("zipinfo", ["-1", zipPath], { ...signalOpt, timeout: 30_000, maxBuffer: 8 * 1024 * 1024 });
     const lines = String(zipRes?.stdout || "").split(/\r?\n/).filter(Boolean);
     for (const entry of lines) {
       const check = validateArchiveEntryPath(entry, stageDir);
@@ -3112,6 +3357,7 @@ async function prestageMacZipUpdate({
   try {
     await execFileFn("/usr/bin/ditto", ["-x", "-k", zipPath, stageDir], {
       ...signalOpt,
+      timeout: 120_000,
       maxBuffer: 8 * 1024 * 1024,
     });
     await assertNoEscapingSymlinks(stageDir);
@@ -3809,6 +4055,7 @@ module.exports = {
   unlinkJunctionOrSymlink,
   detachNestedSymlinks,
   cleanupLegacyHotUpdateArtifacts,
+  cleanupLegacyElectronUpdaterCache,
   cleanupStaleLkgArtifacts,
   isProtectedSystemOrUserRoot,
   validateSafeInstallDir,
@@ -3861,6 +4108,7 @@ module.exports = {
   launchMacUninstallScript,
   assertNoEscapingSymlinks,
   inspectZipEntriesSafe,
+  extractWinZipWithTarOrPs,
   runStagedExecutableSmokeTest,
   prestageMacZipUpdate,
   prestageWinZipUpdate,

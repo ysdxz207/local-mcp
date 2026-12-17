@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -13,6 +14,7 @@ import {
   discoverOpenCodeLocations,
 } from "../embedded-runtimes.js";
 import { resolveEngineDispatchDefaults } from "../model-catalog.js";
+import { resolveOpenCodePermissionMode } from "../permission-modes.js";
 import { findOpenCodeSessionContext } from "../../ui/sessions/opencode.js";
 import { sanitizeSensitiveText } from "../store.js";
 import {
@@ -29,7 +31,70 @@ import {
   formatCuaDispatchResult,
   spawnAsyncCli,
 } from "./cli-runner.js";
-import { createOpenCodeRpcRuntime } from "./opencode-rpc.js";
+import { buildOpenCodeAuthHeaders, createOpenCodeRpcRuntime } from "./opencode-rpc.js";
+
+let openCodeLoopbackCache = { at: 0, urls: [] };
+
+function discoverOpenCodeLoopbackUrls() {
+  const now = Date.now();
+  if (now - openCodeLoopbackCache.at < 5000) {
+    return openCodeLoopbackCache.urls;
+  }
+  const urls = [];
+  try {
+    if (PLATFORM === "win32") {
+      const pids = new Set();
+      // Windows tasklist imagename filtering is case-insensitive; a single call covers opencode.exe / OpenCode.exe.
+      try {
+        const taskOut = execFileSync(
+          "tasklist",
+          ["/fi", "imagename eq opencode.exe", "/fo", "csv", "/nh"],
+          { encoding: "utf8", timeout: 1500, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] }
+        );
+        for (const line of String(taskOut || "").split(/\r?\n/)) {
+          const m = line.match(/^"[^"]+","(\d+)"/);
+          if (m) pids.add(m[1]);
+        }
+      } catch {}
+      if (pids.size === 0) {
+        openCodeLoopbackCache = { at: now, urls: [] };
+        return [];
+      }
+      const netOut = execFileSync("netstat", ["-ano", "-p", "tcp"], {
+        encoding: "utf8",
+        timeout: 1500,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      for (const line of String(netOut || "").split(/\r?\n/)) {
+        const m = line.trim().match(/^TCP\s+(127\.0\.0\.1|0\.0\.0\.0|\[::1\]|\[::\]):(\d+)\s+\S+\s+LISTENING\s+(\d+)$/i);
+        if (m && pids.has(m[3])) {
+          urls.push(`http://127.0.0.1:${m[2]}`);
+        }
+      }
+    } else {
+      const lsofOut = execFileSync("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN"], {
+        encoding: "utf8",
+        timeout: 1500,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      for (const line of String(lsofOut || "").split(/\r?\n/)) {
+        if (!/\bopencode\b/i.test(line)) continue;
+        const m = line.match(/(?:127\.0\.0\.1|localhost|\[::1\]|\*):(\d+)\s+\(LISTEN\)/i);
+        if (m) {
+          urls.push(`http://127.0.0.1:${m[1]}`);
+        }
+      }
+    }
+  } catch {
+    openCodeLoopbackCache = { at: now, urls: [] };
+    return [];
+  }
+  const deduped = Array.from(new Set(urls));
+  openCodeLoopbackCache = { at: now, urls: deduped };
+  return deduped;
+}
 
 export function parseOpenCodeLine(line, state) {
   try {
@@ -111,6 +176,9 @@ export function createOpenCodeAdapter({
     const envUrl = String(effectiveEnv.OPENCODE_SERVER_URL || effectiveEnv.OPENCODE_URL || "").trim();
     const list = [];
     if (envUrl) list.push(envUrl.replace(/\/+$/, ""));
+    if (!hasMockTransport && typeof findBinOverride !== "function") {
+      list.push(...discoverOpenCodeLoopbackUrls());
+    }
     list.push("http://127.0.0.1:4096", "http://127.0.0.1:4097");
     return Array.from(new Set(list));
   };
@@ -127,6 +195,7 @@ export function createOpenCodeAdapter({
     }
     const now = Date.now();
     if (!force && now - cachedServerAt < 5000) return cachedServerUrl;
+    const authHeaders = buildOpenCodeAuthHeaders(effectiveEnv);
     for (const base of candidateUrls()) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 700);
@@ -134,7 +203,7 @@ export function createOpenCodeAdapter({
         const res = await runFetch(`${base}/session`, {
           method: "GET",
           signal: controller.signal,
-          headers: { accept: "application/json" },
+          headers: { accept: "application/json", ...authHeaders },
         });
         if (res.ok) {
           cachedServerUrl = base;
@@ -295,13 +364,14 @@ export function createOpenCodeAdapter({
     resolveSessionCwd(sessionId) {
       return findOpenCodeSessionContext(effectiveHome, sessionId, { env: effectiveEnv, platform: PLATFORM })?.cwd || "";
     },
-    async dispatch({ prompt, cwd, model = "", effort = "", title = "", profile = "", foreground = false, taskId, store, bin: binOverride = "", env: envOverride = null }) {
+    async dispatch({ prompt, cwd, model = "", effort = "", mode = "", title = "", profile = "", foreground = false, taskId, store, bin: binOverride = "", env: envOverride = null }) {
       const targetCwd = resolveCwdPath(cwd);
       const binRes = resolveOpenCodeBin();
       const targetBin = binOverride || binRes.path;
       const hostEnvOverrides = envOverride ? { ...envOverride } : resolveHostLocationEnv(binRes);
       const hasEnvOverrides = Object.keys(hostEnvOverrides).length > 0;
       const effectiveRunEnv = hasEnvOverrides ? { ...effectiveEnv, ...hostEnvOverrides } : effectiveEnv;
+      const cleanPermMode = resolveOpenCodePermissionMode(mode);
       const { model: effectiveModel } = resolveEngineDispatchDefaults("opencode", {
         model,
         effort,
@@ -334,6 +404,7 @@ export function createOpenCodeAdapter({
             title,
             cwd: targetCwd,
             model: effectiveModel,
+            mode: cleanPermMode,
             taskId,
             store,
             bin: targetBin,
@@ -354,6 +425,7 @@ export function createOpenCodeAdapter({
           const ocHeaders = {
             "content-type": "application/json",
             accept: "application/json",
+            ...buildOpenCodeAuthHeaders(effectiveRunEnv),
             ...(targetCwd ? { "x-opencode-directory": targetCwd } : {}),
           };
           const createBody = {
@@ -375,6 +447,7 @@ export function createOpenCodeAdapter({
                 body: JSON.stringify({
                   parts: [{ type: "text", text: prompt }],
                   ...(ocModelObj ? { model: ocModelObj } : {}),
+                  ...(cleanPermMode === "plan" ? { agent: "plan" } : {}),
                 }),
               });
               if (msgRes.ok) {
@@ -404,7 +477,11 @@ export function createOpenCodeAdapter({
       }
       await guardMacAppQuarantine({ engine: "opencode", bin: targetBin, checkQuarantine, allowCuaFallback: false });
       const args = ["run", "--format", "json"];
+      if (targetCwd) args.push("--dir", targetCwd);
+      if (title) args.push("--title", String(title).slice(0, 120));
       if (effectiveModel) args.push("-m", effectiveModel);
+      if (cleanPermMode === "plan") args.push("--agent", "plan");
+      if (cleanPermMode === "auto") args.push("--auto");
       args.push(prompt);
       const child = runSpawnCli({
         bin: targetBin,
@@ -424,12 +501,99 @@ export function createOpenCodeAdapter({
         foregroundVisible: false,
       };
     },
-    async pushMessage({ targetId, message, cwd, model = "", profile = "", taskId, store, bin: binOverride = "", env: envOverride = null }) {
+    async getSessionStatus(sessionId, { cwd = "" } = {}) {
+      const cleanSid = String(sessionId || "").trim();
+      if (!cleanSid) return { status: "idle", busy: false, waiting: false };
+      const sessCtx = findOpenCodeSessionContext(effectiveHome, cleanSid, { env: effectiveEnv, platform: PLATFORM });
+      const effectiveCwd = resolveCwdPath(cwd) || resolveCwdPath(sessCtx?.cwd || "");
+      const baseUrl = rpcRuntime.getManagedUrl() || (await probeServerUrl());
+      return await rpcRuntime.getSessionStatus(cleanSid, { baseUrl, cwd: effectiveCwd });
+    },
+    async steer({ targetId, message, cwd, model = "", mode = "", profile = "", taskId, store, bin: binOverride = "", env: envOverride = null } = {}) {
+      const cleanSid = String(targetId || "").trim();
       const targetCwd = resolveCwdPath(cwd);
+      const cleanPermMode = resolveOpenCodePermissionMode(mode);
+      const sessCtx =
+        !envOverride && cleanSid
+          ? findOpenCodeSessionContext(effectiveHome, cleanSid, { env: effectiveEnv, platform: PLATFORM })
+          : null;
+      const effectiveCwd = targetCwd || resolveCwdPath(sessCtx?.cwd || "");
+      const hostEnvOverrides = envOverride
+        ? { ...envOverride }
+        : sessCtx?.env && Object.keys(sessCtx.env).length > 0
+          ? { ...sessCtx.env }
+          : {};
+      const hasEnvOverrides = Object.keys(hostEnvOverrides).length > 0;
+      const effectiveRunEnv = hasEnvOverrides ? { ...effectiveEnv, ...hostEnvOverrides } : effectiveEnv;
+      const activeUrl =
+        rpcRuntime.getManagedUrl(hasEnvOverrides ? hostEnvOverrides : null) || (hasEnvOverrides ? "" : await probeServerUrl());
+      if (activeUrl && cleanSid) {
+        if (shouldUseRpcStream({ activeUrl, profile }) || rpcRuntime.hasActiveSession(cleanSid)) {
+          return await rpcRuntime.dispatchPrompt({
+            baseUrl: activeUrl,
+            sessionId: cleanSid,
+            prompt: message,
+            cwd: effectiveCwd,
+            model,
+            mode: cleanPermMode,
+            deliveryMode: "steer",
+            taskId,
+            store,
+            bin: binOverride || sessCtx?.bin || "",
+          });
+        }
+        const dirQuery = effectiveCwd ? `?directory=${encodeURIComponent(effectiveCwd)}` : "";
+        const ocHeaders = {
+          "content-type": "application/json",
+          accept: "application/json",
+          ...buildOpenCodeAuthHeaders(effectiveRunEnv),
+          ...(effectiveCwd ? { "x-opencode-directory": effectiveCwd } : {}),
+        };
+        const ocModelObj =
+          model && model.includes("/")
+            ? { providerID: model.split("/")[0], modelID: model.split("/").slice(1).join("/") }
+            : undefined;
+        const body = JSON.stringify({
+          parts: [{ type: "text", text: message }],
+          ...(ocModelObj ? { model: ocModelObj } : {}),
+          ...(cleanPermMode === "plan" ? { agent: "plan" } : {}),
+        });
+        let res = await runFetch(`${activeUrl}/session/${encodeURIComponent(cleanSid)}/prompt_async${dirQuery}`, {
+          method: "POST",
+          headers: ocHeaders,
+          body,
+        });
+        if (res.status === 404 || res.status === 405) {
+          res = await runFetch(`${activeUrl}/session/${encodeURIComponent(cleanSid)}/message${dirQuery}`, {
+            method: "POST",
+            headers: ocHeaders,
+            body,
+          });
+        }
+        if (res.ok) {
+          const text = sanitizeSensitiveText(await res.text().catch(() => "")).slice(0, 400);
+          return {
+            delivered: true,
+            steered: true,
+            steerStrategy: "opencode_prompt_async",
+            sessionId: cleanSid,
+            transport: "opencode_http",
+            foregroundVisible: true,
+            remoteStopSupported: true,
+            output: text || `Steered OpenCode session ${cleanSid}`,
+          };
+        }
+      }
+      return { supported: false, reason: "no_live_opencode_http_server" };
+    },
+    async pushMessage({ targetId, message, cwd, model = "", mode = "", profile = "", deliveryMode = "auto", taskId, store, bin: binOverride = "", env: envOverride = null }) {
+      const targetCwd = resolveCwdPath(cwd);
+      const cleanPermMode = resolveOpenCodePermissionMode(mode);
       const sessCtx =
         !envOverride && targetId
           ? findOpenCodeSessionContext(effectiveHome, targetId, { env: effectiveEnv, platform: PLATFORM })
           : null;
+      const effectiveCwd = targetCwd || resolveCwdPath(sessCtx?.cwd || "");
       const binRes = resolveOpenCodeBin();
       const targetBin = binOverride || sessCtx?.bin || binRes.path;
       const hostEnvOverrides = envOverride
@@ -447,7 +611,7 @@ export function createOpenCodeAdapter({
         try {
           activeUrl = await rpcRuntime.ensureServer({
             bin: targetBin,
-            cwd: targetCwd || sessCtx?.cwd || effectiveHome,
+            cwd: effectiveCwd || effectiveHome,
             env: hasEnvOverrides ? hostEnvOverrides : null,
           });
           if (!hasEnvOverrides) {
@@ -464,8 +628,10 @@ export function createOpenCodeAdapter({
             baseUrl: activeUrl,
             sessionId: targetId,
             prompt: message,
-            cwd: targetCwd,
+            cwd: effectiveCwd,
             model,
+            mode: cleanPermMode,
+            deliveryMode,
             taskId,
             store,
             bin: targetBin,
@@ -482,17 +648,20 @@ export function createOpenCodeAdapter({
           : undefined;
       if (activeUrl && targetId) {
         try {
+          const dirQuery = effectiveCwd ? `?directory=${encodeURIComponent(effectiveCwd)}` : "";
           const ocHeaders = {
             "content-type": "application/json",
             accept: "application/json",
-            ...(targetCwd ? { "x-opencode-directory": targetCwd } : {}),
+            ...buildOpenCodeAuthHeaders(effectiveRunEnv),
+            ...(effectiveCwd ? { "x-opencode-directory": effectiveCwd } : {}),
           };
-          const res = await runFetch(`${activeUrl}/session/${encodeURIComponent(targetId)}/message`, {
+          const res = await runFetch(`${activeUrl}/session/${encodeURIComponent(targetId)}/message${dirQuery}`, {
             method: "POST",
             headers: ocHeaders,
             body: JSON.stringify({
               parts: [{ type: "text", text: message }],
               ...(ocModelObj ? { model: ocModelObj } : {}),
+              ...(cleanPermMode === "plan" ? { agent: "plan" } : {}),
             }),
           });
           if (res.ok) {
@@ -535,12 +704,15 @@ export function createOpenCodeAdapter({
       });
       if (guard.cuaResult) return guard.cuaResult;
       const args = ["run", "--session", targetId, "--format", "json"];
+      if (effectiveCwd) args.push("--dir", effectiveCwd);
       if (model) args.push("-m", model);
+      if (cleanPermMode === "plan") args.push("--agent", "plan");
+      if (cleanPermMode === "auto") args.push("--auto");
       args.push(message);
       const child = runSpawnCli({
         bin: targetBin,
         args,
-        cwd,
+        cwd: effectiveCwd || cwd,
         ...(hasEnvOverrides ? { env: effectiveRunEnv } : {}),
         taskId,
         store,
@@ -560,8 +732,15 @@ export function createOpenCodeAdapter({
       return await baseInspector(task);
     },
     async cancel(task, reason) {
-      if (task?.transport === "opencode_http" && task?.remoteStopSupported) {
-        return await rpcRuntime.abortTurn(task, reason);
+      if (
+        task?.transport === "opencode_http" ||
+        rpcRuntime.hasActiveSession(task?.sessionId) ||
+        (!task?.pid && task?.sessionId)
+      ) {
+        const baseUrl = rpcRuntime.getManagedUrl() || (await probeServerUrl());
+        if (baseUrl || rpcRuntime.hasActiveSession(task?.sessionId)) {
+          return await rpcRuntime.abortTurn({ ...task, baseUrl }, reason);
+        }
       }
       return await baseCanceller(task, reason);
     },

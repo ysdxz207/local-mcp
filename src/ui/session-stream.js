@@ -38,7 +38,7 @@ export function computeSessionDeltaSignature(session) {
     .join("|");
   const permId = session.pendingPermission?.requestId || "";
   const askSig = session.pendingQuestion
-    ? `${session.pendingQuestion.stepId || ""}:${(session.pendingQuestion.questions || []).length}:${(session.pendingQuestion.questions?.[0]?.question || "").slice(0, 24)}`
+    ? `${session.pendingQuestion.requestId || session.pendingQuestion.stepId || ""}:${(session.pendingQuestion.questions || []).length}:${(session.pendingQuestion.questions?.[0]?.question || "").slice(0, 24)}`
     : "";
   const errSig =
     session.status === "error"
@@ -186,7 +186,11 @@ export function createSessionStreamManager({
   function scheduleNextPoll(w, isHot) {
     if (closed || w.subscribers.size === 0) return;
     if (w.pollTimer) clearTimeout(w.pollTimer);
-    const delay = isHot ? pollIntervalMs : idlePollIntervalMs;
+    let delay = isHot ? pollIntervalMs : w.fsWatcher ? Math.max(idlePollIntervalMs, 3500) : idlePollIntervalMs;
+    if (w.consecutiveErrors > 0) {
+      const backoff = Math.min(30_000, delay * Math.pow(2, Math.min(w.consecutiveErrors, 5)));
+      delay = Math.round(backoff * (0.85 + Math.random() * 0.3));
+    }
     w.pollTimer = setTimeout(() => {
       w.pollTimer = null;
       void evaluateWatcher(w, { forceBypassCache: false, reason: "tail_poll" });
@@ -206,7 +210,7 @@ export function createSessionStreamManager({
       w.pendingForceBypass = false;
       w.pendingReason = "";
       void evaluateWatcher(w, { forceBypassCache: force, reason: why });
-    }, 20);
+    }, 50);
     w.debounceTimer.unref?.();
   }
 
@@ -238,15 +242,8 @@ export function createSessionStreamManager({
               if (st.size < w.lastOffset) {
                 w.lastOffset = 0;
               }
-              if (st.size > w.lastOffset) {
-                const slice = readByteSlice(sourcePath, w.lastOffset, st.size - w.lastOffset);
-                if (slice.text) {
-                  fileChanged = true;
-                }
-                w.lastOffset = slice.size || st.size;
-              } else {
-                fileChanged = true;
-              }
+              w.lastOffset = st.size;
+              fileChanged = true;
             } else {
               fileChanged = true;
             }
@@ -277,6 +274,9 @@ export function createSessionStreamManager({
       );
       if (shouldQueryDetail) {
         w.lastDetailCheckAt = now;
+        if (w.sessionId.startsWith("antigravity:") && typeof sessionCtl.refreshAntigravityInteraction === "function") {
+          void sessionCtl.refreshAntigravityInteraction(w.sessionId);
+        }
         const bypass = Boolean(fileChanged || forceBypassCache || isDirSource);
         const detailRes = sessionCtl.getSessionDetail(w.sessionId, {
           limit: DEFAULT_DETAIL_PAGE_LIMIT,
@@ -307,7 +307,9 @@ export function createSessionStreamManager({
           }
         }
       }
+      w.consecutiveErrors = 0;
     } catch (err) {
+      w.consecutiveErrors = Math.min((w.consecutiveErrors || 0) + 1, 6);
       // Keep watcher alive across transient parse/IO races while another process writes.
       if (err?.code && err.code !== "ENOENT") {
         console.warn(`[SessionStream] Watcher poll error for ${w.sessionId}:`, err.message || String(err));

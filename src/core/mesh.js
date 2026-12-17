@@ -23,6 +23,44 @@ function normalizeLf(text) {
   return String(text || "").replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
 }
 
+function parseSemverTuple(raw) {
+  const m = String(raw || "").trim().match(/^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/);
+  if (!m) return null;
+  return {
+    major: Number(m[1]),
+    minor: Number(m[2]),
+    patch: Number(m[3]),
+    prerelease: m[4] || "",
+  };
+}
+
+export function compareMeshSemver(a, b) {
+  const pa = parseSemverTuple(a);
+  const pb = parseSemverTuple(b);
+  if (!pa || !pb) return 0;
+  if (pa.major !== pb.major) return pa.major - pb.major;
+  if (pa.minor !== pb.minor) return pa.minor - pb.minor;
+  if (pa.patch !== pb.patch) return pa.patch - pb.patch;
+  if (!pa.prerelease && pb.prerelease) return 1;
+  if (pa.prerelease && !pb.prerelease) return -1;
+  if (pa.prerelease === pb.prerelease) return 0;
+  return pa.prerelease < pb.prerelease ? -1 : 1;
+}
+
+export function extractManagedSkillVersion(markdown) {
+  const m = String(markdown || "").match(/LocalMCP v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/);
+  return m ? m[1] : "";
+}
+
+function readExistingManagedSkillVersion(dir) {
+  try {
+    const md = fs.readFileSync(path.join(dir, "SKILL.md"), "utf8");
+    return extractManagedSkillVersion(md);
+  } catch {
+    return "";
+  }
+}
+
 function sanitizeSkillDescription(raw) {
   const cleaned = String(raw || "")
     .replace(/[<>]/g, "")
@@ -149,13 +187,13 @@ function summarizeRuntimeCapabilities(runtimeSummary = null) {
     enabled,
     descriptions: {
       zh: sanitizeSkillDescription(
-        `内置通用动态本地 MCP 连接器，直连本机 LocalMCP /mcp 端点实时拉取工具列表并调用已授权能力（含 ${zhParts.join("、")}）。当用户需要查看或调用 LocalMCP 工具、毫秒搜文件、读写代码、后台桌面操控、端口透出或跨会话协同发消息/派发任务时触发。`
+        `内置通用动态本地 MCP 连接器，直连本机 LocalMCP /mcp 端点实时拉取工具列表并调用已授权能力（含 ${zhParts.join("、")}）。当用户需要查看或调用 LocalMCP 工具、毫秒搜文件、全文搜历史会话、读写代码、后台桌面操控、端口透出或跨会话协同发消息/派发任务时触发。`
       ),
       en: sanitizeSkillDescription(
-        `Universal dynamic local MCP connector via LocalMCP. Directly connects to the local /mcp endpoint to list live tools and invoke authorized capabilities (${enParts.join(", ")}). Trigger when asked to list/call LocalMCP tools, search files, edit code, control desktop UI, expose local ports, message another session, or delegate subtasks.`
+        `Universal dynamic local MCP connector via LocalMCP. Directly connects to the local /mcp endpoint to list live tools and invoke authorized capabilities (${enParts.join(", ")}). Trigger when asked to list/call LocalMCP tools, search files or session history, edit code, control desktop UI, expose local ports, message another session, or delegate subtasks.`
       ),
       ja: sanitizeSkillDescription(
-        `汎用ローカル MCP コネクタ内蔵スキル。ローカル LocalMCP /mcp エンドポイントへ直結し、リアルタイムのツール一覧取得と認可済み機能の実行（${jaParts.join("、")}）を行います。ローカルツール実行、高速検索、コード編集、画面操作、ポート公開、別セッション連携時に使用します。`
+        `汎用ローカル MCP コネクタ内蔵スキル。ローカル LocalMCP /mcp エンドポイントへ直結し、リアルタイムのツール一覧取得と認可済み機能の実行（${jaParts.join("、")}）を行います。ローカルツール実行、高速ファイル検索、過去セッション全文検索、コード編集、画面操作、ポート公開、別セッション連携時に使用します。`
       ),
     },
   };
@@ -202,12 +240,12 @@ ${MESH_MANAGED_MARKER}
    - \`activationMode\`（细粒度状态枚举）：
      - \`native_live\`：原生实时服务或活会话 \`*_inbox\` 已在线（如 \`agentapi\`、\`dsh_http\`、\`opencode_http\`、\`zcode_inbox\`、\`claude_inbox\`），优先无焦点直发。
      - \`cli_ready\`：CLI 已安装且凭据/模型就绪（\`cliReady: true\`），默认优先调用 CLI 后台执行/续跑，不因桌面窗口开启而抢焦点。
-     - \`desktop_ui_ready\`：无可用 CLI 但桌面/目标窗口已打开（\`windowDetected: true\`），走 CUA 前台注入。
-     - \`needs_desktop_open\`：仅桌面版已安装（\`desktopInstalled: true\`）且窗口未打开，必须提示用户手动打开对应桌面版。
+     - \`desktop_ui_ready\`：无可用 CLI 但桌面/目标窗口已打开（\`windowDetected: true\`，含桌面端 Google Gemini 等无 CLI/CDP 接口客户端），走 CUA 无障碍通道注入。
+     - \`needs_desktop_open\`：仅桌面版已安装（\`desktopInstalled: true\`）且窗口未打开，需先打开对应桌面版以启用 CUA 通道。
      - \`needs_cli_login\`：CLI 已安装但尚未登录/配置（\`available: false\`），按 \`nextStep\` 完成登录后调用。
      - \`not_installed\`：CLI 与桌面版均未安装。
    - \`cliInstalled\` / \`cliReady\` / \`desktopInstalled\` / \`desktopRunning\`：区分 CLI 与桌面程序安装/运行事实。
-   - \`foregroundPush: true\` / \`queueSupported: true\`：支持前台直推或原生连续排队（\`send\`）。
+   - \`foregroundPush: true\` / \`queueSupported: true\` / \`steerSupported: true\` / \`interruptSupported: true\`：支持前台直推、原生排队、运行中插队引导（\`steer\`）或远程打断（\`interrupt\`）。
    - \`supportsPush: false\` 且 \`available: false\`：不要盲目派发；按 \`issue\` / \`nextStep\` 引导前置操作或改走已注册 \`inbox\` / LocalMCP \`/remote/chat\`。
 
 ## 连接、身份识别与安全
@@ -225,22 +263,32 @@ ${MESH_MANAGED_MARKER}
    \`${cmd} call <tool_name> ['<json_args>'] [--arg key=value ...]\`
 
 ## 多智能体协同快捷命令（无需 cd，完整兼容）
-1. **动态探测引擎、项目、会话与实时能力**：
-   \`${cmd} list [--engine <name>] [--project <name|path>] [--limit <n>]\` 或 \`${cmd} projects\`
+1. **动态探测引擎、项目、会话与实时能力 / 全文检索历史会话**：
+   - 列出与筛选：\`${cmd} list [--query "<关键词>"] [--engine <name>] [--project <name|path>] [--limit <n>]\` 或 \`${cmd} projects\`
+   - 快捷全文搜历史会话（返回命中片段 \`matchSnippet\` 与轮次 \`matchSeq\`）：\`${cmd} search "<关键词>" [--engine <name>] [--project <name|path>] [--limit <n>]\`
 2. **新建/纳管项目并写入各智能体侧边栏**：
    - 新建项目（自动 \`git init\` 并跨引擎注册）：\`${cmd} projects create <name-or-path> [--parent <dir>] [--engines all|a,b] [--no-git]\`
    - 纳管已有项目：\`${cmd} projects register <path> [--engines all|a,b]\`
-3. **向已有会话直接连发/追问消息**（支持 \`<engine>:<sessionId>\`、UUID 或已注册 agent）：
-   \`${cmd} send <SESSION_OR_TARGET> "<消息>" [--title "<标题>"] [--cwd "<目录>"] [--from <agent>] [--session <sid>] [--reply-to <target>] [--no-as-user]\`
+3. **向已有会话发消息、运行中插队引导或打断改道**（支持 \`<engine>:<sessionId>\`、UUID 或已注册 agent）：
+   - 发送/追问：\`${cmd} send <SESSION_OR_TARGET> "<消息>" [--steer|--interrupt|--queue] [--title "<标题>"] [--cwd "<目录>"] [--from <agent>] [--session <sid>] [--reply-to <target>] [--no-as-user]\`
+   - 运行中实时插入引导（不杀当前轮，不支持原生引导的引擎自动队首优先排队）：\`${cmd} steer <SESSION_OR_TARGET> "<引导内容>" [--title "<标题>"] [--from <agent>]\`
+   - 立即打断当前处理（可选附带新指令直接改道，无需 \`task_id\`）：\`${cmd} interrupt <SESSION_OR_TARGET> ["<改道新指令>"] [--title "<原因>"] [--from <agent>]\`
 4. **派发新任务或绑定项目创建新会话**（支持不存在目录时 \`--create-project\` 自动建项）：
-   \`${cmd} dispatch <TARGET> "<任务指令>" [--project <name|path>] [--create-project] [--no-git] [--new-session] [--engine <e>] [--cwd "<目录>"] [--title "<标题>"] [--wait <sec>] [--from <agent>] [--session <sid>] [--reply-to <target>]\`
+   \`${cmd} dispatch <TARGET> "<任务指令>" [--steer|--interrupt|--queue] [--project <name|path>] [--create-project] [--no-git] [--new-session] [--engine <e>] [--cwd "<目录>"] [--title "<标题>"] [--wait <sec>] [--from <agent>] [--session <sid>] [--reply-to <target>]\`
 5. **查询 / 取消异步任务**：
    - 查状态与输出：\`${cmd} result <TASK_ID> [--cursor <n>]\`
    - 取消执行：\`${cmd} cancel <TASK_ID> ["<原因>"]\`
 6. **注册身份与收件箱兜底**：
    - 注册：\`${cmd} register <AGENT_ID> [--engine <e>] [--target-id <id>] [--mode push|inbox] [--workspace "<目录>"] [--role <r>]\`
    - 发送通知：\`${cmd} notify <TO_AGENT> "<消息>" [--from <agent>] [--session <sid>] [--reply-to <target>] [--title "<标题>"] [--task-id <id>]\`
-   - 查看收件箱：\`${cmd} inbox <AGENT_ID> [--all]\`${enabled.agents ? `\n\n- 在线工作台深链：\`agent_dispatch\` / \`agent_result\` 会返回无密钥 \`sessionUrl\`，也可以用 \`localmcp_info\` 或 \`list\` 顶层 \`sessionUrlTemplate\` 结合任意会话 \`{ engine, sessionId }\` 拼出预览链接发给用户点击查看。` : ""}
+   - 查看收件箱：\`${cmd} inbox <AGENT_ID> [--all]\`
+7. **协同群名册、Policy-Acked 与异步提问（永不阻塞）**：
+   - 查看群列表/名册：\`${cmd} room list [ROOM_ID]\`
+   - 按锚点回查上下文：\`${cmd} room read <room://roomId/msg/seq | ROOM_ID> [--limit <n>]\`
+   - 写入群账本：\`${cmd} room post <ROOM_ID> "<消息>" [--from <alias>]\`
+   - 离线异步提问用户（立刻返回 \`queued_async\`，用户回答后自动唤醒原会话）：\`${cmd} ask "<标题>" [--options "选项A|选项B"] [--multi] [--room <ROOM_ID>] [--session <engine:sid>] [--note "<背景>"]\`
+   - 跨软件换模上下文快捷读取（当首行看到 \`↪ @handoff/<shortId>\` 时立刻读取前序干净问答对、\`cwd\` 与 Git 状态）：\`${cmd} handoff <@handoff/shortId>\`
+   - 策略放行说明：阅读 \`POLICY.md\` 并回执动态 \`POLICY_ACK\` 且未越界时默认放行完整已启用本地能力；仅在显式开启受限沙箱开关时降级只读。${enabled.agents ? `\n\n- 在线工作台深链：\`agent_dispatch\` / \`agent_result\` 会返回无密钥 \`sessionUrl\`，也可以用 \`localmcp_info\` 或 \`list\` 顶层 \`sessionUrlTemplate\` 结合任意会话 \`{ engine, sessionId }\` 拼出预览链接发给用户点击查看。` : ""}${Array.isArray(runtimeSummary?.rooms) && runtimeSummary.rooms.length > 0 ? `\n\n## 当前活跃协同群名册\n${runtimeSummary.rooms.slice(0, 8).map((r) => `- ${r.title} (\`${r.id}\`, Master \`@${r.masterAlias || "none"}\`): ${(r.members || []).map((m) => `@${m.alias}(${m.engine || "auto"})`).join(", ")}`).join("\n")}` : ""}
 
 ## ZCode / Claude Code 活会话前台唤醒（\`zcode_inbox\` / \`claude_inbox\`）
 - ZCode 桌面端与 Claude Code CLI 均不暴露外部控制端口；如需让外部智能体实时唤醒并连续排队到某条运行中的会话，**目标会话需先用后台 Shell（\`run_in_background\`）挂起监听**：
@@ -266,12 +314,12 @@ ${MESH_MANAGED_MARKER}
    - \`activationMode\`:
      - \`native_live\`: native live RPC or armed \`*_inbox\` online (\`agentapi\`, \`dsh_http\`, \`opencode_http\`, \`zcode_inbox\`, \`claude_inbox\`).
      - \`cli_ready\`: CLI installed with valid credentials/config (\`cliReady: true\`); preferred over CUA so background CLI calls do not steal focus even when a desktop window is open.
-     - \`desktop_ui_ready\`: no ready CLI, but desktop/target window is open (\`windowDetected: true\`) for CUA foreground delivery.
-     - \`needs_desktop_open\`: desktop app installed (\`desktopInstalled: true\`) with no CLI; user must manually open the desktop app first.
+     - \`desktop_ui_ready\`: no ready CLI, but desktop/target window is open (\`windowDetected: true\`, including Google Gemini Desktop without CLI/CDP flags) for CUA UI delivery.
+     - \`needs_desktop_open\`: desktop app installed (\`desktopInstalled: true\`) with no CLI; open the desktop app first to enable CUA UI delivery.
      - \`needs_cli_login\`: CLI installed without login/model config (\`available: false\`); follow \`nextStep\` to sign in.
      - \`not_installed\`: neither CLI nor desktop app is installed.
    - \`cliInstalled\` / \`cliReady\` / \`desktopInstalled\` / \`desktopRunning\`: exact installation and runtime facts per channel.
-   - \`foregroundPush: true\` / \`queueSupported: true\`: live foreground delivery or native thread queueing supported via \`send\`.
+   - \`foregroundPush: true\` / \`queueSupported: true\` / \`steerSupported: true\` / \`interruptSupported: true\`: live delivery, native queueing, mid-turn steering (\`steer\`), or clean remote interruption (\`interrupt\`).
    - \`supportsPush: false\` and \`available: false\`: follow \`issue\` / \`nextStep\` remediation or route through registered \`inbox\` / LocalMCP \`/remote/chat\`.
 
 ## Endpoint Discovery, Caller Identity & Security
@@ -289,22 +337,30 @@ ${MESH_MANAGED_MARKER}
    \`${cmd} call <tool_name> ['<json_args>'] [--arg key=value ...]\`
 
 ## Multi-Agent Shortcut Commands (no \`cd\` required)
-1. **Introspect engines, projects, sessions, and capabilities**:
-   \`${cmd} list [--engine <name>] [--project <name|path>] [--limit <n>]\` or \`${cmd} projects\`
+1. **Introspect engines, projects, sessions, and capabilities / full-text search session history**:
+   - List & filter: \`${cmd} list [--query "<keyword>"] [--engine <name>] [--project <name|path>] [--limit <n>]\` or \`${cmd} projects\`
+   - Full-text search past sessions (returns \`matchSnippet\` & \`matchSeq\`): \`${cmd} search "<keyword>" [--engine <name>] [--project <name|path>] [--limit <n>]\`
 2. **Create or register a project across local agent sidebars**:
    - Create (with \`git init\` + multi-engine sync): \`${cmd} projects create <name-or-path> [--parent <dir>] [--engines all|a,b] [--no-git]\`
    - Register existing path: \`${cmd} projects register <path> [--engines all|a,b]\`
-3. **Send a follow-up to an existing session** (\`<engine>:<sessionId>\`, UUID, or registered agent):
-   \`${cmd} send <SESSION_OR_TARGET> "<message>" [--title "<title>"] [--cwd "<dir>"] [--from <agent>] [--session <sid>] [--reply-to <target>] [--no-as-user]\`
+3. **Send, mid-turn steer, or interrupt an existing session** (\`<engine>:<sessionId>\`, UUID, or registered agent):
+   - Send / follow-up: \`${cmd} send <SESSION_OR_TARGET> "<message>" [--steer|--interrupt|--queue] [--title "<title>"] [--cwd "<dir>"] [--from <agent>] [--session <sid>] [--reply-to <target>] [--no-as-user]\`
+   - Mid-turn steer (inject guidance while busy; priority-queues cleanly if transport cannot mid-turn inject): \`${cmd} steer <SESSION_OR_TARGET> "<guidance>" [--title "<title>"] [--from <agent>]\`
+   - Interrupt active turn (optionally pass a new redirect prompt; no \`task_id\` required): \`${cmd} interrupt <SESSION_OR_TARGET> ["<new_prompt>"] [--title "<reason>"] [--from <agent>]\`
 4. **Dispatch a task or create a new project-bound session** (add \`--create-project\` to auto-create missing projects):
-   \`${cmd} dispatch <TARGET> "<prompt>" [--project <name|path>] [--create-project] [--no-git] [--new-session] [--engine <e>] [--cwd "<dir>"] [--title "<title>"] [--wait <sec>] [--from <agent>] [--session <sid>] [--reply-to <target>]\`
+   \`${cmd} dispatch <TARGET> "<prompt>" [--steer|--interrupt|--queue] [--project <name|path>] [--create-project] [--no-git] [--new-session] [--engine <e>] [--cwd "<dir>"] [--title "<title>"] [--wait <sec>] [--from <agent>] [--session <sid>] [--reply-to <target>]\`
 5. **Check or cancel an async task**:
    - Read receipt: \`${cmd} result <TASK_ID> [--cursor <n>]\`
    - Cancel task: \`${cmd} cancel <TASK_ID> ["<reason>"]\`
 6. **Register identity & inbox fallback**:
    - Register: \`${cmd} register <AGENT_ID> [--engine <e>] [--target-id <id>] [--mode push|inbox] [--workspace "<dir>"] [--role <r>]\`
    - Notify: \`${cmd} notify <TO_AGENT> "<message>" [--from <agent>] [--session <sid>] [--reply-to <target>] [--title "<title>"] [--task-id <id>]\`
-   - Read inbox: \`${cmd} inbox <AGENT_ID> [--all]\`${enabled.agents ? `\n\n- Remote Workbench live links: \`agent_dispatch\` / \`agent_result\` return a key-free \`sessionUrl\`, or combine \`localmcp_info\` / \`list\` top-level \`sessionUrlTemplate\` with \`{ engine, sessionId }\` to share a direct preview link.` : ""}
+   - Read inbox: \`${cmd} inbox <AGENT_ID> [--all]\`
+7. **Collab Rooms, Policy-Acked Full Capability & Non-Blocking Async \`ask_user\`**:
+   - Room roster/recall/post: \`${cmd} room list [ROOM_ID]\` / \`${cmd} room read <anchor|ROOM_ID>\` / \`${cmd} room post <ROOM_ID> "<msg>"\`
+   - Queue async user decision (never blocks; auto-resumes original session once answered): \`${cmd} ask "<title>" [--options "Opt A|Opt B"] [--multi] [--room <ROOM_ID>] [--session <engine:sid>] [--note "<summary>"]\`
+   - Cross-engine handoff recall (when a prompt starts with \`↪ @handoff/<shortId>\`, immediately load paired prior turns, \`cwd\`, and Git status): \`${cmd} handoff <@handoff/shortId>\`
+   - Policy-Acked capability: reading \`POLICY.md\` and confirming \`POLICY_ACK\` unlocks full enabled local capabilities by default (readonly sandbox is opt-in only).${enabled.agents ? `\n\n- Remote Workbench live links: \`agent_dispatch\` / \`agent_result\` return a key-free \`sessionUrl\`, or combine \`localmcp_info\` / \`list\` top-level \`sessionUrlTemplate\` with \`{ engine, sessionId }\` to share a direct preview link.` : ""}
 
 ## ZCode / Claude Code Live Session Wakeup (\`zcode_inbox\` / \`claude_inbox\`)
 - Neither ZCode Desktop nor Claude Code CLI exposes an external local control port. To allow external agents to wake and queue messages into an active session, **the target session must first arm the watcher with background Shell (\`run_in_background\`)**:
@@ -330,12 +386,12 @@ ${MESH_MANAGED_MARKER}
    - \`activationMode\`：
      - \`native_live\`：ネイティブライブ RPC または監視中 \`*_inbox\` が稼働中（\`agentapi\` / \`dsh_http\` / \`opencode_http\` / \`zcode_inbox\` / \`claude_inbox\`）。
      - \`cli_ready\`：CLI 導入済みかつ認証・設定完了（\`cliReady: true\`）。ウィンドウが開いていてもフォーカスを奪わない CLI 呼び出しを優先します。
-     - \`desktop_ui_ready\`：CLI 不可でウィンドウが開いており（\`windowDetected: true\`）、CUA フォアグラウンド送信に対応。
-     - \`needs_desktop_open\`：デスクトップ版のみ導入済み（\`desktopInstalled: true\`）で未起動。先に手動でデスクトップ版を開く必要があります。
+     - \`desktop_ui_ready\`：CLI 不可でウィンドウが開いており（\`windowDetected: true\`、Google Gemini デスクトップ版など CLI/CDP 非対応アプリを含む）、CUA フォアグラウンド送信に対応。
+     - \`needs_desktop_open\`：デスクトップ版のみ導入済み（\`desktopInstalled: true\`）で未起動。先にデスクトップ版を開いて CUA 送信を有効化する必要があります。
      - \`needs_cli_login\`：CLI 導入済み・未ログイン/未設定（\`available: false\`）。\`nextStep\` に従ってログインしてください。
      - \`not_installed\`：CLI・デスクトップ版ともに未導入。
    - \`cliInstalled\` / \`cliReady\` / \`desktopInstalled\` / \`desktopRunning\`：チャネル別の導入・稼働状態。
-   - \`foregroundPush: true\` / \`queueSupported: true\`：フォアグラウンド送信または連続キュー投入（\`send\`）に対応。
+   - \`foregroundPush: true\` / \`queueSupported: true\` / \`steerSupported: true\` / \`interruptSupported: true\`：フォアグラウンド送信、連続キュー、実行中ステア（\`steer\`）、またはリモート中断（\`interrupt\`）に対応。
    - \`supportsPush: false\` かつ \`available: false\`：\`issue\` / \`nextStep\` に従って準備するか、登録済み \`inbox\` / LocalMCP \`/remote/chat\` を使用します。
 
 ## 接続先・呼び出し元識別・セキュリティ
@@ -353,15 +409,18 @@ ${MESH_MANAGED_MARKER}
    \`${cmd} call <tool_name> ['<json_args>'] [--arg key=value ...]\`
 
 ## マルチエージェント連携ショートカット（\`cd\` 不要・完全互換）
-1. **エンジン・プロジェクト・セッション・能力を動的検出**：
-   \`${cmd} list [--engine <name>] [--project <name|path>] [--limit <n>]\` または \`${cmd} projects\`
+1. **エンジン・プロジェクト・セッション・能力を動的検出 / 過去セッションを全文検索**：
+   - 一覧・絞り込み：\`${cmd} list [--query "<キーワード>"] [--engine <name>] [--project <name|path>] [--limit <n>]\` または \`${cmd} projects\`
+   - 過去セッション全文検索（\`matchSnippet\` と \`matchSeq\` を返却）：\`${cmd} search "<キーワード>" [--engine <name>] [--project <name|path>] [--limit <n>]\`
 2. **プロジェクトを新規作成・各エージェントへ一括登録**：
    - 新規作成（\`git init\` ＆全エンジン登録）：\`${cmd} projects create <name-or-path> [--parent <dir>] [--engines all|a,b] [--no-git]\`
    - 既存フォルダを登録：\`${cmd} projects register <path> [--engines all|a,b]\`
-3. **既存セッションへ直接送信・連続追問**（\`<engine>:<sessionId>\` / UUID / 登録済み agent）：
-   \`${cmd} send <SESSION_OR_TARGET> "<メッセージ>" [--title "<タイトル>"] [--cwd "<ディレクトリ>"] [--from <agent>] [--session <sid>] [--reply-to <target>] [--no-as-user]\`
+3. **既存セッションへ送信・実行中ステア・中断リダイレクト**（\`<engine>:<sessionId>\` / UUID / 登録済み agent）：
+   - 送信・追問：\`${cmd} send <SESSION_OR_TARGET> "<メッセージ>" [--steer|--interrupt|--queue] [--title "<タイトル>"] [--cwd "<ディレクトリ>"] [--from <agent>] [--session <sid>] [--reply-to <target>] [--no-as-user]\`
+   - 実行中リアルタイム誘導：\`${cmd} steer <SESSION_OR_TARGET> "<誘導内容>" [--title "<タイトル>"] [--from <agent>]\`
+   - 実行中ターン中断（新指示の同時送信可・\`task_id\` 不要）：\`${cmd} interrupt <SESSION_OR_TARGET> ["<新指示>"] [--title "<理由>"] [--from <agent>]\`
 4. **非同期タスク委譲・指定プロジェクト配下での新規セッション作成**（未作成フォルダは \`--create-project\` で自動作成）：
-   \`${cmd} dispatch <TARGET> "<タスク内容>" [--project <name|path>] [--create-project] [--no-git] [--new-session] [--engine <e>] [--cwd "<ディレクトリ>"] [--title "<タイトル>"] [--wait <sec>] [--from <agent>] [--session <sid>] [--reply-to <target>]\`
+   \`${cmd} dispatch <TARGET> "<タスク内容>" [--steer|--interrupt|--queue] [--project <name|path>] [--create-project] [--no-git] [--new-session] [--engine <e>] [--cwd "<ディレクトリ>"] [--title "<タイトル>"] [--wait <sec>] [--from <agent>] [--session <sid>] [--reply-to <target>]\`
 5. **タスクの確認・キャンセル**：
    - 状態確認：\`${cmd} result <TASK_ID> [--cursor <n>]\`
    - キャンセル：\`${cmd} cancel <TASK_ID> ["<理由>"]\`
@@ -893,13 +952,26 @@ function buildToolRequest(argv) {
       const args = { include_sessions: true };
       if (flags.engine) args.engine = String(flags.engine);
       if (flags.project) args.project = String(flags.project);
+      if (flags.query || flags.q) args.query = String(flags.query || flags.q);
+      if (flags.limit !== undefined) args.limit = parseIntOpt(flags.limit, "limit");
+      if (flags.from) args.from_agent = String(flags.from);
+      return { mode: "legacy_tool", toolName: "agent_list", toolArgs: args, flags };
+    }
+    case "search": {
+      const qVal = p1 || flags.query || flags.q;
+      if (!qVal) {
+        throw new Error("Usage: node mesh.mjs search <KEYWORD> [--engine <name>] [--project <name|path>] [--limit <n>] [--from <agent>]");
+      }
+      const args = { include_sessions: true, query: String(qVal) };
+      if (flags.engine) args.engine = String(flags.engine);
+      if (flags.project) args.project = String(flags.project);
       if (flags.limit !== undefined) args.limit = parseIntOpt(flags.limit, "limit");
       if (flags.from) args.from_agent = String(flags.from);
       return { mode: "legacy_tool", toolName: "agent_list", toolArgs: args, flags };
     }
     case "send": {
       if (!p1 || !p2) {
-        throw new Error("Usage: node mesh.mjs send <SESSION_OR_TARGET> <MSG> [--title <t>] [--cwd <dir>] [--from <agent>] [--session <sid>] [--reply-to <target>] [--no-as-user] [--engine <e>]");
+        throw new Error("Usage: node mesh.mjs send <SESSION_OR_TARGET> <MSG> [--steer|--interrupt|--queue|--delivery-mode <m>] [--title <t>] [--cwd <dir>] [--from <agent>] [--session <sid>] [--reply-to <target>] [--no-as-user] [--engine <e>]");
       }
       const args = {
         action: "send",
@@ -907,6 +979,56 @@ function buildToolRequest(argv) {
         message: p2,
         as_user: !flags["no-as-user"],
       };
+      const rawDelivery = flags["delivery-mode"] || flags.mode;
+      if (flags.interrupt) {
+        args.delivery_mode = "interrupt";
+        args.interrupt = true;
+      } else if (flags.steer) {
+        args.delivery_mode = "steer";
+      } else if (flags.queue) {
+        args.delivery_mode = "queue";
+      } else if (rawDelivery) {
+        args.delivery_mode = String(rawDelivery);
+      }
+      if (flags.title) args.title = String(flags.title);
+      if (flags.cwd) args.cwd = String(flags.cwd);
+      if (flags.from) args.from_agent = String(flags.from);
+      if (flags.session) args.from_session = String(flags.session);
+      if (flags["reply-to"]) args.reply_to = String(flags["reply-to"]);
+      if (flags.engine) args.engine = String(flags.engine);
+      return { mode: "legacy_tool", toolName: "agent_notify", toolArgs: args, flags };
+    }
+    case "steer": {
+      if (!p1 || !p2) {
+        throw new Error("Usage: node mesh.mjs steer <SESSION_OR_TARGET> <GUIDANCE> [--title <t>] [--cwd <dir>] [--from <agent>] [--session <sid>] [--reply-to <target>] [--no-as-user] [--engine <e>]");
+      }
+      const args = {
+        action: "steer",
+        to_agent: p1,
+        message: p2,
+        delivery_mode: "steer",
+        as_user: !flags["no-as-user"],
+      };
+      if (flags.title) args.title = String(flags.title);
+      if (flags.cwd) args.cwd = String(flags.cwd);
+      if (flags.from) args.from_agent = String(flags.from);
+      if (flags.session) args.from_session = String(flags.session);
+      if (flags["reply-to"]) args.reply_to = String(flags["reply-to"]);
+      if (flags.engine) args.engine = String(flags.engine);
+      return { mode: "legacy_tool", toolName: "agent_notify", toolArgs: args, flags };
+    }
+    case "interrupt": {
+      if (!p1) {
+        throw new Error("Usage: node mesh.mjs interrupt <SESSION_OR_TARGET> [<NEW_PROMPT>] [--title <reason>] [--cwd <dir>] [--from <agent>] [--session <sid>] [--reply-to <target>] [--engine <e>]");
+      }
+      const args = {
+        action: "interrupt",
+        to_agent: p1,
+        delivery_mode: "interrupt",
+        interrupt: true,
+        as_user: !flags["no-as-user"],
+      };
+      if (p2) args.message = p2;
       if (flags.title) args.title = String(flags.title);
       if (flags.cwd) args.cwd = String(flags.cwd);
       if (flags.from) args.from_agent = String(flags.from);
@@ -923,9 +1045,19 @@ function buildToolRequest(argv) {
         promptVal = p1;
       }
       if (!targetVal || !promptVal) {
-        throw new Error("Usage: node mesh.mjs dispatch [<TARGET>] <PROMPT> [--project <name|path>] [--new-session] [--engine <e>] [--cwd <dir>] [--title <t>] [--wait <sec>] [--from <agent>] [--session <sid>] [--reply-to <target>]");
+        throw new Error("Usage: node mesh.mjs dispatch [<TARGET>] <PROMPT> [--steer|--interrupt|--queue|--delivery-mode <m>] [--project <name|path>] [--new-session] [--engine <e>] [--cwd <dir>] [--title <t>] [--wait <sec>] [--from <agent>] [--session <sid>] [--reply-to <target>]");
       }
       const args = { target: targetVal, prompt: promptVal };
+      if (flags.interrupt) {
+        args.interrupt = true;
+        args.delivery_mode = "interrupt";
+      } else if (flags.steer) {
+        args.delivery_mode = "steer";
+      } else if (flags.queue) {
+        args.delivery_mode = "queue";
+      } else if (flags["delivery-mode"]) {
+        args.delivery_mode = String(flags["delivery-mode"]);
+      }
       if (flags.engine) args.engine = String(flags.engine);
       if (flags.project) args.project = String(flags.project);
       if (flags.cwd) args.cwd = String(flags.cwd);
@@ -994,8 +1126,54 @@ function buildToolRequest(argv) {
       if (flags.limit !== undefined) args.limit = parseIntOpt(flags.limit, "limit");
       return { mode: "legacy_tool", toolName: "agent_notify", toolArgs: args, flags };
     }
+    case "room": {
+      const sub = String(p1 || "list").toLowerCase();
+      if (sub === "list") {
+        const args = { include_sessions: false };
+        if (p2) args.room_id = String(p2);
+        return { mode: "legacy_tool", toolName: "agent_list", toolArgs: args, flags };
+      }
+      if (sub === "read") {
+        if (!p2) throw new Error("Usage: node mesh.mjs room read <room://roomId/msg/seq | ROOM_ID> [--limit <n>]");
+        const args = { action: "room_read" };
+        if (String(p2).startsWith("room://")) args.anchor = String(p2);
+        else args.room_id = String(p2);
+        if (flags.limit !== undefined) args.limit = parseIntOpt(flags.limit, "limit");
+        return { mode: "legacy_tool", toolName: "agent_notify", toolArgs: args, flags };
+      }
+      if (sub === "post") {
+        if (!p2 || !p3) throw new Error("Usage: node mesh.mjs room post <ROOM_ID> <MSG> [--from <alias>]");
+        const args = { action: "room_post", room_id: String(p2), message: String(p3) };
+        if (flags.from) args.from_agent = String(flags.from);
+        return { mode: "legacy_tool", toolName: "agent_notify", toolArgs: args, flags };
+      }
+      throw new Error("Usage: node mesh.mjs room <list|read|post> ...");
+    }
+    case "ask": {
+      if (!p1) throw new Error("Usage: node mesh.mjs ask <TITLE> [--options 'A|B'] [--multi] [--room <ROOM_ID>] [--session <engine:sid>] [--note <SUMMARY>]");
+      const args = { action: "ask_user", title: String(p1) };
+      if (flags.note || flags.message) args.message = String(flags.note || flags.message);
+      if (flags.room) args.room_id = String(flags.room);
+      if (flags.session) args.reply_to = String(flags.session);
+      if (flags.from) args.from_agent = String(flags.from);
+      if (flags.options) {
+        args.options = String(flags.options)
+          .split("|")
+          .map((x) => x.trim())
+          .filter(Boolean);
+      }
+      if (flags.multi) args.multi_select = true;
+      return { mode: "legacy_tool", toolName: "agent_notify", toolArgs: args, flags };
+    }
+    case "handoff": {
+      if (!p1) throw new Error("Usage: node mesh.mjs handoff <@handoff/shortId | shortId>");
+      const ref = String(p1).startsWith("@handoff/") || String(p1).startsWith("handoff://") || String(p1).startsWith("hof_")
+        ? String(p1)
+        : "@handoff/" + String(p1);
+      return { mode: "legacy_tool", toolName: "agent_notify", toolArgs: { action: "room_read", anchor: ref }, flags };
+    }
     default:
-      throw new Error("Use: status | tools | schema | call | projects | list | send | dispatch | result | cancel | register | notify | inbox");
+      throw new Error("Use: status | tools | schema | call | projects | list | search | send | steer | interrupt | dispatch | result | cancel | register | notify | inbox | room | ask | handoff");
   }
 }
 
@@ -1295,7 +1473,7 @@ export function buildMeshSkillFiles(localePref = "auto", { skillDir = "", runtim
     runtimeSummary
   );
   return {
-    "SKILL.md": normalizeLf(docs[code] || docs.zh),
+    "SKILL.md": normalizeLf(docs[code] || (code === "zh-Hant" ? docs.zh : docs.en) || docs.zh),
     "mesh.mjs": normalizeLf(MESH_SCRIPT),
     "zcode-inbox-watch.mjs": normalizeLf(ZCODE_INBOX_WATCH_SCRIPT),
     "zcode-inbox-send.mjs": normalizeLf(ZCODE_INBOX_SEND_SCRIPT),
@@ -1471,6 +1649,10 @@ export function autoSyncMesh(dir = "", home = os.homedir(), detectedEngines = ne
   const dest = primary(dir, home);
   const linkedIds = [];
   const errors = [];
+  const currentVersion = summarizeRuntimeCapabilities(runtimeSummary).version;
+  const allowDowngrade = Boolean(runtimeSummary?.allowDowngrade);
+  let skippedDowngrade = false;
+  let existingVersion = "";
   try {
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     if (!fs.existsSync(dest)) {
@@ -1483,8 +1665,13 @@ export function autoSyncMesh(dir = "", home = os.homedir(), detectedEngines = ne
     } else {
       const realExisting = fs.realpathSync(dest);
       if (owned(realExisting)) {
-        const renderedFiles = buildMeshSkillFiles(locale, { skillDir: realExisting, runtimeSummary });
-        writeManagedMeshFiles(realExisting, renderedFiles, null, true);
+        existingVersion = readExistingManagedSkillVersion(realExisting);
+        if (!allowDowngrade && existingVersion && compareMeshSemver(existingVersion, currentVersion) > 0) {
+          skippedDowngrade = true;
+        } else {
+          const renderedFiles = buildMeshSkillFiles(locale, { skillDir: realExisting, runtimeSummary });
+          writeManagedMeshFiles(realExisting, renderedFiles, null, true);
+        }
       } else {
         return { ok: false, skipped: true, linkedIds };
       }
@@ -1516,8 +1703,11 @@ export function autoSyncMesh(dir = "", home = os.homedir(), detectedEngines = ne
         } else if (linkStat) {
           if (owned(link)) {
             if (linkStat.isDirectory()) {
-              const renderedFiles = buildMeshSkillFiles(locale, { skillDir: link, runtimeSummary });
-              writeManagedMeshFiles(link, renderedFiles, null, true);
+              const linkExistingVersion = readExistingManagedSkillVersion(link);
+              if (allowDowngrade || !linkExistingVersion || compareMeshSemver(linkExistingVersion, currentVersion) <= 0) {
+                const renderedFiles = buildMeshSkillFiles(locale, { skillDir: link, runtimeSummary });
+                writeManagedMeshFiles(link, renderedFiles, null, true);
+              }
             }
             recordLinkedId(id);
           }
@@ -1563,6 +1753,7 @@ export function autoSyncMesh(dir = "", home = os.homedir(), detectedEngines = ne
       ok: true,
       primarySkillPath: realDest,
       linkedIds,
+      ...(skippedDowngrade ? { skippedDowngrade: true, existingVersion, currentVersion } : {}),
       ...(errors.length > 0 ? { errors } : {}),
     };
   } catch (err) {

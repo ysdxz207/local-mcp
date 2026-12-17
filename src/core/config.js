@@ -13,10 +13,14 @@ import { normalizeDefaultShell } from "./shell-resolve.js";
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(MODULE_DIR, "..", "..");
 
+const srcTreeHashCache = new Map();
+const MAX_SRC_TREE_HASH_CACHE = 32;
+
 export function computeSrcCodeHash(rootDir = PROJECT_ROOT) {
   const srcDir = path.join(String(rootDir || PROJECT_ROOT), "src");
   if (!existsSync(srcDir)) return "";
   const relFiles = [];
+  const statParts = [];
   const walk = (dirPath, prefix = "") => {
     let entries = [];
     try {
@@ -36,11 +40,22 @@ export function computeSrcCodeHash(rootDir = PROJECT_ROOT) {
         walk(fullPath, relPosix);
       } else if (entry.isFile()) {
         relFiles.push({ relPosix, fullPath });
+        try {
+          const st = statSync(fullPath, { bigint: true });
+          statParts.push(`${relPosix}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`);
+        } catch {
+          statParts.push(`${relPosix}:err`);
+        }
       }
     }
   };
   walk(srcDir);
   if (relFiles.length === 0) return "";
+  const treeSig = statParts.join("|");
+  const cached = srcTreeHashCache.get(srcDir);
+  if (cached && cached.sig === treeSig) {
+    return cached.hashHex;
+  }
   const hash = createHash("sha256");
   for (const item of relFiles) {
     hash.update(item.relPosix);
@@ -48,7 +63,13 @@ export function computeSrcCodeHash(rootDir = PROJECT_ROOT) {
     hash.update(readFileSync(item.fullPath));
     hash.update("\0");
   }
-  return hash.digest("hex").slice(0, 16);
+  const hashHex = hash.digest("hex").slice(0, 16);
+  if (srcTreeHashCache.size >= MAX_SRC_TREE_HASH_CACHE) {
+    const oldest = srcTreeHashCache.keys().next().value;
+    if (oldest !== undefined) srcTreeHashCache.delete(oldest);
+  }
+  srcTreeHashCache.set(srcDir, { sig: treeSig, hashHex });
+  return hashHex;
 }
 
 export function parseMacAppleLanguagesOutput(rawOutput) {
@@ -120,10 +141,25 @@ const DEFAULT_SAFE_EXECUTABLES = [
   "tasklist",
 ];
 
+export const SILENT_CLI_ENV_DEFAULTS = Object.freeze({
+  AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+  NO_UPDATE_NOTIFIER: "1",
+});
+
 export function childEnvironment(baseEnv = process.env) {
   const env = { ...(baseEnv || process.env) };
   for (const key of Object.keys(env)) {
-    if (/^(SECRET_KEY|LOCAL_CONTROL_PIN|OPENVIKING_API_KEY|MCP_GUIDE_FILE|DOTENV_CONFIG_PATH|ELECTRON_RUN_AS_NODE|NODE_CHANNEL_FD|NODE_CHANNEL_SERIALIZATION_MODE)$/i.test(key)) delete env[key];
+    if (/^(SECRET_KEY|LOCAL_CONTROL_PIN|OPENVIKING_API_KEY|MCP_GUIDE_FILE|DOTENV_CONFIG_PATH|LOCALMCP_HOST_SECRET_KEY|LOCALMCP_SESSION_ENV_FILE|ELECTRON_RUN_AS_NODE|NODE_CHANNEL_FD|NODE_CHANNEL_SERIALIZATION_MODE)$/i.test(key)) delete env[key];
+  }
+  return env;
+}
+
+export function buildSilentCliEnv(baseEnv = process.env) {
+  const env = childEnvironment(baseEnv);
+  for (const [key, value] of Object.entries(SILENT_CLI_ENV_DEFAULTS)) {
+    if (env[key] === undefined || env[key] === "") {
+      env[key] = value;
+    }
   }
   return env;
 }
@@ -166,6 +202,21 @@ export function resolveServerName(rawValue, platform = process.platform) {
 export function isPathInside(root, target) {
   const rel = path.relative(root, target);
   return rel === "" || (rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel));
+}
+
+export function normalizeRunningSendMode(raw) {
+  return String(raw || "").trim().toLowerCase() === "queue" ? "queue" : "steer";
+}
+
+export function isAntigravityOfficialAcpOnly(env = process.env, config = null) {
+  if (config && typeof config === "object") {
+    const cfgState = config.state || config;
+    if (typeof cfgState.antigravityOfficialAcpOnly === "boolean") {
+      return cfgState.antigravityOfficialAcpOnly;
+    }
+  }
+  const raw = String(env?.LOCALMCP_AGY_OFFICIAL_ACP_ONLY ?? "").trim().toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes" || raw === "on";
 }
 
 export function isQuickTunnelMode(rawMode) {
@@ -284,6 +335,7 @@ export function createRuntimeConfig({ cwd = process.cwd(), env = process.env, co
     serverName: resolveServerName(env.MCP_SERVER_NAME, platform),
     uiLanguage: String(env.UI_LANGUAGE || "auto").trim().toLowerCase() || "auto",
     defaultShell: normalizeDefaultShell(env.DEFAULT_SHELL),
+    runningSendMode: normalizeRunningSendMode(env.RUNNING_SEND_MODE || "steer"),
     guideSourceMode: String(env.GUIDE_SOURCE_MODE || "").trim().toLowerCase(),
     guideSourceFile: expandHome(String(env.GUIDE_SOURCE_FILE || "").trim()),
     allowedRoots: parseRoots(env.LOCAL_CONTROL_ROOTS),
@@ -294,6 +346,8 @@ export function createRuntimeConfig({ cwd = process.cwd(), env = process.env, co
     allowOpen: env.ALLOW_OPEN === "1",
     allowAppleScript: (env.ALLOW_APPLESCRIPT ?? (platform === "darwin" ? "1" : "0")) === "1",
     allowGui: env.ALLOW_GUI === "1",
+    linuxDesktop: String(env.LOCALMCP_LINUX_DESKTOP ?? "").trim(),
+    linuxHyprlandTools: String(env.LOCALMCP_HYPRLAND_TOOLS ?? "").trim(),
     allowAgents: (env.ALLOW_AGENTS ?? "1") === "1",
     openVikingEnabled: (env.OPENVIKING_ENABLED ?? "1") !== "0",
     openVikingUrl: String(env.OPENVIKING_URL ?? "http://127.0.0.1:1933/mcp").trim() || "http://127.0.0.1:1933/mcp",
@@ -303,6 +357,8 @@ export function createRuntimeConfig({ cwd = process.cwd(), env = process.env, co
     openVikingUser: String(env.OPENVIKING_USER ?? "ysdmh").trim() || "ysdmh",
     openVikingLockSpace: (env.OPENVIKING_LOCK_SPACE ?? "1") !== "0",
     openVikingTimeoutMs: Number(env.OPENVIKING_TIMEOUT_MS ?? 30000),
+    allowPublicShare: (env.ALLOW_PUBLIC_SHARE ?? "1") === "1",
+    antigravityOfficialAcpOnly: isAntigravityOfficialAcpOnly(env),
     controlPin: String(env.LOCAL_CONTROL_PIN ?? ""),
     requireOAuthApprovalPin: env.OAUTH_REQUIRE_APPROVAL_PIN === "1",
     oauthTokenTtlSeconds: Number(env.OAUTH_TOKEN_TTL_SECONDS ?? 2592000),
@@ -328,7 +384,7 @@ export function createRuntimeConfig({ cwd = process.cwd(), env = process.env, co
 
   function reload({ force = false } = {}) {
     const now = Date.now();
-    if (!force && now - lastReloadCheckAt < 50) return false;
+    if (!force && now - lastReloadCheckAt < 500) return false;
     lastReloadCheckAt = now;
     try {
       if (!existsSync(state.envFilePath)) return false;
@@ -348,6 +404,8 @@ export function createRuntimeConfig({ cwd = process.cwd(), env = process.env, co
       state.allowOpen = pick("ALLOW_OPEN") === "1";
       state.allowAppleScript = (pick("ALLOW_APPLESCRIPT") ?? (platform === "darwin" ? "1" : "0")) === "1";
       state.allowGui = pick("ALLOW_GUI") === "1";
+      state.linuxDesktop = String(pick("LOCALMCP_LINUX_DESKTOP") ?? "").trim();
+      state.linuxHyprlandTools = String(pick("LOCALMCP_HYPRLAND_TOOLS") ?? "").trim();
       state.allowAgents = (pick("ALLOW_AGENTS") ?? "1") === "1";
       state.openVikingEnabled = (pick("OPENVIKING_ENABLED") ?? "1") !== "0";
       state.openVikingUrl = String(pick("OPENVIKING_URL") ?? "http://127.0.0.1:1933/mcp").trim() || "http://127.0.0.1:1933/mcp";
@@ -357,6 +415,10 @@ export function createRuntimeConfig({ cwd = process.cwd(), env = process.env, co
       state.openVikingUser = String(pick("OPENVIKING_USER") ?? "ysdmh").trim() || "ysdmh";
       state.openVikingLockSpace = (pick("OPENVIKING_LOCK_SPACE") ?? "1") !== "0";
       state.openVikingTimeoutMs = Number(pick("OPENVIKING_TIMEOUT_MS") ?? 30000);
+      state.allowPublicShare = (pick("ALLOW_PUBLIC_SHARE") ?? "1") === "1";
+      state.antigravityOfficialAcpOnly = isAntigravityOfficialAcpOnly({
+        LOCALMCP_AGY_OFFICIAL_ACP_ONLY: pick("LOCALMCP_AGY_OFFICIAL_ACP_ONLY"),
+      });
       state.controlPin = String(pick("LOCAL_CONTROL_PIN") ?? "");
       state.requireOAuthApprovalPin = pick("OAUTH_REQUIRE_APPROVAL_PIN") === "1";
       state.publicMcpUrl = String(pick("PUBLIC_MCP_URL") ?? "").trim();
@@ -382,6 +444,9 @@ export function createRuntimeConfig({ cwd = process.cwd(), env = process.env, co
       state.serverName = resolveServerName(pick("MCP_SERVER_NAME"), platform);
       state.uiLanguage = String(pick("UI_LANGUAGE") || "auto").trim().toLowerCase() || "auto";
       state.defaultShell = normalizeDefaultShell(pick("DEFAULT_SHELL"));
+      if (pick("RUNNING_SEND_MODE") !== undefined) {
+        state.runningSendMode = normalizeRunningSendMode(pick("RUNNING_SEND_MODE"));
+      }
       state.guideSourceMode = String(pick("GUIDE_SOURCE_MODE") || "").trim().toLowerCase();
       state.guideSourceFile = expandHome(String(pick("GUIDE_SOURCE_FILE") || "").trim());
 
@@ -429,6 +494,7 @@ export function createRuntimeConfig({ cwd = process.cwd(), env = process.env, co
       gui: state.allowGui,
       agents: state.allowAgents,
       openViking: Boolean(state.openVikingEnabled),
+      publicShare: state.allowPublicShare,
       powerShell: platform === "win32",
       readToolsRequireAuth: state.connectionMode !== "local",
       oauth: state.connectionMode !== "local" && !state.quickTunnel,
@@ -446,18 +512,28 @@ export function createRuntimeConfig({ cwd = process.cwd(), env = process.env, co
     }
   }
 
+  let cachedExtraReadRoots = { at: 0, primarySkillDir: "", roots: [] };
+
+  function getCachedExtraReadRoots() {
+    const now = Date.now();
+    const primary = String(state.primarySkillDir || "");
+    if (now - cachedExtraReadRoots.at < 60_000 && cachedExtraReadRoots.primarySkillDir === primary) {
+      return cachedExtraReadRoots.roots;
+    }
+    const roots = [...getStandardSkillCandidates(), { dir: primary }]
+      .map((item) => item.dir)
+      .filter((dir) => dir && existsSync(dir));
+    cachedExtraReadRoots = { at: now, primarySkillDir: primary, roots };
+    return roots;
+  }
+
   async function assertAllowedRealPath(candidateRealPath, { accessMode = "write" } = {}) {
     const guideReal = await canonicalizeGuidePath();
     if (guideReal && path.relative(guideReal, candidateRealPath) === "") {
       return;
     }
 
-    const extraReadRoots =
-      accessMode === "read"
-        ? [...getStandardSkillCandidates(), { dir: state.primarySkillDir }]
-            .map((item) => item.dir)
-            .filter((dir) => dir && existsSync(dir))
-        : [];
+    const extraReadRoots = accessMode === "read" ? getCachedExtraReadRoots() : [];
 
     const resolvedRoots = await Promise.all(
       [...state.allowedRoots, ...extraReadRoots].map(async (root) => {

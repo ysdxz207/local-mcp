@@ -1,19 +1,58 @@
-import { existsSync, lstatSync, realpathSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, openSync, realpathSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { platformLabel } from "./config.js";
-import { resolveRuntimeLocale } from "../ui/copy.js";
+import { resolveRuntimeLocale } from "./locale.js";
 import { resolveActiveShellInfo } from "./shell-resolve.js";
 import { TOOL_CATALOG, resolveCatalogSkillDir } from "./tool-catalog.js";
 import { scanAgentEcosystem } from "../agents/ecosystem-discovery.js";
 
-const SKILLS_CACHE_TTL_MS = 5000;
+const SKILLS_CACHE_TTL_MS = 15000;
+const SKILL_MD_HEAD_BYTES = 4096;
+const MAX_SKILL_MD_META_CACHE = 2000;
 const skillsCache = new Map();
 const guideCache = new Map();
+const skillMdMetaCache = new Map();
 
 export function invalidateDiscoveryCache() {
   skillsCache.clear();
   guideCache.clear();
+  skillMdMetaCache.clear();
+}
+
+function readSkillFrontmatterHead(filePath) {
+  let fd = -1;
+  try {
+    fd = openSync(filePath, "r");
+    const buf = Buffer.allocUnsafe(SKILL_MD_HEAD_BYTES);
+    const bytesRead = readSync(fd, buf, 0, SKILL_MD_HEAD_BYTES, 0);
+    const head = buf.subarray(0, bytesRead).toString("utf8");
+    if (bytesRead < SKILL_MD_HEAD_BYTES) {
+      return head;
+    }
+    const clean = head.replace(/^\uFEFF/, "");
+    if (!clean.startsWith("---")) {
+      return "";
+    }
+    if (/^---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/.test(clean)) {
+      return head;
+    }
+  } finally {
+    if (fd >= 0) {
+      try {
+        closeSync(fd);
+      } catch {}
+    }
+  }
+  return readFileSync(filePath, "utf8");
+}
+
+function allDirMtimesMatch(dirMtimes) {
+  if (!Array.isArray(dirMtimes)) return false;
+  for (const [dirPath, expectedMs] of dirMtimes) {
+    if (safeMtimeMs(dirPath) !== expectedMs) return false;
+  }
+  return true;
 }
 
 export function getStandardSkillCandidates(homedir = os.homedir()) {
@@ -261,7 +300,12 @@ export function discoverLocalSkills({
   const cacheKey = `${homedir}|${primaryPath}|${maxSkillsPreview}|${includeDisabled ? 1 : 0}|${disabledCacheKey}|${pinnedCacheKey}`;
   if (useCache) {
     const hit = skillsCache.get(cacheKey);
-    if (hit && Date.now() - hit.cachedAt < SKILLS_CACHE_TTL_MS && safeMtimeMs(primaryPath) === hit.primaryMtimeMs) {
+    if (
+      hit &&
+      Date.now() - hit.cachedAt < SKILLS_CACHE_TTL_MS &&
+      safeMtimeMs(primaryPath) === hit.primaryMtimeMs &&
+      allDirMtimesMatch(hit.dirMtimes)
+    ) {
       return hit.value;
     }
   }
@@ -274,11 +318,21 @@ export function discoverLocalSkills({
   };
   if (!candidates.includes(selected)) candidates.push(selected);
   const directories = [];
+  const dirMtimes = [];
   let globalMostRecent = null;
   const realDirMemo = new Map();
+  const realSkillMemo = new Map();
 
   for (const item of candidates) {
-    if (!item.dir || !existsSync(item.dir)) continue;
+    if (!item.dir) continue;
+    let itemStat = null;
+    try {
+      itemStat = statSync(item.dir);
+    } catch {
+      continue;
+    }
+    const itemDirMtimeMs = itemStat.mtimeMs || 0;
+    dirMtimes.push([item.dir, itemDirMtimeMs]);
 
     let realItemDir = item.dir;
     try {
@@ -298,13 +352,17 @@ export function discoverLocalSkills({
         continue;
       }
 
-      const realSkillMemo = new Map();
       for (const entry of entries) {
         if (entry.name.startsWith(".")) continue;
         if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
         const skillDir = path.join(item.dir, entry.name);
         const skillMd = path.join(skillDir, "SKILL.md");
-        if (!existsSync(skillMd)) continue;
+        let mdStat = null;
+        try {
+          mdStat = statSync(skillMd);
+        } catch {
+          continue;
+        }
 
         let description = "";
         let updatedAtMs = 0;
@@ -317,10 +375,22 @@ export function discoverLocalSkills({
           description = memo.description;
           updatedAtMs = memo.updatedAtMs;
         } else {
-          try {
-            description = extractSkillDescription(readFileSync(skillMd, "utf8"));
-          } catch {}
-          updatedAtMs = Math.max(safeMtimeMs(skillDir), safeMtimeMs(skillMd));
+          const mdMtimeMs = mdStat.mtimeMs || 0;
+          const mdSize = mdStat.size || 0;
+          const cachedMeta = skillMdMetaCache.get(realMd);
+          if (cachedMeta && cachedMeta.mtimeMs === mdMtimeMs && cachedMeta.size === mdSize) {
+            description = cachedMeta.description;
+          } else {
+            try {
+              description = extractSkillDescription(readSkillFrontmatterHead(realMd));
+            } catch {}
+            skillMdMetaCache.set(realMd, { mtimeMs: mdMtimeMs, size: mdSize, description });
+            if (skillMdMetaCache.size > MAX_SKILL_MD_META_CACHE) {
+              const oldestKey = skillMdMetaCache.keys().next().value;
+              if (oldestKey !== undefined) skillMdMetaCache.delete(oldestKey);
+            }
+          }
+          updatedAtMs = Math.max(safeMtimeMs(skillDir), mdMtimeMs);
           realSkillMemo.set(realMd, { description, updatedAtMs });
         }
 
@@ -439,6 +509,7 @@ export function discoverLocalSkills({
     skillsCache.set(cacheKey, {
       cachedAt: Date.now(),
       primaryMtimeMs: safeMtimeMs(primaryPath),
+      dirMtimes,
       value: result,
     });
   }
@@ -494,8 +565,9 @@ function isWindowsPowerShellActive(platform, shellInfo) {
 }
 
 function buildWindowsPowerShellRules(locale, shellVersion) {
+  const docLocale = locale === "zh" || locale === "zh-Hant" ? "zh" : locale === "ja" ? "ja" : "en";
   const ver = shellVersion || "PowerShell";
-  if (locale === "en") {
+  if (docLocale === "en") {
     return [
       `Active shell is ${ver}; run_shell auto-runs UTF-8 .ps1, no cmd /c or nested powershell -Command.`,
       "Use single-quoted @'...'@ piped to node - / python - or temp files for multiline/quoted code.",
@@ -503,7 +575,7 @@ function buildWindowsPowerShellRules(locale, shellVersion) {
       "Read powershell-windows Skill on demand for complex scripts or troubleshooting.",
     ];
   }
-  if (locale === "ja") {
+  if (docLocale === "ja") {
     return [
       `現在 ${ver} で稼働中（UTF-8 .ps1 自動実行）。cmd /c や powershell -Command の入れ子不要。`,
       "複数行・引用符付きコードは @'...'@ を node - / python - へパイプするか一時ファイルを使用。",
@@ -519,8 +591,15 @@ function buildWindowsPowerShellRules(locale, shellVersion) {
   ];
 }
 
+function resolveInstructionLocale(localePref = "auto") {
+  const code = resolveRuntimeLocale(localePref);
+  if (code === "zh" || code === "zh-Hant") return "zh";
+  if (code === "ja") return "ja";
+  return "en";
+}
+
 export function buildDefaultHints(platform = process.platform, localePref = "auto", shellInfo = null) {
-  const locale = resolveRuntimeLocale(localePref);
+  const locale = resolveInstructionLocale(localePref);
   const editHint =
     locale === "en"
       ? "Prefer edit_file or apply_patch over full-file write_file overwrites; use search_files for indexed lookup (skips worktrees/node_modules/build/caches by default; pass filterDirs: false to disable) and read_file offset/limit for large files."
@@ -741,7 +820,7 @@ export function resolveGlobalInstructionSource({ mode = "auto", filePath = "", h
   }
 }
 
-export function buildServerInstructions({ config, guideRawOverride } = {}) {
+export function buildServerInstructions({ config, guideRawOverride, peerGateway = null, roomService = null } = {}) {
   const osName = platformLabel(config.state.platform);
   const roots = config.state.allowedRoots.join(", ");
   const guide =
@@ -762,7 +841,7 @@ export function buildServerInstructions({ config, guideRawOverride } = {}) {
     disabledSkills: config.state.disabledSkills || [],
     pinnedSkills: config.state.pinnedSkills || [],
     maxSkillsPreview: 10,
-    useCache: guideRawOverride === undefined,
+    useCache: true,
   });
   const shellInfo = resolveActiveShellInfo(config.state);
   const defaults = buildDefaultHints(config.state.platform, config.state.uiLanguage || "auto", shellInfo);
@@ -792,7 +871,7 @@ export function buildServerInstructions({ config, guideRawOverride } = {}) {
     lines.push("", `User guide (${guide.path}): empty.`);
   }
 
-  const instrLocale = resolveRuntimeLocale(config.state.uiLanguage || "auto");
+  const instrLocale = resolveInstructionLocale(config.state.uiLanguage || "auto");
   const sessionPreviewHint =
     instrLocale === "en"
       ? "When agent_dispatch / agent_result returns a key-free sessionUrl (or build one from localmcp_info / agent_list sessionUrlTemplate + { engine, sessionId }), share it so the user can open Remote Workbench live."
@@ -800,6 +879,59 @@ export function buildServerInstructions({ config, guideRawOverride } = {}) {
       ? "agent_dispatch / agent_result が返すキー不要の sessionUrl（または localmcp_info / agent_list の sessionUrlTemplate と { engine, sessionId } による連結URL）を共有すると、ユーザーはリモートワークベンチで即座にライブ確認できます。"
       : "拿到 agent_dispatch / agent_result 返回的无密钥 sessionUrl（或用 localmcp_info / agent_list 的 sessionUrlTemplate 拼接 { engine, sessionId }）时，可直接发给用户打开远程工作台实时预览或接管。";
   lines.push("", "Default working practices:", ...defaults.map((d) => `- ${d}`), `- ${sessionPreviewHint}`);
+
+  const peers = peerGateway?.listPeers?.() || [];
+  if (peers.length > 0) {
+    const peerPreview = peers
+      .slice(0, 8)
+      .map((p) => `${p.alias || p.hostname || p.deviceId}(${p.deviceId}:${p.status})`)
+      .join(", ");
+    const multiDeviceHint =
+      instrLocale === "en"
+        ? `Multi-device gateway (${peers.length} paired: ${peerPreview}): pass optional 'device' (ID/alias/host, or 'list' on localmcp_info) or '@device/target' in agent_dispatch to route remotely.`
+        : instrLocale === "ja"
+        ? `マルチデバイスゲートウェイ（${peers.length}台連携: ${peerPreview}）：任意の 'device' 引数（ID/別名/ホスト名、または localmcp_info で 'list'）や agent_dispatch の '@device/target' 指定で他端末を操作できます。`
+        : `多设备网关（已配对 ${peers.length} 台: ${peerPreview}）：传入可选参数 'device'（支持设备 ID/别名/主机名，或 localmcp_info 传 'list'）或在 agent_dispatch 的 target 使用 '@设备/目标' 即可跨机路由执行。`;
+    lines.push(`- ${multiDeviceHint}`);
+  }
+
+  const roomsRoster = roomService?.getRosterSummaryForMesh?.() || [];
+  if (roomsRoster.length > 0) {
+    const rosterPreview = roomsRoster
+      .slice(0, 6)
+      .map((r) => `${r.title}(${r.id},master=@${r.masterAlias || "none"},nodes=${r.members.map((m) => `@${m.alias}`).join("/")})`)
+      .join("; ");
+    const roomHint =
+      instrLocale === "en"
+        ? `Collab Rooms (${roomsRoster.length}: ${rosterPreview}): recall ledger via agent_notify(action="room_read", anchor="room://<roomId>/msg/<seq>"), post via action="room_post", or queue non-blocking user decisions via action="ask_user" (full enabled local capabilities unlock after POLICY_ACK).`
+        : instrLocale === "ja"
+        ? `コラボルーム（${roomsRoster.length}件: ${rosterPreview}）：agent_notify(action="room_read", anchor="room://<roomId>/msg/<seq>") で履歴参照、action="room_post" で投稿、ユーザー確認は非同期の action="ask_user" でキュー投入できます（POLICY_ACK 確認後はフル権限）。`
+        : `协同群（${roomsRoster.length} 个: ${rosterPreview}）：按需通过 agent_notify(action="room_read", anchor="room://<roomId>/msg/<seq>") 回查账本、action="room_post" 写入群消息；需用户决策或触达策略边界时优先调用非阻塞 action="ask_user"（确认 POLICY_ACK 后默认放行完整本地能力）。`;
+    lines.push(`- ${roomHint}`);
+  } else if (config.state.allowAgents) {
+    const askHint =
+      instrLocale === "en"
+        ? `Async ask_user: when user confirmation is needed and the user may be offline, call agent_notify(action="ask_user", title="...", options=[...], reply_to="<engine>:<sessionId>") to queue a durable card and auto-resume upon reply.`
+        : instrLocale === "ja"
+        ? `非同期 ask_user：オフラインの可能性があるユーザー確認には agent_notify(action="ask_user", title="...", options=[...], reply_to="<engine>:<sessionId>") を使い、回答後に自動で再開してください。`
+        : `离线异步提问：需要用户拍板或确认策略边界且用户可能离线时，调用 agent_notify(action="ask_user", title="...", options=[...], reply_to="<engine>:<sessionId>") 持久入队，用户稍后回答将自动唤醒原会话续跑。`;
+    lines.push(`- ${askHint}`);
+  }
+  if (config.state.allowAgents) {
+    const handoffHint =
+      instrLocale === "en"
+        ? `Cross-engine handoff shortcut: if a user message starts with '↪ @handoff/<shortId>', recall the paired context snapshot via agent_notify(action="room_read", anchor="@handoff/<shortId>") before answering.`
+        : instrLocale === "ja"
+        ? `クロスエンジン引継ぎ：メッセージ先頭が '↪ @handoff/<shortId>' の場合、回答前に agent_notify(action="room_read", anchor="@handoff/<shortId>") で履歴スナップショットを取得してください。`
+        : `跨软件无感交接：若用户首行带有 '↪ @handoff/<shortId>'，请先调用 agent_notify(action="room_read", anchor="@handoff/<shortId>") 毫秒级读取前序配对上下文快照再继续回答。`;
+    const cuaCallbackHint =
+      instrLocale === "en"
+        ? `Bidirectional CUA & MCP reply loop: reach desktop-only apps without CLI/CDP flags (such as Google Gemini Desktop) via CUA (agent_dispatch / agent_notify with engine="gemini" and reply_to="<your_session_id>", or desktop_inspect + desktop_act when GUI is enabled); whenever an inbound message carries '[... | reply_to: <target>]', prefer a Stable LocalMCP connector when multiple are mounted (name containing 'Stable' / '稳定' to avoid re-authorization prompts after daily updates) and directly call agent_notify(to_agent="<target>", message="<your_reply>") (plus task_id if present) back to the caller session.`
+        : instrLocale === "ja"
+        ? `双方向 CUA・MCP 返信ループ：Google Gemini デスクトップ版など CLI/CDP 非対応アプリへは CUA（engine="gemini" と reply_to="<自セッションID>" を指定した agent_dispatch / agent_notify）で送信します。受信メッセージに '[... | reply_to: <target>]' が含まれる場合は、複数接続時は安定版 LocalMCP コネクタ（名前に Stable / 稳定 を含むもの。更新時の再承認ポップアップを回避）を優先して agent_notify(to_agent="<target>", message="<返信内容>") を呼び出し、送信元セッションへ直接返信してください。`
+        : `双向 CUA 与 MCP 直回闭环：向桌面端 Google Gemini 等无 CLI/CDP 接口应用发消息时走 CUA 无障碍通道（调用 agent_dispatch / agent_notify 传 engine="gemini" 与 reply_to="<当前会话ID>"）；若收到带有 '[... | reply_to: <target>]' 的消息，作答时请优先选用稳定版 LocalMCP 连接器（名称含 Stable / stable / 稳定，避免日常更新触发重新点授权；未配置稳定版时再用常规 LocalMCP）直接调用 agent_notify(to_agent="<target>", message="<你的回复>")（若带 Task ID 可一并传 task_id）将回复实时推回发起方会话。`;
+    lines.push(`- ${handoffHint}`, `- ${cuaCallbackHint}`);
+  }
 
   if (skills.skills.length > 0) {
     const preview =

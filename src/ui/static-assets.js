@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync, watch } from "node:fs";
 import path from "node:path";
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from "node:zlib";
 
@@ -29,32 +29,42 @@ export function negotiateContentEncoding(acceptEncodingHeader, entry) {
     const wildcard = tokens.find((t) => t.enc === "*");
     return wildcard ? wildcard.q : 0;
   };
-  const brQ = entry.br ? qualityFor("br") : 0;
-  const gzQ = entry.gzip ? qualityFor("gzip") : 0;
+  const brQ = entry.br !== null ? qualityFor("br") : 0;
+  const gzQ = entry.gzip !== null ? qualityFor("gzip") : 0;
   if (brQ > 0 && brQ >= gzQ) return "br";
   if (gzQ > 0) return "gzip";
   return null;
 }
 
-function buildCompressedVariants(content, contentType) {
-  const compressible =
-    COMPRESSIBLE_CONTENT_TYPE_RE.test(String(contentType || "")) && content.length >= MIN_COMPRESS_BYTES;
-  if (!compressible) {
-    return { compressible: false, br: null, gzip: null };
+function isCompressibleContent(content, contentType) {
+  return COMPRESSIBLE_CONTENT_TYPE_RE.test(String(contentType || "")) && content.length >= MIN_COMPRESS_BYTES;
+}
+
+function getOrBuildCompressedBody(entry, encoding) {
+  if (!encoding || !entry?.compressible) return null;
+  if (encoding === "br") {
+    if (entry.br !== undefined) return entry.br;
+    try {
+      const out = brotliCompressSync(entry.content, {
+        params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 },
+      });
+      entry.br = out.length < entry.content.length ? out : null;
+    } catch {
+      entry.br = null;
+    }
+    return entry.br;
   }
-  let br = null;
-  let gzip = null;
-  try {
-    const out = brotliCompressSync(content, {
-      params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 },
-    });
-    if (out.length < content.length) br = out;
-  } catch {}
-  try {
-    const out = gzipSync(content, { level: 6 });
-    if (out.length < content.length) gzip = out;
-  } catch {}
-  return { compressible: Boolean(br || gzip), br, gzip };
+  if (encoding === "gzip") {
+    if (entry.gzip !== undefined) return entry.gzip;
+    try {
+      const out = gzipSync(entry.content, { level: 6 });
+      entry.gzip = out.length < entry.content.length ? out : null;
+    } catch {
+      entry.gzip = null;
+    }
+    return entry.gzip;
+  }
+  return null;
 }
 
 export const UI_STATIC_ASSET_DEFS = Object.freeze([
@@ -70,12 +80,25 @@ export const UI_STATIC_ASSET_DEFS = Object.freeze([
   { routePath: "/assets/code-editor-helpers.js", relFile: "code-editor-helpers.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "js" },
   { routePath: "/assets/secret-env-helpers.js", relFile: "secret-env-helpers.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "js" },
   { routePath: "/assets/turn-timeline.js", relFile: "turn-timeline.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "js" },
+  { routePath: "/assets/user-message-collapse.js", relFile: "user-message-collapse.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "js" },
   { routePath: "/assets/session-context-helpers.js", relFile: "session-context-helpers.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "js" },
   { routePath: "/assets/composer-attachments.js", relFile: "composer-attachments.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "js" },
   { routePath: "/assets/mobile-nav-helpers.js", relFile: "mobile-nav-helpers.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "js" },
+  { routePath: "/assets/boot-snapshot.js", relFile: "boot-snapshot.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "js" },
+  { routePath: "/assets/mobile-bridge.js", relFile: "mobile-bridge.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "js" },
   { routePath: "/assets/toast-queue.js", relFile: "toast-queue.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "js" },
+  { routePath: "/assets/peer-uri.js", relFile: "peer-uri.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "js" },
+  { routePath: "/assets/protocol-paste.js", relFile: "protocol-paste.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "js" },
   { routePath: "/assets/webrtc-p2p.js", relFile: "webrtc-p2p.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "js" },
+  { routePath: "/assets/room-list-module.js", relFile: "room-list-module.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "js" },
+  { routePath: "/assets/room-timeline-module.js", relFile: "room-timeline-module.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "js" },
+  { routePath: "/assets/room-side-module.js", relFile: "room-side-module.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "js" },
+  { routePath: "/assets/mobile-tabs-module.js", relFile: "mobile-tabs-module.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "js" },
+  { routePath: "/assets/selection-toolbar.js", relFile: "selection-toolbar.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "js" },
+  { routePath: "/assets/drop-intake.js", relFile: "drop-intake.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "js" },
   { routePath: "/assets/workspace-kit.js", relFile: "workspace-kit.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "js" },
+  { routePath: "/assets/interaction-kit.js", relFile: "interaction-kit.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "js" },
+  { routePath: "/assets/share.js", relFile: "share.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "js" },
   { routePath: "/assets/copy.js", relFile: "copy.js", root: "ui", contentType: "application/javascript; charset=utf-8", kind: "js" },
   { routePath: "/assets/manifest.json", relFile: "manifest.json", root: "public", contentType: "application/manifest+json; charset=utf-8", kind: "manifest" },
   { routePath: "/assets/icon.svg", relFile: "icon.svg", root: "public", contentType: "image/svg+xml; charset=utf-8", kind: "binary" },
@@ -103,11 +126,38 @@ export function matchesIfNoneMatch(headerVal, etag) {
   return false;
 }
 
-export function rewriteHtmlWithVersion(html, version) {
+export function computeInlineScriptCspHashes(html) {
+  const hashes = [];
+  const src = String(html || "");
+  const re = /<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/gi;
+  let m;
+  while ((m = re.exec(src)) !== null) {
+    const body = m[1] || "";
+    if (!body) continue;
+    const digest = createHash("sha256").update(body, "utf8").digest("base64");
+    hashes.push(`'sha256-${digest}'`);
+  }
+  return hashes;
+}
+
+export function buildCspForHtml(html) {
+  const hashes = computeInlineScriptCspHashes(html);
+  if (hashes.length === 0) return DEFAULT_CSP;
+  return DEFAULT_CSP.replace("script-src 'self'", `script-src 'self' ${hashes.join(" ")}`);
+}
+
+export function rewriteHtmlWithVersion(html, version, { inlineThemeScript = "" } = {}) {
   let out = String(html || "").replace(
     /\b(src|href)=(["'])(\/assets\/[^"'?#]+)\2/g,
     (_, attr, quote, assetPath) => `${attr}=${quote}${assetPath}?v=${version}${quote}`
   );
+  if (inlineThemeScript) {
+    const safeInline = String(inlineThemeScript).replace(/\r\n?/g, "\n").replace(/<\/script/gi, "<\\/script");
+    out = out.replace(
+      /<script\s+src=(["'])\/assets\/theme-init\.js\?v=[^"']+\1\s*><\/script>/i,
+      `<script data-lmcp-asset="/assets/theme-init.js?v=${version}">${safeInline}</script>`
+    );
+  }
   const metaTag = `<meta name="lmcp-ui-version" content="${version}" />`;
   if (/<meta\s+name=["']lmcp-ui-version["'][^>]*>/i.test(out)) {
     out = out.replace(/<meta\s+name=["']lmcp-ui-version["'][^>]*>/i, metaTag);
@@ -151,9 +201,9 @@ export function rewriteManifestWithVersion(rawJson, version) {
   );
 }
 
-function buildRewrittenContent(def, rawBuf, version) {
+function buildRewrittenContent(def, rawBuf, version, opts = {}) {
   if (def.kind === "html") {
-    return Buffer.from(rewriteHtmlWithVersion(rawBuf.toString("utf8"), version), "utf8");
+    return Buffer.from(rewriteHtmlWithVersion(rawBuf.toString("utf8"), version, opts), "utf8");
   }
   if (def.kind === "js") {
     return Buffer.from(rewriteJsImportsWithVersion(rawBuf.toString("utf8"), version), "utf8");
@@ -229,8 +279,35 @@ export function createUiStaticAssets({ publicDir, publicDistDir = "", uiDir }) {
 
   let cachedSnapshot = null;
   let cachedDigest = null;
+  let dirty = true;
+  let lastStatAt = 0;
+  const watchers = [];
 
-  function computeSnapshot() {
+  const markDirty = () => {
+    dirty = true;
+  };
+
+  for (const dir of Array.from(new Set([publicDir, uiDir, publicDistDir].filter(Boolean)))) {
+    if (!existsSync(dir)) continue;
+    try {
+      const watcher = watch(dir, { persistent: false }, markDirty);
+      watcher.unref?.();
+      watcher.on("error", () => {
+        dirty = true;
+      });
+      watchers.push(watcher);
+    } catch {}
+  }
+  const hasWatchers = watchers.length > 0;
+
+  function computeSnapshot({ forceStat = false } = {}) {
+    const now = Date.now();
+    if (cachedSnapshot && !forceStat && !dirty && (hasWatchers || now - lastStatAt < 2000)) {
+      return cachedSnapshot;
+    }
+    lastStatAt = now;
+    dirty = false;
+
     const srcStatParts = [];
     for (const def of baseDefs) {
       try {
@@ -317,14 +394,21 @@ export function createUiStaticAssets({ publicDir, publicDistDir = "", uiDir }) {
     const defByRel = new Map();
     const routeToRel = new Map();
 
+    const themeRawEntry = rawEntries.find((item) => item.def.relFile === "theme-init.js");
+    const inlineThemeScript = themeRawEntry ? themeRawEntry.rawBuf.toString("utf8").trim() : "";
+
     for (const { def, rawBuf } of rawEntries) {
-      const content = buildRewrittenContent(def, rawBuf, version);
-      const variants = buildCompressedVariants(content, def.contentType);
+      const content = buildRewrittenContent(def, rawBuf, version, { inlineThemeScript });
+      const compressible = isCompressibleContent(content, def.contentType);
+      const csp = def.kind === "html" ? buildCspForHtml(content.toString("utf8")) : DEFAULT_CSP;
       entries.set(def.relFile, {
         content,
         contentType: def.contentType,
         etag: computeStrongEtag(content),
-        ...variants,
+        csp,
+        compressible,
+        br: compressible ? undefined : null,
+        gzip: compressible ? undefined : null,
       });
       defByRel.set(def.relFile, def);
       if (def.routePath && def.kind !== "html") {
@@ -379,7 +463,7 @@ export function createUiStaticAssets({ publicDir, publicDistDir = "", uiDir }) {
       ...cacheHeaders,
       ...(extraHeaders || {}),
       ...(entry.compressible ? { Vary: "Accept-Encoding" } : {}),
-      ...(includeCsp ? { "Content-Security-Policy": DEFAULT_CSP } : {}),
+      ...(includeCsp ? { "Content-Security-Policy": entry.csp || DEFAULT_CSP } : {}),
     };
 
     if (matchesIfNoneMatch(req.headers?.["if-none-match"], entry.etag)) {
@@ -389,12 +473,14 @@ export function createUiStaticAssets({ publicDir, publicDistDir = "", uiDir }) {
     }
 
     const encoding = negotiateContentEncoding(req.headers?.["accept-encoding"], entry);
-    const body = encoding === "br" ? entry.br : encoding === "gzip" ? entry.gzip : entry.content;
+    const compressedBody = encoding ? getOrBuildCompressedBody(entry, encoding) : null;
+    const activeEncoding = compressedBody ? encoding : null;
+    const body = compressedBody || entry.content;
 
     res.writeHead(200, {
       ...baseHeaders,
       "Content-Type": entry.contentType,
-      ...(encoding ? { "Content-Encoding": encoding } : {}),
+      ...(activeEncoding ? { "Content-Encoding": activeEncoding } : {}),
       "Content-Length": String(body.length),
     });
     if (req.method === "HEAD") {
@@ -423,7 +509,7 @@ export function createUiStaticAssets({ publicDir, publicDistDir = "", uiDir }) {
   }
 
   function serveVersionManifest(req, res, { securityHeaders }) {
-    const snapshot = computeSnapshot();
+    const snapshot = computeSnapshot({ forceStat: true });
     sendEntry(req, res, snapshot.versionEntry, {
       tier: "revalidate",
       securityHeaders,
@@ -435,10 +521,19 @@ export function createUiStaticAssets({ publicDir, publicDistDir = "", uiDir }) {
     return computeSnapshot().version;
   }
 
+  function close() {
+    for (const w of watchers.splice(0)) {
+      try {
+        w.close();
+      } catch {}
+    }
+  }
+
   return {
     getVersion,
     resolveRoute,
     serveAsset,
     serveVersionManifest,
+    close,
   };
 }

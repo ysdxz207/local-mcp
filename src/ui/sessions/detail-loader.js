@@ -10,6 +10,7 @@ import {
   isFallbackSessionTitle,
   loadFullParsedDetailByEngine,
   mergeCollabSummaries,
+  normalizeSessionLookupId,
   resolveSessionStopCapability,
   resolveSessionTaskCalibration,
   resolveSourceFingerprint,
@@ -28,6 +29,7 @@ import {
 
 const JSONL_TAIL_ENGINES = new Set(["antigravity", "codex", "claude"]);
 const MAX_TAIL_ANCHOR_SESSIONS = 200;
+const ACTIVE_SQLITE_WRITE_COALESCE_MS = 15_000;
 
 export function createDetailLoader({
   agentHub,
@@ -41,6 +43,7 @@ export function createDetailLoader({
 }) {
   // Maps sessionId -> Map<tailSeq, { sig, fromEnd }> so paging upward from partial tail resolves exact full seq.
   const tailAnchorStore = new Map();
+  const lastActiveTurnsFlushAt = new Map();
 
   function recordTailAnchors(sessionId, tailItems) {
     if (!sessionId || !Array.isArray(tailItems) || tailItems.length === 0) return;
@@ -99,7 +102,7 @@ export function createDetailLoader({
       forceFullParse = false,
     } = {}
   ) {
-    const cleanId = String(id || "").trim();
+    const cleanId = normalizeSessionLookupId(id);
     if (!cleanId) return { session: null, unchanged: false };
     const existing = snap.byKey.get(cleanId) || uiDb?.getSession(cleanId) || null;
     const colonIdx = cleanId.indexOf(":");
@@ -134,8 +137,8 @@ export function createDetailLoader({
             ? {
                 status: effStatus,
                 activeTaskId: task.taskId,
-                pendingPermission: cal.pendingPermission,
-                pendingQuestion: effStatus === "waiting" ? existing.pendingQuestion ?? null : null,
+                pendingPermission: effStatus === "waiting" ? cal.pendingPermission ?? null : null,
+                pendingQuestion: effStatus === "waiting" ? cal.pendingQuestion ?? existing.pendingQuestion ?? null : null,
                 lastError: effStatus === "error" ? cal.lastError || "" : "",
                 lastErrorTaskId: effStatus === "error" ? cal.lastErrorTaskId || "" : "",
                 lastErrorAt: effStatus === "error" ? cal.lastErrorAt || "" : "",
@@ -149,6 +152,8 @@ export function createDetailLoader({
         };
         attachReplyCapabilities([mergedLive], snap.probeMap, snap.registered);
         let liveTimeline = null;
+        let liveSourceSize = 0;
+        let liveSourceMtimeMs = Date.parse(task.lastUpdatedAt || "") || mergedLive.mtimeMs || 0;
         const acpTimeline = agentHub.acpManager?.readTaskTimeline?.(task.taskId);
         if (acpTimeline?.items?.length) {
           const acpRaw = buildAcpRawItems(acpTimeline, task.cwd || mergedLive.cwd || "");
@@ -160,19 +165,36 @@ export function createDetailLoader({
               collabCtx,
               currentSessionId: cleanId,
             });
+            for (const rawItem of acpRaw) {
+              liveSourceSize +=
+                String(rawItem?.text || "").length +
+                String(rawItem?.output || "").length +
+                String(rawItem?.arguments || "").length;
+            }
+            if (Number(acpTimeline.updatedAtMs) > liveSourceMtimeMs) {
+              liveSourceMtimeMs = Number(acpTimeline.updatedAtMs);
+            }
           }
         }
+        const liveFp = resolveSourceFingerprint(homeDir, engine, sid, existing, { env: agentHub?.env });
+        const hasDiskTranscript = Boolean(liveFp?.sourcePath && Number(liveFp.size || 0) > 0);
         if (
           (!liveTimeline || liveTimeline.length === 0) &&
+          !hasDiskTranscript &&
           (mergedLive.status === "running" || mergedLive.status === "waiting")
         ) {
           const out = agentHub.store.readTaskOutput(task.taskId, { cursor: null, maxChars: 8000 });
           const items = [];
-          if (task.prompt) items.push({ kind: "user", text: task.prompt, time: task.createdAt });
+          const livePrompt = task.prompt || agentHub.store.getTaskPrompt?.(task.taskId) || "";
+          if (livePrompt) items.push({ kind: "user", text: livePrompt, time: task.createdAt });
           const rawOut = sanitizeTaskTimelineOutput(out?.text || out?.chunk || task.result?.summary || "");
           const headTruncated = Boolean(rawOut && out?.truncated && Number(out?.cursor || 0) > 0);
           const outText = headTruncated ? `... (earlier output omitted; showing latest)\n\n${rawOut}` : rawOut;
           if (outText) items.push({ kind: "assistant", text: outText, time: task.lastUpdatedAt || "" });
+          liveSourceSize = Number(out?.totalChars || 0) || outText.length;
+          if (Number(out?.mtimeMs) > liveSourceMtimeMs) {
+            liveSourceMtimeMs = Number(out.mtimeMs);
+          }
           liveTimeline = foldTimelineItems(items, {
             maxItems: 0,
             sessionStatus: mergedLive.status,
@@ -186,10 +208,13 @@ export function createDetailLoader({
           const liveVer = buildDetailVersion(
             mergedLive,
             liveTimeline.length,
-            Date.parse(task.lastUpdatedAt || "") || mergedLive.mtimeMs,
-            liveTimeline.length
+            liveSourceMtimeMs || mergedLive.mtimeMs,
+            liveSourceSize || liveTimeline.length
           );
-          stepDetailStore.saveSessionSteps(cleanId, liveVer, detailsByStepId);
+          const isStreamingActive = mergedLive.status === "running" || mergedLive.status === "waiting";
+          stepDetailStore.saveSessionSteps(cleanId, liveVer, detailsByStepId, {
+            coalesceMs: isStreamingActive ? ACTIVE_SQLITE_WRITE_COALESCE_MS : 0,
+          });
           if (!includeStepDetails && version && !before && version === liveVer) {
             return { unchanged: true, version: liveVer, id: cleanId, session: null };
           }
@@ -208,20 +233,36 @@ export function createDetailLoader({
     }
 
     // 2. Fast SQLite turn cache check by (source_mtime_ms, source_size)
-    const fp = resolveSourceFingerprint(homeDir, engine, sid, existing);
+    const fp = resolveSourceFingerprint(homeDir, engine, sid, existing, { env: agentHub?.env });
+    const cacheCheckMtime =
+      fp.isSqlite && Number(existing?.sourceMtimeMs) > 0 && existing?.status !== "running" && existing?.status !== "waiting"
+        ? Number(existing.sourceMtimeMs)
+        : fp.mtimeMs;
+    const cacheCheckSize =
+      fp.isSqlite && Number(existing?.sourceMtimeMs) > 0 && existing?.status !== "running" && existing?.status !== "waiting"
+        ? Number(existing.sourceSize || 0)
+        : fp.size;
     if (
       !includeStepDetails &&
       !bypassTurnCache &&
       !forceFullParse &&
       uiDb &&
       existing &&
-      uiDb.hasValidTurns(cleanId, fp.mtimeMs, fp.size, TURNS_PARSER_VERSION)
+      uiDb.hasValidTurns(cleanId, cacheCheckMtime, cacheCheckSize, TURNS_PARSER_VERSION)
     ) {
       const dbRow = uiDb.getSession(cleanId) || existing;
-      const mergedStatus = existing.status || dbRow.status;
-      const activeTaskObj = (existing.activeTaskId || dbRow.activeTaskId)
-        ? agentHub.store.getTask?.(existing.activeTaskId || dbRow.activeTaskId) || null
-        : null;
+      const activeTaskId = existing.activeTaskId || dbRow.activeTaskId || "";
+      const activeTaskObj = activeTaskId ? agentHub.store.getTask?.(activeTaskId) || null : null;
+      const acpTerminalReady = Boolean(
+        activeTaskObj?.transport === "acp" &&
+          (activeTaskObj.status === "completed" || activeTaskObj.status === "cancelled")
+      );
+      const rawCachedStatus = existing.status || dbRow.status;
+      const mergedStatus = acpTerminalReady
+        ? "ready"
+        : rawCachedStatus === "idle"
+          ? "ready"
+          : rawCachedStatus;
       const cachedStopCap = resolveSessionStopCapability({
         engine,
         status: mergedStatus,
@@ -249,8 +290,11 @@ export function createDetailLoader({
         ...existing,
         ...dbRow,
         status: mergedStatus,
-        activeTaskId: existing.activeTaskId || dbRow.activeTaskId,
-        pendingPermission: existing.pendingPermission ?? dbRow.pendingPermission ?? null,
+        activeTaskId,
+        pendingPermission:
+          acpTerminalReady || mergedStatus !== "waiting"
+            ? null
+            : existing.pendingPermission ?? dbRow.pendingPermission ?? null,
         pendingQuestion: mergedStatus === "waiting" ? existing.pendingQuestion ?? dbRow.pendingQuestion ?? null : null,
         lastError: cachedLastError,
         lastErrorTaskId: cachedLastErrorTaskId,
@@ -262,6 +306,22 @@ export function createDetailLoader({
         queuedItems: q,
       };
       attachReplyCapabilities([merged], snap.probeMap, snap.registered);
+      const hubCollab = snap.collabCtx?.collabSummaryBySession?.get(cleanId) || null;
+      if (hubCollab) {
+        merged.collabSummary = mergeCollabSummaries(hubCollab, merged.collabSummary);
+      }
+      const parentInfo = snap.collabCtx?.subagentParentByChild?.get(cleanId) || null;
+      if (parentInfo && !merged._nativeTopLevel) {
+        merged.isSubagent = true;
+        merged.parentSessionId = parentInfo.parentId;
+        merged.parentTitle = parentInfo.parentTitle;
+        merged.parentEngine = parentInfo.parentEngine;
+      } else {
+        merged.isSubagent = false;
+        delete merged.parentSessionId;
+        delete merged.parentTitle;
+        delete merged.parentEngine;
+      }
       const curVer = buildDetailVersion(merged, dbRow.totalTurns || 0, fp.mtimeMs, fp.size);
       if (version && !before && version === curVer) {
         return { unchanged: true, version: curVer, id: cleanId, session: null };
@@ -316,7 +376,8 @@ export function createDetailLoader({
           usage: detailed.usage || existing.usage,
           activeTaskId: existing.activeTaskId || detailed.activeTaskId,
           transport: existing.transport || detailed.transport,
-          pendingPermission: existing.pendingPermission ?? detailed.pendingPermission ?? null,
+          pendingPermission:
+            detailed.status === "waiting" ? existing.pendingPermission ?? detailed.pendingPermission ?? null : null,
           pendingQuestion: detailed.status === "waiting" ? detailed.pendingQuestion ?? existing.pendingQuestion ?? null : null,
           canStop: Boolean(detailed.canStop || (detailed.status === "running" && existing.canStop)),
         }
@@ -331,11 +392,14 @@ export function createDetailLoader({
       if (resolvedCal) {
         merged.status = resolvedCal.effStatus;
         merged.activeTaskId = resolvedCal.authTask.taskId;
-        merged.pendingPermission = resolvedCal.pendingPermission;
+        merged.pendingPermission =
+          resolvedCal.effStatus === "waiting" ? resolvedCal.pendingPermission ?? merged.pendingPermission ?? null : null;
         merged.lastError = resolvedCal.effStatus === "error" ? resolvedCal.lastError || "" : "";
         merged.lastErrorTaskId = resolvedCal.effStatus === "error" ? resolvedCal.lastErrorTaskId || "" : "";
         merged.lastErrorAt = resolvedCal.effStatus === "error" ? resolvedCal.lastErrorAt || "" : "";
-        if (resolvedCal.effStatus !== "waiting") {
+        if (resolvedCal.effStatus === "waiting") {
+          merged.pendingQuestion = resolvedCal.pendingQuestion ?? merged.pendingQuestion ?? null;
+        } else {
           merged.pendingQuestion = null;
         }
       }
@@ -357,24 +421,84 @@ export function createDetailLoader({
     merged.stopMode = finalStopCap.stopMode;
     merged.remoteStopSupported = finalStopCap.remoteStopSupported;
 
-    const fullTimeline = Array.isArray(merged.timeline) ? merged.timeline : [];
+    let fullTimeline = Array.isArray(merged.timeline) ? merged.timeline : [];
+    const isStreamingActive = merged.status === "running" || merged.status === "waiting";
+    let usedLiveTaskFallback = false;
+    let liveFallbackMtimeMs = 0;
+    let liveFallbackSize = 0;
+    if (fullTimeline.length === 0 && isStreamingActive) {
+      const fallbackTask =
+        resolvedCal?.authTask || (merged.activeTaskId ? agentHub.store.getTask?.(merged.activeTaskId) : null);
+      if (fallbackTask) {
+        const out = agentHub.store.readTaskOutput(fallbackTask.taskId, { cursor: null, maxChars: 8000 });
+        const fallbackItems = [];
+        const fallbackPrompt = fallbackTask.prompt || agentHub.store.getTaskPrompt?.(fallbackTask.taskId) || "";
+        if (fallbackPrompt) {
+          fallbackItems.push({ kind: "user", text: fallbackPrompt, time: fallbackTask.createdAt });
+        }
+        const rawOut = sanitizeTaskTimelineOutput(out?.text || out?.chunk || fallbackTask.result?.summary || "");
+        const headTruncated = Boolean(rawOut && out?.truncated && Number(out?.cursor || 0) > 0);
+        const outText = headTruncated ? `... (earlier output omitted; showing latest)\n\n${rawOut}` : rawOut;
+        if (outText) {
+          fallbackItems.push({ kind: "assistant", text: outText, time: fallbackTask.lastUpdatedAt || "" });
+        }
+        if (fallbackItems.length > 0) {
+          fullTimeline = foldTimelineItems(fallbackItems, {
+            maxItems: 0,
+            sessionStatus: merged.status,
+            cwd: fallbackTask.cwd || merged.cwd || "",
+            collabCtx,
+            currentSessionId: cleanId,
+          });
+          usedLiveTaskFallback = true;
+          liveFallbackMtimeMs = Math.max(
+            Date.parse(fallbackTask.lastUpdatedAt || "") || 0,
+            Number(out?.mtimeMs || 0)
+          );
+          liveFallbackSize = Number(out?.totalChars || 0) || outText.length || fullTimeline.length;
+        }
+      }
+    }
     const effLimit = Math.max(1, Math.min(200, Number(limit) || DEFAULT_DETAIL_PAGE_LIMIT));
     const timelineForSlim = isPartialTail ? fullTimeline.slice(-effLimit) : fullTimeline;
     const { timeline: slimTimeline, detailsByStepId } = stripTimelineStepPayloads(timelineForSlim);
     const effMtime = fp.isSqlite
-      ? Math.max(Number(fp.mtimeMs || 0), Number(merged.sourceMtimeMs || merged.mtimeMs || 0))
-      : Number(merged.sourceMtimeMs || fp.mtimeMs || merged.mtimeMs) || 0;
+      ? Math.max(
+          Number(existing?.sourceMtimeMs || merged.sourceMtimeMs) > 0
+            ? Number(existing?.sourceMtimeMs || merged.sourceMtimeMs)
+            : Math.max(Number(fp.mtimeMs || 0), Number(merged.mtimeMs || 0)),
+          liveFallbackMtimeMs
+        )
+      : Math.max(Number(merged.sourceMtimeMs || fp.mtimeMs || merged.mtimeMs) || 0, liveFallbackMtimeMs);
     const effSize = fp.isSqlite
-      ? Number(fp.size || 0)
-      : Number(merged.sourceSize ?? fp.size) || 0;
+      ? Math.max(Number(existing?.sourceSize ?? merged.sourceSize ?? 0) || 0, liveFallbackSize)
+      : Math.max(Number(merged.sourceSize ?? fp.size) || 0, liveFallbackSize);
     const curVer = buildDetailVersion(merged, timelineForSlim.length, effMtime, effSize);
-    stepDetailStore.saveSessionSteps(cleanId, curVer, detailsByStepId);
+    stepDetailStore.saveSessionSteps(cleanId, curVer, detailsByStepId, {
+      coalesceMs: isStreamingActive ? ACTIVE_SQLITE_WRITE_COALESCE_MS : 0,
+    });
 
+    const hubCollab = snap.collabCtx?.collabSummaryBySession?.get(cleanId) || null;
     const hintCollab = extractCollabSummaryFromTimeline(slimTimeline);
     if (hintCollab) {
       discoveredCollabHints.set(cleanId, hintCollab);
-      merged.collabSummary = mergeCollabSummaries(merged.collabSummary, hintCollab);
+    }
+    const baseCollab = hubCollab ? mergeCollabSummaries(hubCollab, merged.collabSummary) : merged.collabSummary;
+    if (baseCollab || hintCollab) {
+      merged.collabSummary = mergeCollabSummaries(baseCollab, hintCollab);
       if (existing) existing.collabSummary = merged.collabSummary;
+    }
+    const parentInfo = snap.collabCtx?.subagentParentByChild?.get(cleanId) || null;
+    if (parentInfo && !merged._nativeTopLevel) {
+      merged.isSubagent = true;
+      merged.parentSessionId = parentInfo.parentId;
+      merged.parentTitle = parentInfo.parentTitle;
+      merged.parentEngine = parentInfo.parentEngine;
+    } else {
+      merged.isSubagent = false;
+      delete merged.parentSessionId;
+      delete merged.parentTitle;
+      delete merged.parentEngine;
     }
 
     if (isPartialTail) {
@@ -401,20 +525,37 @@ export function createDetailLoader({
       };
     }
 
-    if (uiDb) {
-      const projectsRaw = snapshotStore.getCachedProjects(snap.sortedList);
-      const [annotated] = annotateSessionsWithProjects([merged], projectsRaw);
-      uiDb.saveSessionTurns(cleanId, {
-        sessionObj: annotated || merged,
-        turns: slimTimeline,
-        sourceMtimeMs: effMtime,
-        sourceSize: effSize,
-        parserVer: TURNS_PARSER_VERSION,
-        usage: merged.usage,
-        title: merged.title,
-        preview: merged.preview,
-        status: merged.status,
-      });
+    if (uiDb && !usedLiveTaskFallback) {
+      const nowMs = Date.now();
+      const lastFlushAt = lastActiveTurnsFlushAt.get(cleanId) || 0;
+      const shouldSkipStreamingWrite = isStreamingActive && nowMs - lastFlushAt < ACTIVE_SQLITE_WRITE_COALESCE_MS;
+      let wroteToDb = false;
+      if (!shouldSkipStreamingWrite) {
+        const projectsRaw = snapshotStore.getCachedProjects(snap.sortedList);
+        const [annotated] = annotateSessionsWithProjects([merged], projectsRaw);
+        uiDb.saveSessionTurns(cleanId, {
+          sessionObj: annotated || merged,
+          turns: slimTimeline,
+          sourceMtimeMs: effMtime,
+          sourceSize: effSize,
+          parserVer: TURNS_PARSER_VERSION,
+          usage: merged.usage,
+          title: merged.title,
+          preview: merged.preview,
+          status: merged.status,
+          syncSourceFingerprint: !fp.isSqlite && effMtime > 0,
+        });
+        wroteToDb = true;
+        if (isStreamingActive) {
+          if (lastActiveTurnsFlushAt.size >= 256) {
+            const oldestKey = lastActiveTurnsFlushAt.keys().next().value;
+            if (oldestKey !== undefined) lastActiveTurnsFlushAt.delete(oldestKey);
+          }
+          lastActiveTurnsFlushAt.set(cleanId, nowMs);
+        } else {
+          lastActiveTurnsFlushAt.delete(cleanId);
+        }
+      }
       if (!includeStepDetails && version && !cursorBefore && version === curVer) {
         return { unchanged: true, version: curVer, id: cleanId, session: null };
       }
@@ -422,9 +563,11 @@ export function createDetailLoader({
         cursorBefore >= TAIL_SEQ_BASE
           ? resolveBeforeSeqFromTailAnchor(cleanId, cursorBefore, slimTimeline, limit)
           : cursorBefore;
-      const page = includeStepDetails
-        ? sliceTurnsPageInMemory(fullTimeline, { before: resolvedBefore, limit })
-        : uiDb.getSessionTurnsPage(cleanId, { before: resolvedBefore, limit });
+      // Slice directly from the just-built in-memory timeline instead of re-reading and JSON.parse-ing from SQLite.
+      const page = sliceTurnsPageInMemory(includeStepDetails ? fullTimeline : slimTimeline, {
+        before: resolvedBefore,
+        limit,
+      });
       return {
         unchanged: false,
         session: {
@@ -436,6 +579,9 @@ export function createDetailLoader({
       };
     }
 
+    if (!includeStepDetails && version && !cursorBefore && version === curVer) {
+      return { unchanged: true, version: curVer, id: cleanId, session: null };
+    }
     const resolvedBefore =
       cursorBefore >= TAIL_SEQ_BASE
         ? resolveBeforeSeqFromTailAnchor(cleanId, cursorBefore, slimTimeline, limit)

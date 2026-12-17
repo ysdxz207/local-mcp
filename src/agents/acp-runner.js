@@ -1,6 +1,8 @@
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   ACP_ERROR_CODES,
   createAcpClient,
@@ -9,7 +11,47 @@ import {
 } from "./acp-client.js";
 import { detectAcpAgent, resolveAcpAgentDefinition } from "./acp-registry.js";
 import { normalizeEffortToken, resolveEngineDispatchDefaults } from "./model-catalog.js";
+import { isAcpPolicyMode, normalizeAcpPolicyMode } from "./permission-modes.js";
+import { resolveElectronNodeExecPath, shouldInjectElectronRunAsNode } from "./process-utils.js";
 import { sanitizeSensitiveText } from "./store.js";
+
+const STDIO_MCP_ENTRY_PATH = fileURLToPath(new URL("../cli/stdio-entry.js", import.meta.url));
+const READ_ONLY_CHAT_MODES = new Set(["strict_deny", "read-only", "readonly", "plan", "ask", "untrusted"]);
+
+export function computeInternalChatMcpCapabilities({ config = null, policyMode = "balanced", modeId = "" } = {}) {
+  const cleanPolicy = String(policyMode || "").trim().toLowerCase();
+  const cleanMode = String(modeId || "").trim().toLowerCase();
+  const isStrictDeny = cleanPolicy === "strict_deny";
+  const isReadOnlySession =
+    isStrictDeny || READ_ONLY_CHAT_MODES.has(cleanPolicy) || READ_ONLY_CHAT_MODES.has(cleanMode);
+  const hostState = config?.state || null;
+
+  if (!hostState) {
+    return {
+      isReadOnlySession,
+      ALLOW_WRITES: !isReadOnlySession,
+      ALLOW_SHELL: !isReadOnlySession,
+      ALLOW_UNSAFE_SHELL: !isReadOnlySession,
+      ALLOW_SCREENSHOT: false,
+      ALLOW_OPEN: false,
+      ALLOW_APPLESCRIPT: false,
+      ALLOW_GUI: false,
+      ALLOW_AGENTS: !isStrictDeny,
+    };
+  }
+
+  return {
+    isReadOnlySession,
+    ALLOW_WRITES: !isReadOnlySession && Boolean(hostState.allowWrites),
+    ALLOW_SHELL: !isReadOnlySession && Boolean(hostState.allowShell),
+    ALLOW_UNSAFE_SHELL: !isReadOnlySession && Boolean(hostState.allowUnsafeShell),
+    ALLOW_SCREENSHOT: !isStrictDeny && Boolean(hostState.allowScreenshot),
+    ALLOW_OPEN: !isReadOnlySession && Boolean(hostState.allowOpen),
+    ALLOW_APPLESCRIPT: !isReadOnlySession && Boolean(hostState.allowAppleScript),
+    ALLOW_GUI: !isReadOnlySession && Boolean(hostState.allowGui),
+    ALLOW_AGENTS: !isStrictDeny && hostState.allowAgents !== false,
+  };
+}
 
 const DEFAULT_POOL_IDLE_MS = 5 * 60_000;
 const EVENT_FLUSH_INTERVAL_MS = 80;
@@ -271,6 +313,7 @@ export class AcpTaskManager {
     homeDir = os.homedir(),
     clientFactory = createAcpClient,
     poolIdleMs = DEFAULT_POOL_IDLE_MS,
+    enableInternalMcp = true,
   } = {}) {
     this.hub = hub;
     this.config = config;
@@ -278,12 +321,133 @@ export class AcpTaskManager {
     this.homeDir = homeDir;
     this.clientFactory = clientFactory;
     this.poolIdleMs = Math.max(5_000, Number(poolIdleMs) || DEFAULT_POOL_IDLE_MS);
+    this.enableInternalMcp = enableInternalMcp !== false;
 
     this.clients = new Map();
     this.taskRuns = new Map();
     this.sessionTimelines = new Map();
     this.knownSessions = new Map();
     this.closing = false;
+  }
+
+  _resolveStdioSessionDir() {
+    const base =
+      this.hub?.store?.baseDir ||
+      this.config?.state?.artifactDir ||
+      path.join(this.homeDir, ".local-mcp", ".mcp-artifacts");
+    return path.join(base, "stdio-sessions");
+  }
+
+  _cleanupEntryMcpEnv(entry) {
+    const envPath = entry?.mcpSessionEnvFile;
+    if (!envPath) return;
+    entry.mcpSessionEnvFile = "";
+    try {
+      rmSync(envPath, { force: true });
+    } catch {}
+  }
+
+  _syncEntryMcpEnv(entry, { policyMode, modeId } = {}) {
+    if (!this.enableInternalMcp || !entry) return "";
+    if (policyMode !== undefined && policyMode) {
+      entry.policyMode = policyMode;
+    }
+    if (modeId !== undefined) {
+      entry.modeId = modeId;
+    }
+    if (!entry.mcpSessionEnvFile) {
+      const dir = this._resolveStdioSessionDir();
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      entry.mcpSessionEnvFile = path.join(dir, `acp-${randomUUID()}.env`);
+    }
+    const effectivePolicy =
+      normalizeAcpPolicyMode(entry.client?.policyMode || entry.policyMode || "") ||
+      entry.policyMode ||
+      "balanced";
+    const caps = computeInternalChatMcpCapabilities({
+      config: this.config,
+      policyMode: effectivePolicy,
+      modeId: entry.modeId || "",
+    });
+    entry.mcpReadOnly = caps.isReadOnlySession;
+
+    const lines = [
+      `ALLOW_WRITES=${caps.ALLOW_WRITES ? "1" : "0"}`,
+      `ALLOW_SHELL=${caps.ALLOW_SHELL ? "1" : "0"}`,
+      `ALLOW_UNSAFE_SHELL=${caps.ALLOW_UNSAFE_SHELL ? "1" : "0"}`,
+      `ALLOW_SCREENSHOT=${caps.ALLOW_SCREENSHOT ? "1" : "0"}`,
+      `ALLOW_OPEN=${caps.ALLOW_OPEN ? "1" : "0"}`,
+      `ALLOW_APPLESCRIPT=${caps.ALLOW_APPLESCRIPT ? "1" : "0"}`,
+      `ALLOW_GUI=${caps.ALLOW_GUI ? "1" : "0"}`,
+      `ALLOW_AGENTS=${caps.ALLOW_AGENTS ? "1" : "0"}`,
+    ];
+    const uiLang = String(this.config?.state?.uiLanguage || "").trim();
+    if (uiLang && uiLang !== "auto") {
+      lines.push(`UI_LANGUAGE=${uiLang}`);
+    }
+    const content = `${lines.join("\n")}\n`;
+    const tmpPath = `${entry.mcpSessionEnvFile}.${process.pid}.${Date.now()}.tmp`;
+    writeFileSync(tmpPath, content, { encoding: "utf8", mode: 0o600 });
+    try {
+      renameSync(tmpPath, entry.mcpSessionEnvFile);
+    } catch {
+      try {
+        writeFileSync(entry.mcpSessionEnvFile, content, { encoding: "utf8", mode: 0o600 });
+      } finally {
+        try { rmSync(tmpPath, { force: true }); } catch {}
+      }
+    }
+    return entry.mcpSessionEnvFile;
+  }
+
+  _buildInternalMcpServers(entry) {
+    if (!this.enableInternalMcp || !entry || !existsSync(STDIO_MCP_ENTRY_PATH)) {
+      return [];
+    }
+    const envFile = this._syncEntryMcpEnv(entry);
+    const resolvedCwd = path.resolve(String(entry.cwd || process.cwd()));
+    const needsElectronNode = shouldInjectElectronRunAsNode();
+    const nodeExec = needsElectronNode ? resolveElectronNodeExecPath() : process.execPath;
+    const modeFlag = entry.mcpReadOnly ? "--read-only" : "--full-control";
+    const uiLang = String(this.config?.state?.uiLanguage || "").trim();
+    const args = [
+      STDIO_MCP_ENTRY_PATH,
+      modeFlag,
+      "--root",
+      resolvedCwd,
+      ...(uiLang && uiLang !== "auto" ? ["--lang", uiLang] : []),
+    ];
+
+    const callerId = entry.acpSessionId
+      ? `${entry.engine}:${entry.acpSessionId}`
+      : `${entry.engine}:acp`;
+    const envList = [
+      ...(needsElectronNode ? [{ name: "ELECTRON_RUN_AS_NODE", value: "1" }] : []),
+      { name: "NO_UPDATE_NOTIFIER", value: "1" },
+      { name: "AGY_CLI_DISABLE_AUTO_UPDATE", value: "true" },
+      { name: "LOCALMCP_INTERNAL_CHAT", value: "1" },
+      ...(envFile ? [{ name: "LOCALMCP_SESSION_ENV_FILE", value: envFile }] : []),
+      { name: "LOCALMCP_CALLER_ID", value: callerId },
+    ];
+
+    const hostPort = Number(this.config?.state?.port || 0);
+    if (Number.isInteger(hostPort) && hostPort > 0 && hostPort <= 65535) {
+      const mcpPath = String(this.config?.state?.mcpPath || "/mcp").trim() || "/mcp";
+      envList.push({ name: "LOCALMCP_HOST_MCP_URL", value: `http://127.0.0.1:${hostPort}${mcpPath}` });
+      const secretKey = String(this.config?.state?.secretKey || "").trim();
+      if (secretKey) {
+        envList.push({ name: "LOCALMCP_HOST_SECRET_KEY", value: secretKey });
+      }
+    }
+
+    return [
+      {
+        name: "localmcp",
+        command: nodeExec,
+        args,
+        env: envList,
+      },
+    ];
   }
 
   get hasCustomClientFactory() {
@@ -361,6 +525,7 @@ export class AcpTaskManager {
     if (!entry) return;
     this._clearIdleTimer(entry);
     this.clients.delete(poolKey);
+    this._cleanupEntryMcpEnv(entry);
     try {
       await entry.client.close();
     } catch {}
@@ -435,11 +600,27 @@ export class AcpTaskManager {
         ? { ...(def?.env || {}), ...(this.env || {}), ...(spec.env || {}), ...(extraEnv || {}) }
         : this.env;
 
+    const effectivePolicyMode = normalizeAcpPolicyMode(policyMode) || (policyMode && policyMode !== "default" ? String(policyMode) : "balanced");
+
     if (exactKey && this.clients.has(exactKey)) {
       const existing = this.clients.get(exactKey);
       if (!existing.client.closed && existing.client.initialized) {
         this._clearIdleTimer(existing);
         existing.lastUsedAt = Date.now();
+        if (isAcpPolicyMode(effectivePolicyMode)) {
+          existing.client.policyMode = effectivePolicyMode;
+          existing.policyMode = effectivePolicyMode;
+        }
+        if (modeId && !isAcpPolicyMode(modeId)) {
+          existing.modeId = modeId;
+          if (typeof existing.client.setMode === "function") {
+            const curMode = existing.client.getSessionState?.(existing.acpSessionId)?.modes?.currentModeId || "";
+            if (curMode !== modeId) {
+              await existing.client.setMode(existing.acpSessionId, modeId).catch(() => {});
+            }
+          }
+        }
+        this._syncEntryMcpEnv(existing);
         await this._applySessionModelAndEffort(existing.client, existing.acpSessionId, {
           engine: spec.engine,
           model,
@@ -458,6 +639,20 @@ export class AcpTaskManager {
         if (existing.engine === spec.engine && existing.acpSessionId === cleanSid && !existing.client.closed) {
           this._clearIdleTimer(existing);
           existing.lastUsedAt = Date.now();
+          if (isAcpPolicyMode(effectivePolicyMode)) {
+            existing.client.policyMode = effectivePolicyMode;
+            existing.policyMode = effectivePolicyMode;
+          }
+          if (modeId && !isAcpPolicyMode(modeId)) {
+            existing.modeId = modeId;
+            if (typeof existing.client.setMode === "function") {
+              const curMode = existing.client.getSessionState?.(existing.acpSessionId)?.modes?.currentModeId || "";
+              if (curMode !== modeId) {
+                await existing.client.setMode(existing.acpSessionId, modeId).catch(() => {});
+              }
+            }
+          }
+          this._syncEntryMcpEnv(existing);
           await this._applySessionModelAndEffort(existing.client, existing.acpSessionId, {
             engine: spec.engine,
             model,
@@ -478,7 +673,7 @@ export class AcpTaskManager {
       cwd,
       env: mergedEnv,
       config: this.config,
-      policyMode,
+      policyMode: effectivePolicyMode,
     });
 
     const entry = {
@@ -486,6 +681,10 @@ export class AcpTaskManager {
       engine: spec.engine,
       cwd,
       acpSessionId: cleanSid,
+      policyMode: effectivePolicyMode,
+      modeId: modeId && !isAcpPolicyMode(modeId) ? modeId : "",
+      mcpSessionEnvFile: "",
+      mcpReadOnly: false,
       client,
       protocolVersion: 1,
       agentInfo: null,
@@ -506,6 +705,7 @@ export class AcpTaskManager {
     client.onPermissionRequest = async (req) => await entry.onPermissionRequest?.(req);
     client.once("close", (info) => {
       this._clearIdleTimer(entry);
+      this._cleanupEntryMcpEnv(entry);
       if (entry.key && this.clients.get(entry.key) === entry) {
         this.clients.delete(entry.key);
       }
@@ -518,13 +718,25 @@ export class AcpTaskManager {
     entry.agentInfo = init.agentInfo;
     entry.agentCapabilities = init.agentCapabilities;
 
+    const mcpServers = this._buildInternalMcpServers(entry);
+    const callWithMcpFallback = async (fn, params) => {
+      try {
+        return await fn(params);
+      } catch (err) {
+        if (err?.code === ACP_ERROR_CODES.INVALID_PARAMS && Array.isArray(params?.mcpServers) && params.mcpServers.length > 0) {
+          return await fn({ ...params, mcpServers: [] });
+        }
+        throw err;
+      }
+    };
+
     let effectiveSessionId = cleanSid;
     if (cleanSid) {
       let loaded = false;
       if (client.agentCapabilities?.loadSession) {
         try {
           entry.replaying = true;
-          await client.loadSession({ sessionId: cleanSid, cwd });
+          await callWithMcpFallback((p) => client.loadSession(p), { sessionId: cleanSid, cwd, mcpServers });
           loaded = true;
         } catch (err) {
           if (err?.code !== ACP_ERROR_CODES.RESOURCE_NOT_FOUND && err?.code !== ACP_ERROR_CODES.METHOD_NOT_FOUND) {
@@ -538,7 +750,7 @@ export class AcpTaskManager {
       }
       if (!loaded && client.agentCapabilities?.sessionCapabilities?.resume) {
         try {
-          await client.resumeSession({ sessionId: cleanSid, cwd });
+          await callWithMcpFallback((p) => client.resumeSession(p), { sessionId: cleanSid, cwd, mcpServers });
           loaded = true;
         } catch (err) {
           if (err?.code !== ACP_ERROR_CODES.RESOURCE_NOT_FOUND && err?.code !== ACP_ERROR_CODES.METHOD_NOT_FOUND) {
@@ -548,15 +760,15 @@ export class AcpTaskManager {
         }
       }
       if (!loaded) {
-        const created = await client.newSession({ cwd });
+        const created = await callWithMcpFallback((p) => client.newSession(p), { cwd, mcpServers });
         effectiveSessionId = created.sessionId;
       }
     } else {
-      const created = await client.newSession({ cwd });
+      const created = await callWithMcpFallback((p) => client.newSession(p), { cwd, mcpServers });
       effectiveSessionId = created.sessionId;
     }
 
-    if (modeId && typeof client.setMode === "function") {
+    if (modeId && !isAcpPolicyMode(modeId) && typeof client.setMode === "function") {
       try {
         await client.setMode(effectiveSessionId, modeId);
       } catch {
@@ -751,6 +963,7 @@ export class AcpTaskManager {
     acpArgs = [],
     executableOverride = "",
     env = null,
+    contextBlocks = null,
   }) {
     if (!this.hub?.store) {
       throw new Error("AcpTaskManager requires an AgentHub instance.");
@@ -785,6 +998,10 @@ export class AcpTaskManager {
       timestamp: nowIso,
     };
 
+    let doneResolve = null;
+    const donePromise = new Promise((r) => {
+      doneResolve = r;
+    });
     const run = {
       taskId,
       engine: spec.engine,
@@ -796,6 +1013,8 @@ export class AcpTaskManager {
       entry,
       status: "working",
       cancelled: false,
+      doneResolve,
+      donePromise,
       items: [...priorItems, initialUserItem],
       turnStartIdx: priorItems.length,
       toolIdxById: new Map(),
@@ -1052,16 +1271,23 @@ export class AcpTaskManager {
     // Launch prompt turn asynchronously so dispatchTask returns immediately with sessionId & taskId.
     void (async () => {
       const releaseActiveRun = () => {
-        entry.activeTaskId = "";
+        if (entry.activeTaskId === taskId) {
+          entry.activeTaskId = "";
+        }
         entry.onUpdate = null;
         entry.onPermissionRequest = null;
         entry.onClose = null;
         this.taskRuns.delete(taskId);
+        run.doneResolve?.(run.status);
       };
       try {
+        const promptBlocks =
+          Array.isArray(contextBlocks) && contextBlocks.length > 0
+            ? contextBlocks
+            : [{ type: "text", text: String(prompt || "") }];
         const result = await entry.client.prompt({
           sessionId: acpSessionId,
-          prompt: [{ type: "text", text: String(prompt || "") }],
+          prompt: promptBlocks,
         });
         run.pendingPermission = null;
         run.pendingResolveFn = null;
@@ -1206,10 +1432,102 @@ export class AcpTaskManager {
     };
   }
 
+  getSessionModes(sessionId = "") {
+    const cleanSid = String(sessionId || "").trim();
+    if (!cleanSid) return null;
+    for (const run of this.taskRuns.values()) {
+      if (run.sessionId === cleanSid || run.acpSessionId === cleanSid) {
+        const st = run.client?.getSessionState?.(run.acpSessionId || run.sessionId);
+        const modes = st?.modes || null;
+        return {
+          availableModes: Array.isArray(modes?.availableModes) ? modes.availableModes : [],
+          currentModeId: String(modes?.currentModeId || ""),
+          sessionId: run.acpSessionId || run.sessionId,
+        };
+      }
+    }
+    return null;
+  }
+
+  getSessionPolicyMode(sessionId = "") {
+    const cleanSid = String(sessionId || "").trim();
+    if (!cleanSid) return "";
+    for (const run of this.taskRuns.values()) {
+      if (run.sessionId === cleanSid || run.acpSessionId === cleanSid) {
+        const pm = normalizeAcpPolicyMode(run.client?.policyMode || "");
+        if (pm) return pm;
+      }
+    }
+    for (const entry of this.clients.values()) {
+      if (entry.acpSessionId === cleanSid && !entry.client?.closed) {
+        const pm = normalizeAcpPolicyMode(entry.client?.policyMode || "");
+        if (pm) return pm;
+      }
+    }
+    return "";
+  }
+
+  setSessionPolicyMode(sessionId = "", policyMode = "") {
+    const cleanSid = String(sessionId || "").trim();
+    const cleanPolicy = normalizeAcpPolicyMode(policyMode);
+    if (!cleanSid || !cleanPolicy) {
+      return { ok: false, updated: false, error: "Invalid ACP sessionId or policyMode." };
+    }
+    let updated = false;
+    for (const run of this.taskRuns.values()) {
+      if ((run.sessionId === cleanSid || run.acpSessionId === cleanSid) && run.client) {
+        run.client.policyMode = cleanPolicy;
+        if (run.entry) {
+          this._syncEntryMcpEnv(run.entry, { policyMode: cleanPolicy });
+        }
+        updated = true;
+      }
+    }
+    for (const entry of this.clients.values()) {
+      if (entry.acpSessionId === cleanSid && entry.client && !entry.client.closed) {
+        entry.client.policyMode = cleanPolicy;
+        this._syncEntryMcpEnv(entry, { policyMode: cleanPolicy });
+        updated = true;
+      }
+    }
+    return { ok: true, updated, sessionId: cleanSid, mode: cleanPolicy };
+  }
+
+  async setSessionMode(sessionId = "", modeId = "") {
+    const cleanSid = String(sessionId || "").trim();
+    const cleanMode = String(modeId || "").trim();
+    if (!cleanSid || !cleanMode) {
+      return { ok: false, error: "Missing ACP sessionId or modeId." };
+    }
+    if (isAcpPolicyMode(cleanMode)) {
+      return this.setSessionPolicyMode(cleanSid, cleanMode);
+    }
+    for (const run of this.taskRuns.values()) {
+      if (run.sessionId === cleanSid || run.acpSessionId === cleanSid) {
+        const targetSid = run.acpSessionId || run.sessionId;
+        if (typeof run.client?.setMode === "function") {
+          await run.client.setMode(targetSid, cleanMode);
+          if (run.entry) {
+            this._syncEntryMcpEnv(run.entry, { modeId: cleanMode });
+          }
+          return { ok: true, sessionId: targetSid, mode: cleanMode };
+        }
+      }
+    }
+    for (const entry of this.clients.values()) {
+      if (entry.acpSessionId === cleanSid && !entry.client?.closed && typeof entry.client?.setMode === "function") {
+        await entry.client.setMode(entry.acpSessionId, cleanMode);
+        this._syncEntryMcpEnv(entry, { modeId: cleanMode });
+        return { ok: true, sessionId: entry.acpSessionId, mode: cleanMode };
+      }
+    }
+    return { ok: false, error: "No active ACP session found for mode switch." };
+  }
+
   /**
    * Cancel an active ACP task via standard `session/cancel`.
    */
-  async cancelTask(taskId, { sessionId = "" } = {}) {
+  async cancelTask(taskId, { sessionId = "", waitForSettleMs = 0 } = {}) {
     let run = taskId ? this.taskRuns.get(String(taskId).trim()) : null;
     if (!run && sessionId) {
       const cleanSid = String(sessionId).trim();
@@ -1239,6 +1557,16 @@ export class AcpTaskManager {
       this._persistTimelineNow(run);
       this._emitChange({ type: "task_updated", taskId: run.taskId, status: "cancelled" });
     }
+    const maxWait = Math.max(0, Number(waitForSettleMs) || 0);
+    if (maxWait > 0 && run.donePromise) {
+      await Promise.race([run.donePromise, new Promise((r) => setTimeout(r, maxWait))]);
+      if (this.taskRuns.get(run.taskId) === run) {
+        if (run.entry?.activeTaskId === run.taskId) {
+          run.entry.activeTaskId = "";
+        }
+        this.taskRuns.delete(run.taskId);
+      }
+    }
     return true;
   }
 
@@ -1266,6 +1594,7 @@ export class AcpTaskManager {
     this.clients.clear();
     for (const entry of entries) {
       this._clearIdleTimer(entry);
+      this._cleanupEntryMcpEnv(entry);
     }
     await Promise.allSettled(entries.map((entry) => entry.client.close()));
   }
@@ -1296,6 +1625,29 @@ export function createAcpProvider({ def, env = process.env, homeDir = os.homedir
     },
     listSessions() {
       return acpManager ? acpManager.listKnownSessions({ engine }) : [];
+    },
+    async getSessionStatus(sessionId) {
+      const cleanSid = String(sessionId || "").trim();
+      if (!cleanSid || !acpManager) return { status: "idle", busy: false, waiting: false };
+      for (const run of acpManager.taskRuns.values()) {
+        if (run.sessionId === cleanSid || run.acpSessionId === cleanSid) {
+          if (run.pendingPermission) {
+            return { status: "waiting", busy: true, waiting: true, taskId: run.taskId, reason: "ACP waiting permission" };
+          }
+          if (run.status === "working" || run.status === "input_required") {
+            return { status: "busy", busy: true, waiting: false, taskId: run.taskId, reason: "ACP turn active" };
+          }
+        }
+      }
+      return { status: "idle", busy: false, waiting: false };
+    },
+    async cancel(task, _reason = "") {
+      if (!acpManager) return { processKilled: false, remoteStopSupported: false };
+      const stopped = await acpManager.cancelTask(task?.taskId || "", {
+        sessionId: task?.sessionId || "",
+        waitForSettleMs: 2000,
+      });
+      return { processKilled: Boolean(stopped), remoteStopSupported: true, transport: "acp" };
     },
     async dispatch({
       task,

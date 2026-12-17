@@ -15,12 +15,14 @@ import {
   evaluateEngineAvailability,
   findExecutableOnPath,
 } from "./availability.js";
+import { launchAgentEngine, normalizeAgentIdleStopMinutes, stopAgentEngine } from "./launch.js";
 import { detectAcpAgent, enrichProbeWithAcp, getAcpAgentAliasMap } from "./acp-registry.js";
 import { AcpTaskManager, parsePermissionReplyMessage } from "./acp-runner.js";
 import {
   resolveEngineDefaultEffortOverride,
   resolveEngineDefaultModelOverride,
 } from "./model-catalog.js";
+import { resolveAcpDispatchModeAndPolicy } from "./permission-modes.js";
 import { readTaskLogTail } from "./task-log.js";
 import {
   WORKFLOW_PRESETS,
@@ -28,6 +30,12 @@ import {
   normalizeWorkflowPresetId,
   parseSlashPresetCommand,
 } from "./workflow-presets.js";
+import {
+  formatSteerFallbackHint,
+  normalizeDeliveryMode,
+  resolveSessionControlCapabilities,
+  waitForSessionSettled,
+} from "./session-control.js";
 import { deliverEngineInboxMessage, readArmedEngineSession } from "./zcode-inbox.js";
 import {
   scanAccioSessions,
@@ -35,6 +43,7 @@ import {
   scanClaudeSessions,
   scanCodexSessions,
   scanCoPawSessions,
+  scanCursorSessions,
   scanDshSessions,
   scanFactorySessions,
   scanGeminiSessions,
@@ -48,6 +57,7 @@ import {
   scanWorkBuddySessions,
   scanZCodeSessions,
 } from "../ui/sessions.js";
+import { isCursorCloudAgentId, parseCursorDeepLink } from "../ui/sessions/cursor.js";
 import { createQuotaService, DEFAULT_AGENT_LIST_QUOTA_WAIT_MS } from "../ui/engine-quota.js";
 
 const ENGINE_ALIASES = new Map([
@@ -76,6 +86,11 @@ const ENGINE_ALIASES = new Map([
   ["cherry-studio", "cherrystudio"],
   ["grokbot", "grokbot"],
   ["grok-bot", "grokbot"],
+  ["grokbuild", "cursor"],
+  ["grok-build", "cursor"],
+  ["grok_build", "cursor"],
+  ["grok build", "cursor"],
+  ["cursor-cloud", "cursor"],
   ["roo", "roo"],
   ["roo-code", "roo"],
   ["openhands", "openhands"],
@@ -116,6 +131,14 @@ function isCanonicalCandidateSessionId(engine, sessionId) {
     const body = /^session-/i.test(sid) ? sid.slice("session-".length) : sid;
     return Boolean(body) && !isHexOrUuidPrefix(body);
   }
+  if (normEngine === "cursor") {
+    if (/^bc-$/i.test(sid)) return false;
+    if (/^bc-/i.test(sid)) {
+      const body = sid.slice(3);
+      return Boolean(body) && !isHexOrUuidPrefix(body);
+    }
+    return !isHexOrUuidPrefix(sid);
+  }
   if (normEngine === "opencode" || normEngine === "zcode") {
     return !isHexOrUuidPrefix(sid) && !/^ses_[0-9a-z]{4}$/i.test(sid) && !/^ses_[0-9a-f]{4,12}$/i.test(sid);
   }
@@ -135,6 +158,14 @@ function isShortOrInvalidSessionId(engine, rawId) {
     }
     return isHexOrUuidPrefix(clean);
   }
+  if (normEngine === "cursor") {
+    if (/^bc-$/i.test(clean)) return true;
+    if (/^bc-/i.test(clean)) {
+      const body = clean.slice(3);
+      return !isUuid(body) && (isHexOrUuidPrefix(body) || body.length < 12);
+    }
+    return isHexOrUuidPrefix(clean);
+  }
   if (normEngine === "opencode" || normEngine === "zcode") {
     return isHexOrUuidPrefix(clean) || /^ses_[0-9a-z]{4}$/i.test(clean) || /^ses_[0-9a-f]{4,12}$/i.test(clean);
   }
@@ -143,18 +174,28 @@ function isShortOrInvalidSessionId(engine, rawId) {
 
 function looksLikeBareShortSessionId(rawTarget) {
   const clean = String(rawTarget || "").trim();
-  if (!clean || isUuid(clean)) return false;
+  if (!clean || isUuid(clean) || isCursorCloudAgentId(clean)) return false;
   return (
     /^[0-9a-f]{6,31}$/i.test(clean) ||
     /^[0-9a-f]{8}(?:-[0-9a-f]{0,4}){1,4}(?:-[0-9a-f]{0,11})?$/i.test(clean) ||
     /^ses_[0-9a-z]{4}$/i.test(clean) ||
     /^ses_[0-9a-f]{4,12}$/i.test(clean) ||
-    /^session-[0-9a-f]{4,35}(?:-[0-9a-f-]{0,31})?$/i.test(clean)
+    /^session-[0-9a-f]{4,35}(?:-[0-9a-f-]{0,31})?$/i.test(clean) ||
+    /^bc-[0-9a-f]{4,35}(?:-[0-9a-f-]{0,31})?$/i.test(clean)
   );
 }
 
 export function parseEngineSessionTarget(rawTarget) {
   const text = String(rawTarget || "").trim();
+  const cursorLink = parseCursorDeepLink(text);
+  if (cursorLink) {
+    return {
+      engine: "cursor",
+      sessionId: cursorLink.sessionId,
+      kind: cursorLink.kind,
+      deeplink: cursorLink.deeplink,
+    };
+  }
   const idx = text.indexOf(":");
   if (idx <= 0) return null;
   const prefix = text.slice(0, idx).trim().toLowerCase();
@@ -186,6 +227,17 @@ function resolveCallerOrigin({ from_agent = "", from_session = "", reply_to = ""
 
 function formatTaskDeliveryHeader(taskId, sender, replyTo) {
   return `[Task ${taskId}${sender ? ` | from: ${sender}` : ""}${replyTo ? ` | reply_to: ${replyTo}` : ""}]`;
+}
+
+function formatCuaMcpCallbackHint({ taskId = "", replyTo = "" } = {}) {
+  if (replyTo) {
+    const taskArg = taskId ? `, task_id="${taskId}"` : "";
+    return `\n[LocalMCP MCP 回传指引: 若当前环境已接入本机 LocalMCP 工具，请优先选用稳定版通道（名称含 Stable / stable / 稳定 的连接器，避免日常版本更新触发重新点授权；未单独配置稳定版时再用常规 @LocalMCP）直接调用 agent_notify(to_agent="${replyTo}"${taskArg}, message="<你的回复内容>") 将回复实时推回发起方会话]`;
+  }
+  if (taskId) {
+    return `\n[LocalMCP MCP 回传指引: 若当前环境已接入本机 LocalMCP 工具，完成后请优先选用稳定版通道（名称含 Stable / stable / 稳定 的连接器，未配置时再用常规 @LocalMCP）调用 agent_result(task_id="${taskId}", action="complete", result_text="<你的回复内容>") 回传结果]`;
+  }
+  return "";
 }
 
 function buildSessionQueueKey(engine, sessionId = "", agentId = "") {
@@ -324,6 +376,7 @@ export class AgentHub {
     this.homeDir = homeDir || os.homedir();
     this.env = env || process.env;
     this.config = config;
+    this.sessionSearcher = null;
     const effectiveEnv = this._getEffectiveEnv();
     this.acpManager = new AcpTaskManager({
       hub: this,
@@ -350,6 +403,7 @@ export class AgentHub {
       providers ||
       createDefaultProviders({
         env: effectiveEnv,
+        config,
         homeDir: this.homeDir,
         acpManager: this.acpManager,
         onApprovalRequired: handleProviderApproval,
@@ -366,7 +420,9 @@ export class AgentHub {
     this._inspectingTasks = new Set();
     this._inspectInFlight = new Map();
     this._approvalNotifiedKeys = new Map();
+    this._activeTaskIds = new Set();
     this._monitorTimer = null;
+    this._monitorTickInFlight = false;
     this._unsubStoreOutput = this.store.onOutputChunk(({ taskId, chunk }) => {
       try {
         const task = this.store.getTask(taskId);
@@ -380,21 +436,45 @@ export class AgentHub {
       } catch {}
     });
     this._unsubTaskUpdate = this.store.onTaskUpdate(({ prev, task }) => {
+      if (task?.taskId) {
+        if (TERMINAL_TASK_STATUSES.has(task.status)) {
+          this._activeTaskIds.delete(task.taskId);
+          this._approvalNotifiedKeys.delete(task.taskId);
+        } else if (task.status === "working" || task.status === "input_required" || task.status === "queued") {
+          this._activeTaskIds.add(task.taskId);
+        }
+      }
+      if (this._approvalNotifiedKeys.size > 500) {
+        while (this._approvalNotifiedKeys.size > 400) {
+          const oldest = this._approvalNotifiedKeys.keys().next().value;
+          if (oldest === undefined) break;
+          this._approvalNotifiedKeys.delete(oldest);
+        }
+      }
       this._handleStoreTaskUpdate(prev, task);
     });
     this._probeCache = { at: 0, value: null };
+    this._launchInFlight = new Map();
+    this._launchTimers = new Set();
+    this._remoteLaunched = new Map();
+    this._idleAutoStopMinutes = 0;
+    this._idleSweepTimer = null;
+    this._engineLastActivityResolver = null;
     this._sessionIndex = new Map();
+    this.roomService = null;
     this.quotaWaitMs = quotaWaitMs;
     this.quotaService =
       quotaService ||
       createQuotaService({
         homeDir: this.homeDir,
+        env: effectiveEnv,
+        getEnv: () => this._getEffectiveEnv(),
         getProbes: () => this.probeEngines(),
       });
     this.reconcileStaleTasks({ atStartup: true });
   }
 
-  async respondToAcpPermission({ taskId = "", sessionId = "", requestId = "", optionId = "", allow, cancelled = false } = {}) {
+  async respondToAcpPermission({ taskId = "", sessionId = "", requestId = "", optionId = "", allow, cancelled = false, responses = null } = {}) {
     const acpRes = this.acpManager.respondToPermission({
       taskId,
       sessionId,
@@ -421,23 +501,40 @@ export class AgentHub {
         optionId,
         allow,
         cancelled,
+        responses,
       });
       if (res?.ok) return res;
     }
     return acpRes;
   }
 
+  setRoomService(roomService) {
+    this.roomService = roomService || null;
+  }
+
   _getEffectiveEnv() {
+    const base = { ...(this.env || process.env) };
     const cfgEnv = this.config?.state?.defaultModelEnv;
-    if (cfgEnv && typeof cfgEnv === "object" && Object.keys(cfgEnv).length > 0) {
-      return { ...(this.env || {}), ...cfgEnv };
+    if (cfgEnv && typeof cfgEnv === "object") {
+      Object.assign(base, cfgEnv);
     }
-    return this.env || process.env;
+    if (typeof this.config?.state?.antigravityOfficialAcpOnly === "boolean") {
+      base.LOCALMCP_AGY_OFFICIAL_ACP_ONLY = this.config.state.antigravityOfficialAcpOnly ? "1" : "0";
+    }
+    return base;
   }
 
   async close() {
     this._closing = true;
     this._stopMonitorTimer();
+    if (this._idleSweepTimer) {
+      clearInterval(this._idleSweepTimer);
+      this._idleSweepTimer = null;
+    }
+    for (const t of this._launchTimers) {
+      clearTimeout(t);
+    }
+    this._launchTimers.clear();
     this._unsubStoreOutput?.();
     this._unsubTaskUpdate?.();
     this.quotaService?.close?.();
@@ -526,7 +623,7 @@ export class AgentHub {
           addCandidate(item?.engine || eng, item?.sessionId, item);
         }
       } else {
-        for (const item of scanSessionIdsByEngine(eng, this.homeDir, { limit: 500 })) {
+        for (const item of scanSessionIdsByEngine(eng, this.homeDir, { limit: 500, env: this.env })) {
           addCandidate(item.engine || eng, item.sessionId, item);
         }
       }
@@ -549,6 +646,9 @@ export class AgentHub {
       if (c.engine === "dsh") {
         return candLower === `session-${needle}` || `session-${candLower}` === needle;
       }
+      if (c.engine === "cursor") {
+        return candLower === `bc-${needle}` || `bc-${candLower}` === needle;
+      }
       return false;
     });
     if (exactMatches.length === 1) {
@@ -563,6 +663,7 @@ export class AgentHub {
     }
 
     const dshStrippedNeedle = needle.startsWith("session-") ? needle.slice("session-".length) : "";
+    const bcStrippedNeedle = needle.startsWith("bc-") ? needle.slice(3) : "";
     const prefixMatches = candidates.filter((c) => {
       const candLower = c.sessionId.toLowerCase();
       if (candLower.startsWith(needle)) return true;
@@ -570,6 +671,11 @@ export class AgentHub {
         const candBody = candLower.slice("session-".length);
         if (candBody.startsWith(needle)) return true;
         if (dshStrippedNeedle.length >= 4 && candBody.startsWith(dshStrippedNeedle)) return true;
+      }
+      if (c.engine === "cursor" && candLower.startsWith("bc-")) {
+        const candBody = candLower.slice(3);
+        if (candBody.startsWith(needle)) return true;
+        if (bcStrippedNeedle.length >= 4 && candBody.startsWith(bcStrippedNeedle)) return true;
       }
       return false;
     });
@@ -684,7 +790,7 @@ export class AgentHub {
     }
 
     if (!forceNewSession && !targetIsEngine && !cleanEngine && cleanTarget) {
-      if (isUuid(cleanTarget)) {
+      if (isUuid(cleanTarget) || isCursorCloudAgentId(cleanTarget)) {
         const res = this._resolveSessionCandidate({ rawId: cleanTarget });
         if (res.status === "ambiguous") {
           this._throwAmbiguousSessionError(cleanTarget, res.matches);
@@ -697,7 +803,12 @@ export class AgentHub {
             resolvedFromShortId: false,
           };
         }
-        return { kind: "session", engine: "antigravity", sessionId: cleanTarget, resolvedFromShortId: false };
+        return {
+          kind: "session",
+          engine: isCursorCloudAgentId(cleanTarget) ? "cursor" : "antigravity",
+          sessionId: cleanTarget,
+          resolvedFromShortId: false,
+        };
       }
       if (looksLikeBareShortSessionId(cleanTarget)) {
         const res = this._resolveSessionCandidate({ rawId: cleanTarget });
@@ -760,7 +871,8 @@ export class AgentHub {
 
       const sKey = task.sessionId ? `${normalizeEngineName(task.engine)}:${task.sessionId}` : "";
       const newerCompleted = sKey ? latestCompletedBySession.get(sKey) : null;
-      if (sKey && task.status === "completed" && !newerCompleted) {
+      const isSteerOnlyCompleted = Boolean(task.status === "completed" && task.result?.steered);
+      if (sKey && task.status === "completed" && !isSteerOnlyCompleted && !newerCompleted) {
         latestCompletedBySession.set(sKey, task);
       }
 
@@ -985,6 +1097,7 @@ export class AgentHub {
 
   _handleStoreTaskUpdate(prev, task) {
     if (!task?.taskId) return;
+    if (task.engine) this.touchEngineActivity(task.engine);
     const prevStatus = prev?.status || "";
     const qKey = getTaskQueueKey(task);
     if (task.status === "input_required") {
@@ -1029,7 +1142,13 @@ export class AgentHub {
   _ensureMonitorTimer() {
     if (this._monitorTimer || this._closing) return;
     this._monitorTimer = setInterval(() => {
-      void this._tickBackgroundTasks().catch(() => {});
+      if (this._monitorTickInFlight) return;
+      this._monitorTickInFlight = true;
+      void this._tickBackgroundTasks()
+        .catch(() => {})
+        .finally(() => {
+          this._monitorTickInFlight = false;
+        });
     }, 600);
     this._monitorTimer.unref?.();
   }
@@ -1046,14 +1165,31 @@ export class AgentHub {
       this._stopMonitorTimer();
       return;
     }
-    const allTasks = this.store.listTasks({ limit: 200 });
-    const pollable = allTasks.filter(
-      (t) =>
+    // Seed active set once if empty while timer was armed externally; otherwise inspect only known active IDs.
+    if (this._activeTaskIds.size === 0 && this._sessionQueues.size === 0) {
+      const recentTasks = this.store.listTasks({ limit: 50 });
+      for (const t of recentTasks) {
+        if (t?.taskId && !TERMINAL_TASK_STATUSES.has(t.status)) {
+          this._activeTaskIds.add(t.taskId);
+        }
+      }
+    }
+    const pollable = [];
+    for (const taskId of Array.from(this._activeTaskIds)) {
+      const t = this.store.getTask(taskId);
+      if (!t || TERMINAL_TASK_STATUSES.has(t.status)) {
+        this._activeTaskIds.delete(taskId);
+        continue;
+      }
+      if (
         (t.status === "working" || t.status === "input_required") &&
         t.transport !== "acp" &&
         !this.acpManager?.hasTask?.(t.taskId) &&
         t.engine !== "custom"
-    );
+      ) {
+        pollable.push(t);
+      }
+    }
     for (const t of pollable) {
       await this._refreshTask(t.taskId).catch(() => {});
     }
@@ -1063,14 +1199,24 @@ export class AgentHub {
       await this._drainSessionQueue(qKey).catch(() => {});
     }
 
-    const hasRemaining =
-      this._sessionQueues.size > 0 ||
-      this.store.listTasks({ limit: 200 }).some(
-        (t) =>
+    let hasRemaining = this._sessionQueues.size > 0;
+    if (!hasRemaining) {
+      for (const taskId of Array.from(this._activeTaskIds)) {
+        const t = this.store.getTask(taskId);
+        if (!t || TERMINAL_TASK_STATUSES.has(t.status)) {
+          this._activeTaskIds.delete(taskId);
+          continue;
+        }
+        if (
           (t.status === "working" || t.status === "input_required" || t.status === "queued") &&
           t.transport !== "acp" &&
           t.engine !== "custom"
-      );
+        ) {
+          hasRemaining = true;
+          break;
+        }
+      }
+    }
     if (!hasRemaining) {
       this._stopMonitorTimer();
     }
@@ -1095,13 +1241,19 @@ export class AgentHub {
     return matched;
   }
 
-  _isNativeQueueEligible({ engine = "", sessionId = "", probe = null, headless = false, activeTasks = [] } = {}) {
+  _isNativeQueueEligible({ engine = "", sessionId = "", probe = null, headless = false, activeTasks = [], deliveryMode = "auto" } = {}) {
     if (headless) return false;
+    const mode = String(deliveryMode || "auto").trim().toLowerCase();
     const isPersistentRpcTransport =
       (engine === "codex" && probe?.transport === "codex_app_server") ||
       (engine === "pi" && probe?.transport === "pi_rpc") ||
+      (engine === "claude" && probe?.transport === "claude_stream_json") ||
       (engine === "opencode" && probe?.transport === "opencode_http" && probe?.sseSupported);
     if (isPersistentRpcTransport && probe?.queueSupported) {
+      if (mode === "queue" && engine !== "pi") {
+        // Explicit queue mode must wait until active turn finishes instead of mid-turn steering.
+        return false;
+      }
       return !activeTasks.some((t) => t.status === "input_required" || t.status === "queued");
     }
     const hasBlockedOrQueued = activeTasks.some(
@@ -1120,15 +1272,69 @@ export class AgentHub {
     return false;
   }
 
-  async _cancelActiveTask(task, provider = null, reason = "Cancelled by caller") {
+  async _inspectLiveSessionState({
+    engine = "",
+    sessionId = "",
+    targetAgent = "",
+    provider = null,
+    useAcp = false,
+    checkExternalBusy = true,
+    refreshActiveTasks = true,
+  } = {}) {
+    let existingTasks = this._findMatchingActiveTasks({
+      engine,
+      sessionId,
+      targetAgent,
+    });
+    if (refreshActiveTasks) {
+      for (const active of existingTasks) {
+        if (active.status !== "queued") {
+          await this._refreshTask(active.taskId).catch(() => {});
+        }
+      }
+      existingTasks = this._findMatchingActiveTasks({
+        engine,
+        sessionId,
+        targetAgent,
+      });
+    }
+    const busyTasks = existingTasks.filter((t) => t.status === "working");
+    const waitingTasks = existingTasks.filter((t) => t.status === "input_required");
+    const queuedTasks = existingTasks.filter((t) => t.status === "queued");
+    const acpBusy = Boolean(useAcp && sessionId && this.acpManager?.isSessionBusy?.(sessionId));
+    let extStatus = null;
+    if (checkExternalBusy && sessionId && typeof provider?.getSessionStatus === "function") {
+      extStatus = await provider.getSessionStatus(sessionId).catch(() => null);
+    }
+    const extWaiting = Boolean(extStatus?.waiting);
+    const extBusy = Boolean(extStatus?.busy);
+    const isWaiting = waitingTasks.length > 0 || extWaiting;
+    const isBusy = existingTasks.length > 0 || acpBusy || extBusy;
+    return {
+      existingTasks,
+      busyTasks,
+      waitingTasks,
+      queuedTasks,
+      acpBusy,
+      extBusy,
+      extWaiting,
+      extStatus,
+      isWaiting,
+      isBusy,
+    };
+  }
+
+  async _cancelActiveTask(task, provider = null, reason = "Cancelled by caller", { waitForSettleMs = 2000 } = {}) {
     const isAcp = task.transport === "acp" || this.acpManager.hasTask(task.taskId);
     let cancelMeta = { processKilled: false, remoteStopSupported: Boolean(task.remoteStopSupported) };
     let cancelError = null;
     if (isAcp) {
-      const stopped = await this.acpManager.cancelTask(task.taskId).catch((err) => {
-        cancelError = err instanceof Error ? err.message : String(err);
-        return false;
-      });
+      const stopped = await this.acpManager
+        .cancelTask(task.taskId, { sessionId: task.sessionId || "", waitForSettleMs })
+        .catch((err) => {
+          cancelError = err instanceof Error ? err.message : String(err);
+          return false;
+        });
       cancelMeta = { processKilled: Boolean(stopped), remoteStopSupported: true };
       const updated = this.store.updateTask(task.taskId, {
         status: "cancelled",
@@ -1168,6 +1374,255 @@ export class AgentHub {
       cancelledIds.push(active.taskId);
     }
     return cancelledIds;
+  }
+
+  async _interruptSessionAndSettle({
+    engine = "",
+    sessionId = "",
+    targetAgent = "",
+    provider = null,
+    probe = null,
+    useAcp = false,
+    cwd = "",
+    strictProjectWindow = false,
+    existingTasks = [],
+    extBusy = false,
+    reason = "Interrupted by caller",
+    settleTimeoutMs = 2000,
+  } = {}) {
+    const toPreempt = existingTasks.filter((t) => t.status !== "queued");
+    const cancelledPids = toPreempt.map((t) => t.pid).filter((p) => Number.isInteger(p) && p > 0);
+    let interruptedTaskIds = [];
+    let externalInterrupted = false;
+    let cancelTransport = "";
+
+    if (toPreempt.length > 0) {
+      interruptedTaskIds = await this._cancelTasksList(toPreempt, provider, reason);
+    }
+
+    if (useAcp && sessionId && (interruptedTaskIds.length === 0 || this.acpManager?.isSessionBusy?.(sessionId))) {
+      const stoppedAcp = await this.acpManager
+        .cancelTask("", { sessionId, waitForSettleMs: settleTimeoutMs })
+        .catch(() => false);
+      if (stoppedAcp) {
+        externalInterrupted = true;
+        cancelTransport = "acp";
+      }
+    }
+
+    const shouldInvokeProviderCancel = Boolean(
+      !useAcp &&
+        provider?.cancel &&
+        (extBusy || interruptedTaskIds.length === 0) &&
+        (sessionId || probe?.transport === "cua_ui" || probe?.windowDetected)
+    );
+    if (shouldInvokeProviderCancel) {
+      const extRes = await provider
+        .cancel(
+          {
+            engine,
+            sessionId,
+            cwd,
+            strictProjectWindow,
+            transport: probe?.transport || "",
+          },
+          reason
+        )
+        .catch(() => null);
+      if (extRes?.processKilled || extRes?.cancelled || extRes?.stopped || extRes?.ok) {
+        externalInterrupted = true;
+        if (extRes?.transport) cancelTransport = extRes.transport;
+      }
+    }
+
+    const settle = await waitForSessionSettled({
+      timeoutMs: settleTimeoutMs,
+      pollMs: 60,
+      checkBusy: async () => {
+        if (cancelledPids.some((pid) => isPidAlive(pid))) return true;
+        if (useAcp && sessionId && this.acpManager?.isSessionBusy?.(sessionId)) return true;
+        if (sessionId && typeof provider?.getSessionStatus === "function") {
+          const st = await provider.getSessionStatus(sessionId).catch(() => null);
+          if (st?.busy) return true;
+        }
+        return false;
+      },
+    });
+
+    return {
+      interruptedTaskIds,
+      externalInterrupted,
+      cancelTransport,
+      settle,
+    };
+  }
+
+  _enqueueToSessionQueue(queueKey, taskId, { priority = "normal" } = {}) {
+    const qList = this._sessionQueues.get(queueKey) || [];
+    if (priority === "high") {
+      // Insert after any existing high-priority items, ahead of normal queued items.
+      let insertIdx = 0;
+      while (insertIdx < qList.length) {
+        const existing = this.store.getTask(qList[insertIdx]);
+        if (existing?.queuedDispatch?.priority !== "high") break;
+        insertIdx += 1;
+      }
+      qList.splice(insertIdx, 0, taskId);
+      this._sessionQueues.set(queueKey, qList);
+      return insertIdx + 1;
+    }
+    qList.push(taskId);
+    this._sessionQueues.set(queueKey, qList);
+    return qList.length;
+  }
+
+  async _tryResolveWaitingInteraction({
+    taskId = "",
+    engine = "",
+    sessionId = "",
+    message = "",
+    provider = null,
+    existingTask = null,
+    isLiveWaiting = false,
+  } = {}) {
+    const cleanMsg = String(message || "").trim();
+    if (!cleanMsg) return null;
+
+    // 1. ACP / Codex RPC / OpenCode SSE / Pi pending permission (with or without explicit task_id)
+    let permTask =
+      existingTask &&
+      existingTask.status === "input_required" &&
+      (existingTask.inputRequests?.acp_permission || this.acpManager.hasPendingPermission(existingTask.taskId))
+        ? existingTask
+        : null;
+    if (!permTask && sessionId) {
+      const matched = this._findMatchingActiveTasks({ engine, sessionId }).find(
+        (t) =>
+          t.status === "input_required" &&
+          (t.inputRequests?.acp_permission || this.acpManager.hasPendingPermission(t.taskId))
+      );
+      if (matched) permTask = matched;
+    }
+    if (permTask) {
+      const pendingPerm = permTask.inputRequests?.acp_permission || {};
+      const parsed = parsePermissionReplyMessage(cleanMsg, pendingPerm.options || []);
+      if (parsed.matched) {
+        const permRes = await this.respondToAcpPermission({
+          taskId: permTask.taskId,
+          sessionId: permTask.sessionId || sessionId,
+          optionId: parsed.optionId || "",
+          allow: parsed.allow,
+          cancelled: Boolean(parsed.cancelled),
+        });
+        if (permRes?.ok) {
+          const latestTask = this.store.getTask(permTask.taskId) || permTask;
+          return {
+            resolved: true,
+            transport: latestTask.transport || "acp",
+            foregroundVisible: false,
+            task: latestTask,
+          };
+        }
+      }
+    }
+
+    // 2. Antigravity live Connect-RPC interaction (pendingPermission / pendingQuestion)
+    if (
+      engine === "antigravity" &&
+      sessionId &&
+      typeof provider?.getLiveInteraction === "function" &&
+      typeof provider?.respondToInteraction === "function" &&
+      (existingTask?.status === "input_required" || isLiveWaiting)
+    ) {
+      const live = await provider.getLiveInteraction(sessionId).catch(() => null);
+      if (live?.waiting && live.trajectoryId && Number.isInteger(live.stepIndex) && live.stepIndex >= 0) {
+        if (live.pendingPermission) {
+          const parsed = parsePermissionReplyMessage(cleanMsg, live.pendingPermission.options || []);
+          const allow = parsed.matched ? Boolean(parsed.allow) : !/^(?:no|deny|reject|cancel|stop|拒绝|取消)$/i.test(cleanMsg);
+          const cancelled = Boolean(parsed.cancelled);
+          const res = await provider
+            .respondToInteraction({
+              sessionId,
+              trajectoryId: live.trajectoryId,
+              stepIndex: live.stepIndex,
+              interactionType: live.pendingPermission.interactionType || "permission",
+              optionId: parsed.optionId || "",
+              allow,
+              cancelled,
+              userDenyInstruction: !allow && !cancelled ? cleanMsg : "",
+              absolutePathUri: live.pendingPermission.absolutePathUri || "",
+              proposedCommandLine: live.pendingPermission.proposedCommandLine || "",
+            })
+            .catch(() => null);
+          if (res?.ok) {
+            let updatedTask = existingTask;
+            if (existingTask?.taskId && existingTask.status === "input_required") {
+              updatedTask = this.store.updateTask(existingTask.taskId, {
+                status: "working",
+                statusMessage: allow ? "Antigravity permission approved" : "Antigravity permission denied",
+                inputRequests: {},
+              });
+            }
+            return {
+              resolved: true,
+              transport: "connect_rpc",
+              foregroundVisible: true,
+              interactionType: live.pendingPermission.interactionType || "permission",
+              task: updatedTask,
+            };
+          }
+        } else if (live.pendingQuestion) {
+          const questions = Array.isArray(live.pendingQuestion.questions) ? live.pendingQuestion.questions : [];
+          const responses = questions.map((q, idx) => {
+            const opts = Array.isArray(q.options) ? q.options : [];
+            const matchedOpt =
+              idx === 0
+                ? opts.find(
+                    (o) =>
+                      String(o?.id || "").toLowerCase() === cleanMsg.toLowerCase() ||
+                      String(o?.label || "").toLowerCase() === cleanMsg.toLowerCase()
+                  )
+                : null;
+            return {
+              question: q.question || "",
+              options: opts,
+              isMultiSelect: Boolean(q.multiSelect),
+              selectedOptionIds: matchedOpt ? [String(matchedOpt.id || matchedOpt.label)] : [],
+              writeInResponse: idx === 0 && !matchedOpt ? cleanMsg : "",
+              skipped: idx > 0,
+            };
+          });
+          const res = await provider
+            .respondToInteraction({
+              sessionId,
+              trajectoryId: live.trajectoryId,
+              stepIndex: live.stepIndex,
+              interactionType: "ask_question",
+              responses,
+            })
+            .catch(() => null);
+          if (res?.ok) {
+            let updatedTask = existingTask;
+            if (existingTask?.taskId && existingTask.status === "input_required") {
+              updatedTask = this.store.updateTask(existingTask.taskId, {
+                status: "working",
+                statusMessage: "Antigravity question answered",
+                inputRequests: {},
+              });
+            }
+            return {
+              resolved: true,
+              transport: "connect_rpc",
+              foregroundVisible: true,
+              interactionType: "ask_question",
+              task: updatedTask,
+            };
+          }
+        }
+      }
+    }
+
+    return null;
   }
 
   async _drainSessionQueue(queueKey) {
@@ -1244,6 +1699,11 @@ export class AgentHub {
               ? provider.resolveSessionContext(spec.sessionId)
               : null;
           if (spec.useAcp) {
+            const acpModeCfg = resolveAcpDispatchModeAndPolicy({
+              engine: spec.engine,
+              mode: spec.mode || "",
+              profile: spec.profile || "",
+            });
             task =
               (await this.acpManager.startTask({
                 task,
@@ -1251,10 +1711,10 @@ export class AgentHub {
                 prompt: spec.prompt,
                 cwd: spec.cwd,
                 sessionId: spec.sessionId,
-                modeId: spec.mode || "",
+                modeId: acpModeCfg.modeId,
                 model: spec.model || "",
                 effort: spec.effort || "",
-                policyMode: spec.profile && spec.profile !== "acp" ? spec.profile : "default",
+                policyMode: acpModeCfg.policyMode,
                 ...(queuedSessCtx?.bin ? { executableOverride: queuedSessCtx.bin } : {}),
                 ...(queuedSessCtx?.env ? { env: queuedSessCtx.env } : {}),
               })) || task;
@@ -1263,12 +1723,17 @@ export class AgentHub {
               targetId: spec.sessionId,
               title: spec.title || `Task ${task.taskId}`,
               message:
-                spec.targetKind === "registered" || spec.fromAgent || spec.replyTo
+                spec.deliveryKind === "notify"
+                  ? spec.message || spec.prompt
+                  : spec.targetKind === "registered" || spec.fromAgent || spec.replyTo
                   ? `${formatTaskDeliveryHeader(task.taskId, spec.sender, spec.replyTo)}\n${spec.prompt}`
                   : spec.prompt,
               cwd: spec.cwd,
               model: spec.model || "",
               effort: spec.effort || "",
+              mode: spec.mode || "",
+              profile: spec.profile || "",
+              deliveryMode: spec.deliveryMode || "auto",
               asUser: spec.asUser !== false,
               headless: Boolean(spec.headless),
               ...(queuedSessCtx?.bin ? { bin: queuedSessCtx.bin } : {}),
@@ -1324,7 +1789,7 @@ export class AgentHub {
 
   probeEngines({ force = false } = {}) {
     const now = Date.now();
-    if (!force && this._probeCache.value && now - this._probeCache.at < 5000) {
+    if (!force && this._probeCache.value && now - this._probeCache.at < 30_000) {
       return this._probeCache.value;
     }
     const out = [];
@@ -1364,6 +1829,21 @@ export class AgentHub {
         });
         out.push(enrichProbeWithAcp(applyAvailabilityToProbe(raw, availability), { home: this.homeDir, env: this.env }));
       }
+      const enriched = out[out.length - 1];
+      if (enriched) {
+        const caps = resolveSessionControlCapabilities({ engine: enriched.engine, probe: enriched });
+        if (typeof enriched.steerSupported !== "boolean") enriched.steerSupported = caps.steerSupported;
+        if (typeof enriched.interruptSupported !== "boolean") enriched.interruptSupported = caps.interruptSupported;
+        const launchRec = this._remoteLaunched.get(enriched.engine);
+        if (launchRec) {
+          if (enriched.desktopRunning || enriched.windowDetected || enriched.available || Date.now() - launchRec.launchedAt < 60_000) {
+            enriched.remoteLaunched = true;
+            enriched.remoteLaunchedAt = launchRec.launchedAt;
+          } else {
+            this._remoteLaunched.delete(enriched.engine);
+          }
+        }
+      }
     }
     this._probeCache = { at: now, value: out };
     return out;
@@ -1375,7 +1855,11 @@ export class AgentHub {
     return ready ? ready.engine : "";
   }
 
-  async listAgents({ from_agent, engine, project, include_sessions = true, limit = 12 } = {}, { caller = null } = {}) {
+  setSessionSearcher(fn) {
+    this.sessionSearcher = typeof fn === "function" ? fn : null;
+  }
+
+  async listAgents({ from_agent, engine, project, query, include_sessions = true, limit = 12 } = {}, { caller = null } = {}) {
     const { resolvedFromAgent } = resolveCallerOrigin({ from_agent }, caller);
     const refreshJobs = [];
     for (const provider of this.providers.values()) {
@@ -1411,10 +1895,13 @@ export class AgentHub {
       const wantEngine = (name) => !filterEngine || filterEngine === name;
       const pushMetaFor = (eng) => {
         const p = probeMap.get(eng);
+        const caps = resolveSessionControlCapabilities({ engine: eng, probe: p });
         return {
           supportsPush: Boolean(p?.supportsPush && p?.available),
           foregroundPush: Boolean(p?.foregroundPush),
           queueSupported: Boolean(p?.queueSupported),
+          steerSupported: Boolean(p?.steerSupported ?? caps.steerSupported),
+          interruptSupported: Boolean(p?.interruptSupported ?? caps.interruptSupported),
           transport: p?.transport || "none",
         };
       };
@@ -1430,13 +1917,22 @@ export class AgentHub {
                   supportsPush: true,
                   foregroundPush: true,
                   queueSupported: true,
+                  steerSupported: true,
                   transport: `${s.engine}_inbox`,
                 }
               : {
                   inboxArmed: false,
                   foregroundPush: Boolean(p?.windowDetected),
-                  queueSupported: false,
-                  transport: p?.cliReady || p?.bundledBin ? `${s.engine}_cli` : p?.windowDetected ? "cua_ui" : "inbox",
+                  queueSupported: Boolean(s.engine === "claude" && p?.streamRpcSupported),
+                  steerSupported: Boolean((s.engine === "claude" && p?.streamRpcSupported) || (!p?.cliReady && p?.windowDetected)),
+                  transport:
+                    s.engine === "claude" && p?.streamRpcSupported
+                      ? "claude_stream_json"
+                      : p?.cliReady || p?.bundledBin
+                      ? `${s.engine}_cli`
+                      : p?.windowDetected
+                      ? "cua_ui"
+                      : "inbox",
                 }
             : {};
         return {
@@ -1455,6 +1951,73 @@ export class AgentHub {
           preview: String(s.preview || "").slice(0, 140),
         };
       };
+
+      const cleanQuery = String(query || "").trim();
+      const cleanProj = String(project || "").trim();
+      let searchMeta = null;
+
+      if (cleanQuery && typeof this.sessionSearcher === "function") {
+        const searchRes = this.sessionSearcher({
+          q: cleanQuery,
+          engine: filterEngine,
+          project: cleanProj,
+          limit: maxLimit,
+        });
+        const matchedList = Array.isArray(searchRes?.sessions) ? searchRes.sessions : [];
+        discoveredSessions = matchedList.map((s) => ({
+          ...mapScannedSession(s),
+          ...(s.matchSnippet ? { matchSnippet: s.matchSnippet } : {}),
+          ...(Number(s.matchSeq) > 0 ? { matchSeq: Number(s.matchSeq) } : {}),
+          ...(Number(s.matchCount) > 0 ? { matchCount: Number(s.matchCount) } : {}),
+          ...(s.matchSource ? { matchSource: s.matchSource } : {}),
+        }));
+        const totalSessions = Number(searchRes?.totalMatching ?? discoveredSessions.length);
+        const idxStats = searchRes?.indexStats || {};
+        searchMeta = {
+          query: cleanQuery,
+          totalMatching: totalSessions,
+          usedFts: Boolean(searchRes?.usedFts),
+          indexedSessions: Number(idxStats.indexedSessions || 0),
+          totalSessions: Number(idxStats.totalSessions || 0),
+          totalIndexedTurns: Number(idxStats.totalIndexedTurns || 0),
+        };
+        const projects = discoverAgentProjects({
+          homeDir: this.homeDir,
+          env: this.env,
+          allowedRoots: this.getAllowedRoots(),
+          sessions: discoveredSessions,
+          registryDir: this.store.baseDir,
+        });
+        const taskCap = Math.min(maxLimit, 20);
+        const allRecentTasks = this.store.listTasks({ limit: 500 });
+        const recentTasks = allRecentTasks.slice(0, taskCap).map((t) => ({
+          taskId: t.taskId,
+          status: t.status,
+          engine: t.engine,
+          targetAgent: t.targetAgent || undefined,
+          sessionId: t.sessionId || undefined,
+          title: t.title || undefined,
+          transport: t.transport || undefined,
+          foregroundVisible: typeof t.foregroundVisible === "boolean" ? t.foregroundVisible : undefined,
+          lastUpdatedAt: t.lastUpdatedAt,
+        }));
+        return this._withPiggyback(
+          {
+            ok: true,
+            engines,
+            projects,
+            registered,
+            discoveredSessions,
+            totalSessions,
+            sessionsTruncated: totalSessions > discoveredSessions.length,
+            searchMeta,
+            recentTasks,
+            totalTasks: allRecentTasks.length,
+            tasksTruncated: allRecentTasks.length > recentTasks.length,
+          },
+          resolvedFromAgent
+        );
+      }
 
       const collected = [];
       if (wantEngine("antigravity")) {
@@ -1483,6 +2046,7 @@ export class AgentHub {
         ["zcode", scanZCodeSessions],
         ["workbuddy", scanWorkBuddySessions],
         ["gemini", scanGeminiSessions],
+        ["cursor", scanCursorSessions],
         ["accio", scanAccioSessions],
         ["factory-droid", scanFactorySessions],
         ["hermes", scanHermesSessions],
@@ -1583,8 +2147,7 @@ export class AgentHub {
         }
       }
 
-      const cleanProj = String(project || "").trim();
-      const filteredCollected = cleanProj
+      const filteredByProj = cleanProj
         ? (() => {
             const targetKey = normalizeProjectPathKey(cleanProj);
             const lowerProj = cleanProj.toLowerCase();
@@ -1595,6 +2158,23 @@ export class AgentHub {
             });
           })()
         : collected;
+
+      const filteredCollected = cleanQuery
+        ? (() => {
+            const tokens = cleanQuery.toLowerCase().split(/\s+/).filter(Boolean);
+            const matched = filteredByProj.filter((s) => {
+              const hay = `${s.title || ""} ${s.preview || ""} ${s.cwd || ""} ${s.projectName || ""} ${s.id || ""} ${s.sessionId || ""} ${s.engine || ""}`.toLowerCase();
+              return tokens.every((tok) => hay.includes(tok));
+            });
+            searchMeta = {
+              query: cleanQuery,
+              totalMatching: matched.length,
+              usedFts: false,
+              fallbackMetadataOnly: true,
+            };
+            return matched;
+          })()
+        : filteredByProj;
 
       const totalSessions = filteredCollected.length;
       discoveredSessions = filteredCollected
@@ -1642,6 +2222,7 @@ export class AgentHub {
           discoveredSessions,
           totalSessions,
           sessionsTruncated: totalSessions > discoveredSessions.length,
+          ...(searchMeta ? { searchMeta } : {}),
           recentTasks,
           totalTasks: allRecentTasks.length,
           tasksTruncated: allRecentTasks.length > recentTasks.length,
@@ -1778,10 +2359,17 @@ export class AgentHub {
       typeof provider?.captureBaseline === "function" && params?.targetId
         ? provider.captureBaseline(params.targetId)
         : null;
+    if (task?.taskId) {
+      const prePatch = { pushing: true };
+      if (preBaseline && typeof preBaseline === "object") {
+        Object.assign(prePatch, preBaseline);
+      }
+      this.store.updateTask(task.taskId, prePatch);
+    }
     try {
       const pushRes = await provider.pushMessage(params);
       if (task?.taskId) {
-        const patch = {};
+        const patch = { pushing: false };
         const baseline =
           pushRes && typeof pushRes === "object" && pushRes.baseline && typeof pushRes.baseline === "object"
             ? pushRes.baseline
@@ -1820,6 +2408,7 @@ export class AgentHub {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err || "");
       this.store.updateTask(task.taskId, {
+        pushing: false,
         status: "failed",
         statusMessage: msg || "Provider delivery failed",
         pid: null,
@@ -1935,6 +2524,7 @@ export class AgentHub {
       git_init = true,
       new_session = false,
       interrupt = false,
+      delivery_mode = "",
       title = "",
       model = "",
       effort = "",
@@ -1948,6 +2538,8 @@ export class AgentHub {
       from_session = "",
       reply_to = "",
       ttl_seconds,
+      contextBlocks = null,
+      handoffMeta = null,
       _committeeSubtask = false,
     },
     { caller = null } = {}
@@ -2044,6 +2636,12 @@ export class AgentHub {
     if (registeredTarget?.workspace) await this.resolveAllowedCwd(registeredTarget.workspace);
     const strictProjectWindow = Boolean(String(project || "").trim() || String(cwd || "").trim() || registeredTarget?.workspace);
 
+    const effectiveDeliveryMode = normalizeDeliveryMode({
+      deliveryMode: delivery_mode,
+      interrupt,
+    });
+    const effectiveInterrupt = effectiveDeliveryMode === "interrupt";
+
     let chosenEngine = "";
     let task = null;
     let delivery = "direct";
@@ -2051,9 +2649,16 @@ export class AgentHub {
     let foregroundVisible;
     let queued = false;
     let queuePosition = 0;
+    let queuePriority = "";
     let queueKey = "";
     let blockingTaskId = "";
     let interruptedTaskIds = [];
+    let externalInterrupted = false;
+    let steered = false;
+    let steerStrategy = "";
+    let steerTargetTaskId = "";
+    let steerFallback = "";
+    let steerHint = "";
 
     const checkBusyAndQueueOrPreempt = async ({
       targetKind,
@@ -2071,60 +2676,218 @@ export class AgentHub {
       if (!qKey) return { handled: false, qKey: "" };
       queueKey = qKey;
 
-      let existingTasks = this._findMatchingActiveTasks({
+      const liveState = await this._inspectLiveSessionState({
         engine: targetEngine,
         sessionId: targetSessionId,
         targetAgent: targetKind === "registered" ? targetAgentName : "",
+        provider,
+        useAcp,
+        checkExternalBusy: true,
       });
-      for (const active of existingTasks) {
-        if (active.status !== "queued") {
-          await this._refreshTask(active.taskId).catch(() => {});
-        }
-      }
-      existingTasks = this._findMatchingActiveTasks({
-        engine: targetEngine,
-        sessionId: targetSessionId,
-        targetAgent: targetKind === "registered" ? targetAgentName : "",
-      });
-
+      const existingTasks = liveState.existingTasks;
       const nativeQueue = this._isNativeQueueEligible({
         engine: targetEngine,
         sessionId: targetSessionId,
         probe,
         headless: Boolean(headless),
         activeTasks: existingTasks,
+        deliveryMode: effectiveDeliveryMode,
       });
 
-      let isBusy = existingTasks.length > 0 || Boolean(useAcp && targetSessionId && this.acpManager?.isSessionBusy?.(targetSessionId));
-      let extBusy = false;
-      if (!isBusy && !nativeQueue && targetSessionId && typeof provider?.getSessionStatus === "function") {
-        const ext = await provider.getSessionStatus(targetSessionId).catch(() => null);
-        if (ext?.busy) {
-          isBusy = true;
-          extBusy = true;
+      const isBusy = liveState.isBusy;
+      const isWaiting = liveState.isWaiting;
+      const extBusy = liveState.extBusy;
+
+      const enqueueHubTask = ({ priority = "normal", fallbackReason = "", hint = "" } = {}) => {
+        const activeBlocker =
+          existingTasks.find((t) => t.status === "working" || t.status === "input_required") ||
+          existingTasks[0] ||
+          null;
+        blockingTaskId = activeBlocker?.taskId || "";
+        const caps = resolveSessionControlCapabilities({ engine: targetEngine, probe, useAcp });
+        task = this.store.createTask({
+          engine: targetEngine,
+          targetAgent: targetAgentName,
+          fromAgent: resolvedFromAgent,
+          fromSession: resolvedFromSession,
+          replyTo: resolvedReplyTo,
+          sessionId: targetSessionId,
+          title: taskTitle,
+          prompt,
+          cwd: effectiveCwd,
+          status: "queued",
+          statusMessage:
+            priority === "high"
+              ? blockingTaskId
+                ? `Priority-queued behind ${blockingTaskId} for ${targetEngine} session`
+                : `Priority-queued waiting for ${targetEngine} session`
+              : blockingTaskId
+              ? `Queued behind ${blockingTaskId} until ${targetEngine} session is idle`
+              : `Queued waiting for ${targetEngine} session to become idle`,
+          ttlMs,
+          remoteStopSupported: useAcp ? true : caps.interruptSupported,
+          queuedDispatch: {
+            queueKey: qKey,
+            priority,
+            deliveryMode: effectiveDeliveryMode === "steer" ? "auto" : effectiveDeliveryMode,
+            targetKind,
+            targetAgent: targetAgentName,
+            engine: targetEngine,
+            sessionId: targetSessionId,
+            prompt,
+            message: dispatchMessage,
+            cwd: effectiveCwd,
+            title: taskTitle,
+            model,
+            effort,
+            profile,
+            mode,
+            asUser: as_user !== false,
+            headless: Boolean(headless),
+            useAcp: Boolean(useAcp),
+            sender: resolvedSender,
+            replyTo: resolvedReplyTo,
+            fromAgent: resolvedFromAgent,
+            ttlMs,
+            blockingTaskId,
+          },
+        });
+        queuePosition = this._enqueueToSessionQueue(qKey, task.taskId, { priority });
+        if (priority === "high") queuePriority = "high";
+        this._ensureMonitorTimer();
+        delivery = "queue";
+        transport = useAcp ? "acp" : probe?.transport || "";
+        foregroundVisible = useAcp ? false : probe?.foregroundPush;
+        queued = true;
+        if (fallbackReason) steerFallback = fallbackReason;
+        if (hint) steerHint = hint;
+        if (targetKind === "registered") {
+          this._syncRegisteredAgentStatus(targetAgentName);
         }
+        return { handled: true, qKey };
+      };
+
+      if (effectiveInterrupt) {
+        const intRes = await this._interruptSessionAndSettle({
+          engine: targetEngine,
+          sessionId: targetSessionId,
+          targetAgent: targetKind === "registered" ? targetAgentName : "",
+          provider,
+          probe,
+          useAcp,
+          cwd: effectiveCwd,
+          strictProjectWindow,
+          existingTasks,
+          extBusy,
+          reason: "Interrupted by newer task (interrupt=true)",
+        });
+        interruptedTaskIds = intRes.interruptedTaskIds;
+        externalInterrupted = intRes.externalInterrupted;
+        return { handled: false, qKey };
       }
 
-      if (interrupt) {
-        if (existingTasks.length > 0) {
-          const toPreempt = existingTasks.filter((t) => t.status !== "queued");
-          if (toPreempt.length > 0) {
-            interruptedTaskIds = await this._cancelTasksList(
-              toPreempt,
-              provider,
-              "Interrupted by newer task (interrupt=true)"
-            );
+      if (effectiveDeliveryMode === "steer") {
+        if (!isBusy) {
+          return { handled: false, qKey };
+        }
+        if (isWaiting) {
+          return enqueueHubTask({
+            priority: "high",
+            fallbackReason: "waiting_interaction",
+            hint: `Session is waiting for approval or user input; call agent_notify to reply, or pass delivery_mode='interrupt' to abort and redirect.`,
+          });
+        }
+        if (!useAcp && typeof provider?.steer === "function") {
+          const activePrimary =
+            existingTasks.find((t) => t.status === "working") || existingTasks[0] || null;
+          const steerTask = this.store.createTask({
+            engine: targetEngine,
+            targetAgent: targetAgentName,
+            fromAgent: resolvedFromAgent,
+            fromSession: resolvedFromSession,
+            replyTo: resolvedReplyTo,
+            sessionId: targetSessionId,
+            title: taskTitle,
+            prompt,
+            cwd: effectiveCwd,
+            ttlMs,
+            remoteStopSupported: resolveSessionControlCapabilities({ engine: targetEngine, probe, useAcp }).interruptSupported,
+          });
+          const isHumanUiRelay = resolvedFromAgent === "web-ui" && !resolvedReplyTo && targetKind !== "registered";
+          const formattedMsg =
+            !isHumanUiRelay && (targetKind === "registered" || resolvedSender || resolvedReplyTo)
+              ? `${formatTaskDeliveryHeader(steerTask.taskId, resolvedSender, resolvedReplyTo)}\n${prompt}`
+              : prompt;
+          const steerRes = await provider
+            .steer({
+              targetId: targetSessionId,
+              title: taskTitle,
+              message: formattedMsg,
+              cwd: effectiveCwd,
+              model,
+              effort,
+              mode,
+              profile,
+              asUser: as_user !== false,
+              headless: Boolean(headless),
+              fromAgent: resolvedFromAgent || "",
+              taskId: steerTask.taskId,
+              store: this.store,
+            })
+            .catch(() => ({ supported: false, reason: "steer_call_failed" }));
+
+          if (steerRes && steerRes.supported !== false && steerRes.delivered) {
+            const latestSteerTask = this.store.getTask(steerTask.taskId) || steerTask;
+            const strategy = steerRes.steerStrategy || resolveSessionControlCapabilities({ engine: targetEngine, probe }).steerStrategy;
+            const targetTid = steerRes.targetTaskId || activePrimary?.taskId || "";
+            const didSteer = steerRes.steered !== false;
+            if (didSteer && latestSteerTask.status === "working") {
+              task = this.store.updateTask(steerTask.taskId, {
+                status: "completed",
+                statusMessage: `Steered active ${targetEngine} session (${strategy})`,
+                ...(steerRes.transport ? { transport: steerRes.transport } : {}),
+                ...(typeof steerRes.foregroundVisible === "boolean"
+                  ? { foregroundVisible: steerRes.foregroundVisible }
+                  : {}),
+                ...(steerRes.sessionId ? { sessionId: steerRes.sessionId } : {}),
+                result: {
+                  summary: steerRes.output || `Steered active ${targetEngine} turn.`,
+                  sessionId: steerRes.sessionId || targetSessionId || undefined,
+                  steered: true,
+                  steerStrategy: strategy,
+                  ...(targetTid ? { targetTaskId: targetTid } : {}),
+                },
+              });
+            } else {
+              task = this.store.getTask(steerTask.taskId) || steerTask;
+            }
+            delivery = "push";
+            transport = steerRes.transport || task.transport || probe?.transport || "";
+            foregroundVisible =
+              typeof steerRes.foregroundVisible === "boolean" ? steerRes.foregroundVisible : task.foregroundVisible;
+            steered = didSteer;
+            steerStrategy = strategy;
+            steerTargetTaskId = targetTid;
+            if (!didSteer && steerRes.queued) {
+              queued = true;
+            }
+            return { handled: true, qKey };
           }
+          // Native steer unsupported on this live transport; discard placeholder task and priority-queue cleanly.
+          this.store.updateTask(steerTask.taskId, {
+            status: "cancelled",
+            statusMessage: "Replaced by priority queue fallback",
+            pid: null,
+          });
         }
-        if ((extBusy || (nativeQueue && existingTasks.length === 0)) && targetSessionId && provider?.cancel) {
-          await provider
-            .cancel(
-              { engine: targetEngine, sessionId: targetSessionId, transport: probe?.transport || "" },
-              "Interrupted by newer task (interrupt=true)"
-            )
-            .catch(() => {});
-        }
-        return { handled: false, qKey };
+        return enqueueHubTask({
+          priority: "high",
+          fallbackReason: "priority_queue",
+          hint: formatSteerFallbackHint({
+            engine: targetEngine,
+            transport: useAcp ? "acp" : probe?.transport || targetEngine,
+          }),
+        });
       }
 
       if (nativeQueue) {
@@ -2135,64 +2898,7 @@ export class AgentHub {
         return { handled: false, qKey };
       }
 
-      const activeBlocker =
-        existingTasks.find((t) => t.status === "working" || t.status === "input_required") ||
-        existingTasks[0] ||
-        null;
-      blockingTaskId = activeBlocker?.taskId || "";
-      const qList = this._sessionQueues.get(qKey) || [];
-      task = this.store.createTask({
-        engine: targetEngine,
-        targetAgent: targetAgentName,
-        fromAgent: resolvedFromAgent,
-        fromSession: resolvedFromSession,
-        replyTo: resolvedReplyTo,
-        sessionId: targetSessionId,
-        title: taskTitle,
-        prompt,
-        cwd: effectiveCwd,
-        status: "queued",
-        statusMessage: blockingTaskId
-          ? `Queued behind ${blockingTaskId} until ${targetEngine} session is idle`
-          : `Queued waiting for ${targetEngine} session to become idle`,
-        ttlMs,
-        remoteStopSupported: useAcp ? true : targetEngine !== "antigravity",
-        queuedDispatch: {
-          queueKey: qKey,
-          targetKind,
-          targetAgent: targetAgentName,
-          engine: targetEngine,
-          sessionId: targetSessionId,
-          prompt,
-          message: dispatchMessage,
-          cwd: effectiveCwd,
-          title: taskTitle,
-          model,
-          effort,
-          profile,
-          mode,
-          asUser: as_user !== false,
-          headless: Boolean(headless),
-          useAcp: Boolean(useAcp),
-          sender: resolvedSender,
-          replyTo: resolvedReplyTo,
-          fromAgent: resolvedFromAgent,
-          ttlMs,
-          blockingTaskId,
-        },
-      });
-      qList.push(task.taskId);
-      this._sessionQueues.set(qKey, qList);
-      this._ensureMonitorTimer();
-      delivery = "queue";
-      transport = useAcp ? "acp" : probe?.transport || "";
-      foregroundVisible = useAcp ? false : probe?.foregroundPush;
-      queued = true;
-      queuePosition = qList.length;
-      if (targetKind === "registered") {
-        this._syncRegisteredAgentStatus(targetAgentName);
-      }
-      return { handled: true, qKey };
+      return enqueueHubTask({ priority: "normal" });
     };
 
     if (registeredTarget) {
@@ -2254,7 +2960,9 @@ export class AgentHub {
             cwd: regCwd,
             model,
             effort,
+            mode,
             profile,
+            deliveryMode: effectiveDeliveryMode,
             asUser: as_user !== false,
             headless: Boolean(headless),
             taskId: task.taskId,
@@ -2262,6 +2970,11 @@ export class AgentHub {
           });
           transport = pushRes?.transport || "";
           foregroundVisible = pushRes?.foregroundVisible;
+          if (pushRes?.steered) {
+            steered = true;
+            steerStrategy = pushRes.steerStrategy || steerStrategy;
+            steerTargetTaskId = pushRes.targetTaskId || steerTargetTaskId;
+          }
           task = this.store.getTask(task.taskId) || task;
           this.store.setAgentStatus(registeredTarget.agentId, "busy");
           delivery = "push";
@@ -2299,7 +3012,11 @@ export class AgentHub {
       const sessionSpec = { engine: resolvedSpec.engine, sessionId: resolvedSpec.sessionId };
       const provider = this.providers.get(sessionSpec.engine);
       if (typeof provider?.refreshProbe === "function") {
-        await provider.refreshProbe().catch(() => {});
+        const preProbe = provider.probe?.();
+        const fastProbe = Boolean(
+          preProbe?.available && preProbe?.cliReady && preProbe?.transport && preProbe.transport !== "cua_ui"
+        );
+        await provider.refreshProbe(fastProbe ? { fast: true } : undefined).catch(() => {});
       }
       const latestProbe = provider?.probe();
       const acpInfo = detectAcpAgent(sessionSpec.engine, { home: this.homeDir, env: this.env });
@@ -2386,6 +3103,11 @@ export class AgentHub {
           task = this.store.updateTask(task.taskId, { interruptedTaskIds }) || task;
         }
         if (useAcpSession) {
+          const acpModeCfg = resolveAcpDispatchModeAndPolicy({
+            engine: chosenEngine,
+            mode,
+            profile,
+          });
           task =
             (await this.acpManager.startTask({
               task,
@@ -2393,10 +3115,11 @@ export class AgentHub {
               prompt,
               cwd: effectiveSessionCwd,
               sessionId: sessionSpec.sessionId,
-              modeId: mode || "",
+              modeId: acpModeCfg.modeId,
               model,
               effort,
-              policyMode: profile && profile !== "acp" ? profile : "default",
+              policyMode: acpModeCfg.policyMode,
+              ...(Array.isArray(contextBlocks) && contextBlocks.length > 0 ? { contextBlocks } : {}),
               ...(sessCtx?.bin ? { executableOverride: sessCtx.bin } : {}),
               ...(sessCtx?.env ? { env: sessCtx.env } : {}),
             })) || task;
@@ -2404,14 +3127,19 @@ export class AgentHub {
           foregroundVisible = false;
           delivery = "push";
         } else {
+          const isHumanUiRelay = resolvedFromAgent === "web-ui" && !resolvedReplyTo;
           const pushRes = await this.pushTask(provider, task, {
             targetId: sessionSpec.sessionId,
             title: title || `Task ${task.taskId}`,
-            message: `${formatTaskDeliveryHeader(task.taskId, resolvedSender, resolvedReplyTo)}\n${prompt}`,
+            message: isHumanUiRelay
+              ? prompt
+              : `${formatTaskDeliveryHeader(task.taskId, resolvedSender, resolvedReplyTo)}\n${prompt}`,
             cwd: effectiveSessionCwd,
             model,
             effort,
+            mode,
             profile,
+            deliveryMode: effectiveDeliveryMode,
             asUser: as_user !== false,
             headless: Boolean(headless),
             ...(sessCtx?.bin ? { bin: sessCtx.bin } : {}),
@@ -2421,6 +3149,11 @@ export class AgentHub {
           });
           transport = pushRes?.transport || "";
           foregroundVisible = pushRes?.foregroundVisible;
+          if (pushRes?.steered) {
+            steered = true;
+            steerStrategy = pushRes.steerStrategy || steerStrategy;
+            steerTargetTaskId = pushRes.targetTaskId || steerTargetTaskId;
+          }
           task = this.store.getTask(task.taskId) || task;
           delivery = "push";
         }
@@ -2477,7 +3210,11 @@ export class AgentHub {
       }
       const provider = this.providers.get(resolvedEngine);
       if (typeof provider.refreshProbe === "function") {
-        await provider.refreshProbe().catch(() => {});
+        const preProbe = provider.probe?.();
+        const fastProbe = Boolean(
+          preProbe?.available && preProbe?.cliReady && preProbe?.transport && preProbe.transport !== "cua_ui"
+        );
+        await provider.refreshProbe(fastProbe ? { fast: true } : undefined).catch(() => {});
       }
       const latestProbe = provider.probe();
       const acpInfo = detectAcpAgent(resolvedEngine, { home: this.homeDir, env: this.env });
@@ -2531,22 +3268,36 @@ export class AgentHub {
 
       try {
         if (useAcpNew) {
+          const acpModeCfg = resolveAcpDispatchModeAndPolicy({
+            engine: resolvedEngine,
+            mode,
+            profile,
+          });
           task =
             (await this.acpManager.startTask({
               task,
               engine: resolvedEngine,
               prompt,
               cwd: task.cwd,
-              modeId: mode || "",
+              modeId: acpModeCfg.modeId,
               model: effectiveDispatchModel,
               effort: effectiveDispatchEffort,
-              policyMode: profile && profile !== "acp" ? profile : "default",
+              policyMode: acpModeCfg.policyMode,
+              ...(Array.isArray(contextBlocks) && contextBlocks.length > 0 ? { contextBlocks } : {}),
             })) || task;
           transport = "acp";
           foregroundVisible = false;
         } else {
+          const isCuaDispatch = latestProbe?.transport === "cua_ui";
+          const outboundPrompt =
+            isCuaDispatch && (resolvedReplyTo || resolvedSender)
+              ? `${formatTaskDeliveryHeader(task.taskId, resolvedSender, resolvedReplyTo)}\n${prompt}${formatCuaMcpCallbackHint({
+                  taskId: task.taskId,
+                  replyTo: resolvedReplyTo,
+                })}`
+              : prompt;
           const launched = await provider.dispatch({
-            prompt,
+            prompt: outboundPrompt,
             cwd: task.cwd,
             strictProjectWindow,
             title: task.title,
@@ -2696,8 +3447,35 @@ export class AgentHub {
         delivery,
         ...(activePresetId ? { preset: activePresetId } : {}),
         ...(committeeViews ? { committeeTasks: committeeViews } : {}),
-        ...(queued ? { queued: true, queuePosition, ...(blockingTaskId ? { blockingTaskId } : {}) } : {}),
-        ...(interruptedTaskIds.length > 0 ? { interrupted: true, interruptedTaskIds } : {}),
+        ...(queued
+          ? {
+              queued: true,
+              ...(queuePosition ? { queuePosition } : {}),
+              ...(queuePriority ? { priority: queuePriority } : {}),
+              ...(blockingTaskId ? { blockingTaskId } : {}),
+            }
+          : {}),
+        ...(steered
+          ? {
+              steered: true,
+              ...(steerStrategy ? { steerStrategy } : {}),
+              ...(steerTargetTaskId ? { targetTaskId: steerTargetTaskId } : {}),
+            }
+          : {}),
+        ...(steerFallback
+          ? {
+              steerSupported: false,
+              steerFallback,
+              ...(steerHint ? { hint: steerHint } : {}),
+            }
+          : {}),
+        ...(interruptedTaskIds.length > 0 || externalInterrupted
+          ? {
+              interrupted: true,
+              ...(interruptedTaskIds.length > 0 ? { interruptedTaskIds } : {}),
+              ...(externalInterrupted ? { externalInterrupted: true } : {}),
+            }
+          : {}),
         ...(transport || task.transport ? { transport: transport || task.transport } : {}),
         ...(typeof (foregroundVisible ?? task.foregroundVisible) === "boolean"
           ? { foregroundVisible: foregroundVisible ?? task.foregroundVisible }
@@ -2714,7 +3492,7 @@ export class AgentHub {
     let task = this.store.getTask(taskId);
     if (!task) return null;
     if (TERMINAL_TASK_STATUSES.has(task.status)) return task;
-    if (task.status === "queued") return task;
+    if (task.status === "queued" || task.pushing) return task;
     if (task.transport === "acp" || this.acpManager.hasTask(task.taskId)) {
       return task;
     }
@@ -2962,6 +3740,8 @@ export class AgentHub {
       title = "",
       cwd = "",
       as_user = true,
+      delivery_mode = "",
+      interrupt = false,
       task_id = "",
       from_agent = "",
       from_session = "",
@@ -2972,11 +3752,12 @@ export class AgentHub {
     },
     { caller = null } = {}
   ) {
-    const { resolvedFromAgent, resolvedSender, resolvedReplyTo } = resolveCallerOrigin(
+    const { resolvedFromAgent, resolvedFromSession, resolvedSender, resolvedReplyTo } = resolveCallerOrigin(
       { from_agent, from_session, reply_to },
       caller
     );
-    const mode = action || ((to_agent || task_id) && message ? "send" : "inbox");
+    const cleanAction = String(action || "").trim().toLowerCase();
+    const mode = cleanAction || ((to_agent || task_id) && (message || interrupt) ? "send" : "inbox");
     if (mode === "inbox") {
       const owner = from_agent || to_agent || (caller?.explicit ? caller.id : "");
       if (!owner) {
@@ -2991,6 +3772,13 @@ export class AgentHub {
       return { ok: true, action: "inbox", ...inboxResult };
     }
 
+    const effectiveDeliveryMode = normalizeDeliveryMode({
+      deliveryMode: delivery_mode,
+      interrupt,
+      action: mode,
+    });
+    const isInterruptOnly = mode === "interrupt" && !String(message || "").trim();
+
     const existingTaskForNotify = task_id ? this.store.getTask(task_id) : null;
     const inferredToFromTask =
       !String(to_agent || "").trim() && existingTaskForNotify
@@ -3000,8 +3788,12 @@ export class AgentHub {
         : "";
     const cleanTo = String(to_agent || "").trim() || inferredToFromTask;
     const cleanEngine = engine ? normalizeEngineName(engine) : "";
-    if (!cleanTo || !String(message || "").trim()) {
-      throw new Error("to_agent and message are required when sending a notification.");
+    if (!cleanTo || (!isInterruptOnly && !String(message || "").trim())) {
+      throw new Error(
+        isInterruptOnly
+          ? "to_agent (or task_id) is required when interrupting a session."
+          : "to_agent and message are required when sending a notification."
+      );
     }
     if (resolvedFromAgent) {
       this.store.touchAgent(resolvedFromAgent);
@@ -3015,6 +3807,18 @@ export class AgentHub {
     let pushOutput = "";
     let transport = "";
     let foregroundVisible;
+    let steered = false;
+    let steerStrategy = "";
+    let steerTargetTaskId = "";
+    let steerFallback = "";
+    let steerHint = "";
+    let queued = false;
+    let queuePosition = 0;
+    let queuePriority = "";
+    let queuedTask = null;
+    let interruptedTaskIds = [];
+    let externalInterrupted = false;
+    let settleWaitMs = 0;
 
     const pushEngine =
       reg?.deliveryMode === "push"
@@ -3039,62 +3843,339 @@ export class AgentHub {
       existingTaskBefore && existingTaskBefore.status === "input_required" && targetMatchesTask
     );
 
-    if (
-      existingTaskBefore &&
-      existingTaskBefore.status === "input_required" &&
-      (existingTaskBefore.inputRequests?.acp_permission || this.acpManager.hasPendingPermission(task_id))
-    ) {
-      const pendingPerm = existingTaskBefore.inputRequests?.acp_permission || {};
-      const parsed = parsePermissionReplyMessage(message, pendingPerm.options || []);
-      if (parsed.matched) {
-        const permRes = await this.respondToAcpPermission({
-          taskId: task_id,
-          optionId: parsed.optionId || "",
-          allow: parsed.allow,
-          cancelled: Boolean(parsed.cancelled),
+    const provider = pushEngine && this.providers.has(pushEngine) ? this.providers.get(pushEngine) : null;
+    if (provider && typeof provider.refreshProbe === "function") {
+      await provider.refreshProbe().catch(() => {});
+    }
+    const probe = provider ? provider.probe() : null;
+    const pushSessCtx =
+      provider && pushTargetId && typeof provider?.resolveSessionContext === "function"
+        ? provider.resolveSessionContext(pushTargetId)
+        : null;
+    const useAcpPush = Boolean(
+      provider && pushTargetId && (probe?.transport === "acp" || this.acpManager.hasSession(pushTargetId))
+    );
+    const effectivePushCwd =
+      resolvedCwd ||
+      reg?.workspace ||
+      pushSessCtx?.cwd ||
+      (provider && pushTargetId && typeof provider?.resolveSessionCwd === "function"
+        ? provider.resolveSessionCwd(pushTargetId)
+        : "") ||
+      this.defaultCwd;
+
+    // 1. Handle standalone or pre-send interrupt before anything else
+    if (effectiveDeliveryMode === "interrupt" && provider) {
+      const liveBeforeInt = await this._inspectLiveSessionState({
+        engine: pushEngine,
+        sessionId: pushTargetId,
+        targetAgent: reg ? reg.agentId : "",
+        provider,
+        useAcp: useAcpPush,
+        checkExternalBusy: true,
+      });
+      const intRes = await this._interruptSessionAndSettle({
+        engine: pushEngine,
+        sessionId: pushTargetId,
+        targetAgent: reg ? reg.agentId : "",
+        provider,
+        probe,
+        useAcp: useAcpPush,
+        cwd: effectivePushCwd,
+        strictProjectWindow: Boolean(resolvedCwd || reg?.workspace),
+        existingTasks: liveBeforeInt.existingTasks,
+        extBusy: liveBeforeInt.extBusy,
+        reason: title || (isInterruptOnly ? "Interrupted via agent_notify" : "Interrupted by agent_notify redirect"),
+      });
+      interruptedTaskIds = intRes.interruptedTaskIds;
+      externalInterrupted = intRes.externalInterrupted;
+      settleWaitMs = intRes.settle?.waitedMs || 0;
+      if (intRes.cancelTransport) transport = intRes.cancelTransport;
+
+      if (isInterruptOnly) {
+        await this.audit({
+          tool: "agent_notify",
+          action: "interrupt",
+          toAgent: reg ? reg.agentId : cleanTo,
+          fromAgent: resolvedFromAgent || undefined,
+          interruptedTaskIds,
+          externalInterrupted,
+          transport: transport || probe?.transport || undefined,
         });
-        if (permRes.ok) {
-          const latestTask = this.store.getTask(task_id) || existingTaskBefore;
-          await this.audit({
-            tool: "agent_notify",
-            action: "send",
+        this.emitChange({
+          type: "session_interrupted",
+          engine: pushEngine || reg?.engine || "custom",
+          sessionId: pushEngine && pushTargetId ? `${pushEngine}:${pushTargetId}` : reg ? reg.agentId : cleanTo,
+          interruptedTaskIds,
+          externalInterrupted,
+        });
+        return this._withPiggyback(
+          {
+            ok: true,
+            action: "interrupt",
             toAgent: reg ? reg.agentId : cleanTo,
-            fromAgent: resolvedFromAgent || undefined,
+            ...(pushTargetId ? { sessionId: pushTargetId } : {}),
+            interrupted: Boolean(interruptedTaskIds.length > 0 || externalInterrupted),
+            ...(interruptedTaskIds.length > 0 ? { interruptedTaskIds } : {}),
+            ...(externalInterrupted ? { externalInterrupted: true } : {}),
+            settleWaitMs,
+            ...(transport || probe?.transport ? { transport: transport || probe?.transport } : {}),
+          },
+          resolvedFromAgent
+        );
+      }
+    } else if (isInterruptOnly) {
+      // Custom/registered agent without live provider: cancel any matching Hub tasks.
+      const existingTasks = this._findMatchingActiveTasks({
+        engine: pushEngine || reg?.engine || "",
+        sessionId: pushTargetId,
+        targetAgent: reg ? reg.agentId : cleanTo,
+      });
+      interruptedTaskIds = await this._cancelTasksList(
+        existingTasks,
+        null,
+        title || "Interrupted via agent_notify"
+      );
+      return this._withPiggyback(
+        {
+          ok: true,
+          action: "interrupt",
+          toAgent: reg ? reg.agentId : cleanTo,
+          interrupted: interruptedTaskIds.length > 0,
+          ...(interruptedTaskIds.length > 0 ? { interruptedTaskIds } : {}),
+        },
+        resolvedFromAgent
+      );
+    }
+
+    // 2. Resolve pending approvals / interactive questions (ACP, Codex RPC, OpenCode SSE, Pi, Antigravity Connect-RPC)
+    if (effectiveDeliveryMode !== "interrupt") {
+      const matchingWaitingTask =
+        existingTaskBefore?.status === "input_required"
+          ? existingTaskBefore
+          : pushTargetId
+          ? this._findMatchingActiveTasks({ engine: pushEngine, sessionId: pushTargetId }).find(
+              (t) => t.status === "input_required"
+            ) || null
+          : null;
+      const interactionRes = await this._tryResolveWaitingInteraction({
+        taskId: matchingWaitingTask?.taskId || task_id,
+        engine: pushEngine || matchingWaitingTask?.engine || existingTaskBefore?.engine || "",
+        sessionId: pushTargetId || matchingWaitingTask?.sessionId || existingTaskBefore?.sessionId || "",
+        message,
+        provider,
+        existingTask: matchingWaitingTask || existingTaskBefore,
+        isLiveWaiting: Boolean(matchingWaitingTask) || (pushEngine === "antigravity" && Boolean(pushTargetId) && parsePermissionReplyMessage(message, []).matched),
+      });
+      if (interactionRes?.resolved) {
+        const latestTask = interactionRes.task;
+        await this.audit({
+          tool: "agent_notify",
+          action: mode,
+          toAgent: reg ? reg.agentId : cleanTo,
+          fromAgent: resolvedFromAgent || undefined,
+          delivery: "push",
+          transport: interactionRes.transport,
+          taskId: latestTask?.taskId || task_id || undefined,
+        });
+        return this._withPiggyback(
+          {
+            ok: true,
+            action: mode,
+            toAgent: reg ? reg.agentId : cleanTo,
+            ...(latestTask?.sessionId || pushTargetId ? { sessionId: latestTask?.sessionId || pushTargetId } : {}),
             delivery: "push",
-            transport: "acp",
-            taskId: task_id,
-          });
-          return this._withPiggyback(
-            {
-              ok: true,
-              action: "send",
-              toAgent: reg ? reg.agentId : cleanTo,
-              ...(latestTask.sessionId ? { sessionId: latestTask.sessionId } : {}),
-              delivery: "push",
-              transport: "acp",
-              foregroundVisible: false,
-              resumed: true,
-              task: this._formatTaskView(latestTask),
-            },
-            resolvedFromAgent
-          );
-        }
+            transport: interactionRes.transport,
+            foregroundVisible: Boolean(interactionRes.foregroundVisible),
+            resumed: true,
+            ...(interactionRes.interactionType ? { interactionResolved: interactionRes.interactionType } : {}),
+            ...(latestTask ? { task: this._formatTaskView(latestTask) } : {}),
+          },
+          resolvedFromAgent
+        );
       }
     }
 
+    const deliveryPrefix =
+      resolvedSender || resolvedReplyTo
+        ? `[${[
+            resolvedSender ? `from: ${resolvedSender}` : "",
+            resolvedReplyTo ? `reply_to: ${resolvedReplyTo}` : "",
+          ]
+            .filter(Boolean)
+            .join(" | ")}] `
+        : "";
+    const cuaReplySuffix =
+      probe?.transport === "cua_ui" && resolvedReplyTo
+        ? formatCuaMcpCallbackHint({ taskId: existingTaskBefore?.taskId || task_id || "", replyTo: resolvedReplyTo })
+        : "";
+    const formattedNotifyMessage = `${deliveryPrefix}${message}${cuaReplySuffix}`;
+
+    const enqueueNotifyFallback = ({ priority = "normal", fallbackReason = "", hint = "", activeTasks = [] } = {}) => {
+      const qKey = buildSessionQueueKey(
+        pushEngine,
+        pushTargetId,
+        pushTargetId ? "" : reg ? reg.agentId : cleanTo
+      );
+      if (!qKey) return false;
+      const activeBlocker =
+        activeTasks.find((t) => t.status === "working" || t.status === "input_required") || activeTasks[0] || null;
+      const caps = resolveSessionControlCapabilities({ engine: pushEngine, probe, useAcp: useAcpPush });
+      queuedTask = this.store.createTask({
+        engine: pushEngine,
+        targetAgent: reg ? reg.agentId : formatShortAgentId(pushEngine, pushTargetId || cleanTo),
+        fromAgent: resolvedFromAgent,
+        fromSession: resolvedFromSession,
+        replyTo: resolvedReplyTo,
+        sessionId: pushTargetId,
+        title: title || (resolvedSender ? `Message from ${resolvedSender}` : "Agent Notification"),
+        prompt: message,
+        cwd: effectivePushCwd,
+        status: "queued",
+        statusMessage:
+          priority === "high"
+            ? `Priority-queued steer message for ${pushEngine} session`
+            : `Queued message waiting for ${pushEngine} session to become idle`,
+        ttlMs: DEFAULT_TASK_TTL_MS,
+        remoteStopSupported: useAcpPush ? true : caps.interruptSupported,
+        queuedDispatch: {
+          queueKey: qKey,
+          priority,
+          deliveryKind: "notify",
+          deliveryMode: "auto",
+          targetKind: reg ? "registered" : "session",
+          targetAgent: reg ? reg.agentId : formatShortAgentId(pushEngine, pushTargetId || cleanTo),
+          engine: pushEngine,
+          sessionId: pushTargetId,
+          prompt: message,
+          message: formattedNotifyMessage,
+          cwd: effectivePushCwd,
+          title: title || (resolvedSender ? `Message from ${resolvedSender}` : "Agent Notification"),
+          asUser: as_user !== false,
+          headless: false,
+          useAcp: useAcpPush,
+          sender: resolvedSender,
+          replyTo: resolvedReplyTo,
+          fromAgent: resolvedFromAgent,
+          ttlMs: DEFAULT_TASK_TTL_MS,
+          blockingTaskId: activeBlocker?.taskId || "",
+        },
+      });
+      queuePosition = this._enqueueToSessionQueue(qKey, queuedTask.taskId, { priority });
+      if (priority === "high") queuePriority = "high";
+      this._ensureMonitorTimer();
+      delivery = "queue";
+      transport = useAcpPush ? "acp" : probe?.transport || "";
+      foregroundVisible = useAcpPush ? false : probe?.foregroundPush;
+      queued = true;
+      if (fallbackReason) steerFallback = fallbackReason;
+      if (hint) steerHint = hint;
+      return true;
+    };
+
     let pushBaseline = null;
     let pushPid = null;
-    if (pushEngine && this.providers.has(pushEngine)) {
-      const provider = this.providers.get(pushEngine);
-      if (typeof provider.refreshProbe === "function") {
-        await provider.refreshProbe().catch(() => {});
+    if (provider) {
+      const shouldCheckLiveState =
+        effectiveDeliveryMode === "steer" ||
+        effectiveDeliveryMode === "queue" ||
+        (effectiveDeliveryMode === "auto" && !shouldResumeTask && Boolean(pushTargetId));
+      const liveState = shouldCheckLiveState
+        ? await this._inspectLiveSessionState({
+            engine: pushEngine,
+            sessionId: pushTargetId,
+            targetAgent: reg ? reg.agentId : "",
+            provider,
+            useAcp: useAcpPush,
+            checkExternalBusy: effectiveDeliveryMode === "steer" || effectiveDeliveryMode === "queue",
+            refreshActiveTasks: effectiveDeliveryMode === "steer" || effectiveDeliveryMode === "queue",
+          })
+        : { existingTasks: [], busyTasks: [], waitingTasks: [], isBusy: false, isWaiting: false, acpBusy: false, extBusy: false };
+
+      let handledBySteerOrQueue = false;
+
+      if (effectiveDeliveryMode === "steer" && liveState.isBusy) {
+        if (liveState.isWaiting) {
+          handledBySteerOrQueue = enqueueNotifyFallback({
+            priority: "high",
+            fallbackReason: "waiting_interaction",
+            hint: "Session is waiting for approval or user input; send an approval/answer or pass delivery_mode='interrupt'.",
+            activeTasks: liveState.existingTasks,
+          });
+        } else if (!useAcpPush && typeof provider.steer === "function") {
+          const activePrimary = liveState.busyTasks[0] || liveState.existingTasks[0] || null;
+          const steerRes = await provider
+            .steer({
+              targetId: pushTargetId,
+              title: title || (resolvedSender ? `Steer from ${resolvedSender}` : "Steering Guidance"),
+              message: formattedNotifyMessage,
+              cwd: effectivePushCwd,
+              strictProjectWindow: Boolean(resolvedCwd || reg?.workspace),
+              asUser: as_user !== false,
+              fromAgent: resolvedFromAgent || "",
+              ...(pushSessCtx?.bin ? { bin: pushSessCtx.bin } : {}),
+              ...(pushSessCtx?.env ? { env: pushSessCtx.env } : {}),
+            })
+            .catch(() => ({ supported: false, reason: "steer_call_failed" }));
+          if (steerRes && steerRes.supported !== false && steerRes.delivered) {
+            delivery = "push";
+            pushOutput = steerRes.output || "";
+            pushPid = steerRes.pid || null;
+            transport = steerRes.transport || probe?.transport || "";
+            foregroundVisible = steerRes.foregroundVisible;
+            steered = steerRes.steered !== false;
+            steerStrategy = steerRes.steerStrategy || resolveSessionControlCapabilities({ engine: pushEngine, probe }).steerStrategy;
+            steerTargetTaskId = steerRes.targetTaskId || activePrimary?.taskId || "";
+            if (!steered && steerRes.queued) queued = true;
+            handledBySteerOrQueue = true;
+          }
+        }
+        if (!handledBySteerOrQueue) {
+          handledBySteerOrQueue = enqueueNotifyFallback({
+            priority: "high",
+            fallbackReason: "priority_queue",
+            hint: formatSteerFallbackHint({
+              engine: pushEngine,
+              transport: useAcpPush ? "acp" : probe?.transport || pushEngine,
+            }),
+            activeTasks: liveState.existingTasks,
+          });
+        }
+      } else if (effectiveDeliveryMode === "queue" && liveState.isBusy) {
+        const nativeQ = this._isNativeQueueEligible({
+          engine: pushEngine,
+          sessionId: pushTargetId,
+          probe,
+          headless: false,
+          activeTasks: liveState.existingTasks,
+          deliveryMode: "queue",
+        });
+        if (!nativeQ) {
+          handledBySteerOrQueue = enqueueNotifyFallback({
+            priority: "normal",
+            activeTasks: liveState.existingTasks,
+          });
+        }
+      } else if (effectiveDeliveryMode === "auto" && !shouldResumeTask && liveState.isBusy) {
+        // Prevent spawning colliding concurrent one-shot CLI --resume or overlapping ACP prompts!
+        const hasCollidingCli = liveState.busyTasks.some((t) => Boolean(t.pid)) &&
+          !this._isNativeQueueEligible({
+            engine: pushEngine,
+            sessionId: pushTargetId,
+            probe,
+            headless: false,
+            activeTasks: liveState.existingTasks,
+            deliveryMode: "auto",
+          });
+        if (liveState.acpBusy || hasCollidingCli) {
+          handledBySteerOrQueue = enqueueNotifyFallback({
+            priority: "normal",
+            activeTasks: liveState.existingTasks,
+          });
+        }
       }
-      const probe = provider.probe();
-      const pushSessCtx =
-        pushTargetId && typeof provider?.resolveSessionContext === "function"
-          ? provider.resolveSessionContext(pushTargetId)
-          : null;
-      if (pushTargetId && (probe.transport === "acp" || this.acpManager.hasSession(pushTargetId))) {
+
+      if (!handledBySteerOrQueue && useAcpPush) {
         const acpTask = this.store.createTask({
           engine: pushEngine,
           targetAgent: formatShortAgentId(pushEngine, pushTargetId),
@@ -3104,7 +4185,7 @@ export class AgentHub {
           sessionId: pushTargetId,
           title: title || "ACP notification",
           prompt: message,
-          cwd: resolvedCwd || reg?.workspace || pushSessCtx?.cwd || this.defaultCwd,
+          cwd: effectivePushCwd,
           ttlMs: DEFAULT_TASK_TTL_MS,
           remoteStopSupported: true,
         });
@@ -3120,15 +4201,7 @@ export class AgentHub {
         delivery = "push";
         transport = "acp";
         foregroundVisible = false;
-      } else if (probe.available && provider.pushMessage && (pushTargetId || probe.windowDetected)) {
-        const effectivePushCwd =
-          resolvedCwd ||
-          reg?.workspace ||
-          pushSessCtx?.cwd ||
-          (pushTargetId && typeof provider?.resolveSessionCwd === "function"
-            ? provider.resolveSessionCwd(pushTargetId)
-            : "") ||
-          this.defaultCwd;
+      } else if (!handledBySteerOrQueue && probe?.available && provider.pushMessage && (pushTargetId || probe.windowDetected)) {
         if (pushTargetId) {
           this._recordSessionIndex({
             engine: pushEngine,
@@ -3140,21 +4213,13 @@ export class AgentHub {
         const preBaseline =
           typeof provider.captureBaseline === "function" ? provider.captureBaseline(pushTargetId) : null;
         try {
-          const deliveryPrefix =
-            resolvedSender || resolvedReplyTo
-              ? `[${[
-                  resolvedSender ? `from: ${resolvedSender}` : "",
-                  resolvedReplyTo ? `reply_to: ${resolvedReplyTo}` : "",
-                ]
-                  .filter(Boolean)
-                  .join(" | ")}] `
-              : "";
           const pushRes = await provider.pushMessage({
             targetId: pushTargetId,
             title: title || (resolvedSender ? `Message from ${resolvedSender}` : "Agent Notification"),
-            message: `${deliveryPrefix}${message}`,
+            message: formattedNotifyMessage,
             cwd: effectivePushCwd,
             strictProjectWindow: Boolean(resolvedCwd || reg?.workspace),
+            deliveryMode: effectiveDeliveryMode,
             asUser: as_user !== false,
             fromAgent: resolvedFromAgent || "",
             ...(pushSessCtx?.bin ? { bin: pushSessCtx.bin } : {}),
@@ -3167,6 +4232,11 @@ export class AgentHub {
           pushPid = pushRes?.pid || null;
           transport = pushRes?.transport || "";
           foregroundVisible = pushRes?.foregroundVisible;
+          if (pushRes?.steered) {
+            steered = true;
+            steerStrategy = pushRes.steerStrategy || steerStrategy;
+            steerTargetTaskId = pushRes.targetTaskId || steerTargetTaskId;
+          }
           if (pushRes?.sessionId) {
             this._recordSessionIndex({
               engine: pushEngine,
@@ -3190,8 +4260,8 @@ export class AgentHub {
           pushError = err instanceof Error ? err.message : String(err);
           delivery = "inbox_fallback";
         }
-      } else {
-        pushError = probe.issue
+      } else if (!handledBySteerOrQueue) {
+        pushError = probe?.issue
           ? `Engine '${pushEngine}' unavailable for push (${probe.issue}): ${probe.nextStep || probe.detail || ""}`.trim()
           : `Engine '${pushEngine}' unavailable for push`;
         delivery = "inbox_fallback";
@@ -3199,7 +4269,7 @@ export class AgentHub {
     }
 
     let inboxEntry = null;
-    if (delivery !== "push") {
+    if (delivery !== "push" && delivery !== "queue") {
       inboxEntry = this.store.enqueueMessage({
         toAgent: reg ? reg.agentId : cleanTo,
         fromAgent: resolvedFromAgent || "external",
@@ -3210,8 +4280,8 @@ export class AgentHub {
       });
     }
 
-    let updatedTask = null;
-    if (shouldResumeTask) {
+    let updatedTask = queuedTask;
+    if (shouldResumeTask && delivery !== "queue") {
       updatedTask = this.store.updateTask(task_id, {
         status: "working",
         statusMessage: `Input supplied by ${resolvedFromAgent || "caller"}`,
@@ -3227,20 +4297,25 @@ export class AgentHub {
 
     await this.audit({
       tool: "agent_notify",
-      action: "send",
+      action: mode,
       toAgent: reg ? reg.agentId : cleanTo,
       fromAgent: resolvedFromAgent || undefined,
       delivery,
+      ...(steered ? { steered: true, steerStrategy } : {}),
+      ...(queued ? { queued: true, queuePosition } : {}),
+      ...(interruptedTaskIds.length > 0 || externalInterrupted ? { interrupted: true, interruptedTaskIds } : {}),
       transport: transport || undefined,
       foregroundVisible: typeof foregroundVisible === "boolean" ? foregroundVisible : undefined,
-      taskId: task_id || undefined,
+      taskId: updatedTask?.taskId || task_id || undefined,
     });
 
     this.emitChange({
-      type: "session_notified",
+      type: queued ? "task_queued" : "session_notified",
       engine: pushEngine || reg?.engine || "custom",
       sessionId: pushEngine && pushTargetId ? `${pushEngine}:${pushTargetId}` : reg ? reg.agentId : cleanTo,
       delivery,
+      ...(steered ? { steered: true } : {}),
+      ...(queued ? { queued: true, queuePosition } : {}),
       ...(transport ? { transport } : {}),
       ...(typeof foregroundVisible === "boolean" ? { foregroundVisible } : {}),
     });
@@ -3248,10 +4323,39 @@ export class AgentHub {
     return this._withPiggyback(
       {
         ok: true,
-        action: "send",
+        action: mode,
         toAgent: reg ? reg.agentId : cleanTo,
         ...(pushTargetId ? { sessionId: pushTargetId } : {}),
         delivery,
+        ...(steered
+          ? {
+              steered: true,
+              ...(steerStrategy ? { steerStrategy } : {}),
+              ...(steerTargetTaskId ? { targetTaskId: steerTargetTaskId } : {}),
+            }
+          : {}),
+        ...(steerFallback
+          ? {
+              steerSupported: false,
+              steerFallback,
+              ...(steerHint ? { hint: steerHint } : {}),
+            }
+          : {}),
+        ...(queued
+          ? {
+              queued: true,
+              ...(queuePosition ? { queuePosition } : {}),
+              ...(queuePriority ? { priority: queuePriority } : {}),
+            }
+          : {}),
+        ...(interruptedTaskIds.length > 0 || externalInterrupted
+          ? {
+              interrupted: true,
+              ...(interruptedTaskIds.length > 0 ? { interruptedTaskIds } : {}),
+              ...(externalInterrupted ? { externalInterrupted: true } : {}),
+              ...(settleWaitMs ? { settleWaitMs } : {}),
+            }
+          : {}),
         ...(transport ? { transport } : {}),
         ...(typeof foregroundVisible === "boolean" ? { foregroundVisible } : {}),
         ...(pushOutput ? { pushOutput } : {}),
@@ -3261,6 +4365,225 @@ export class AgentHub {
       },
       resolvedFromAgent
     );
+  }
+  async prewarmEngine(engine, { cwd = "" } = {}) {
+    const cleanEngine = normalizeEngineName(engine);
+    if (!cleanEngine) return { ok: false, warmed: false };
+    const provider = this.providers.get(cleanEngine);
+    if (!provider || typeof provider.prewarm !== "function") {
+      return { ok: true, warmed: false, engine: cleanEngine };
+    }
+    try {
+      const res = await provider.prewarm({ cwd: cwd || this.defaultCwd || "" });
+      return { ok: true, engine: cleanEngine, ...(res && typeof res === "object" ? res : {}) };
+    } catch {
+      return { ok: false, warmed: false, engine: cleanEngine };
+    }
+  }
+
+  async launchEngine(engine, { cwd = "", waitReadyMs = 7000, pollIntervalMs = 500, ...launchOverrides } = {}) {
+    const cleanEngine = normalizeEngineName(engine);
+    if (!cleanEngine) {
+      throw createStructuredError("Missing target engine.", { issue: "not_installed" });
+    }
+    const existing = this._launchInFlight.get(cleanEngine);
+    if (existing) {
+      return await existing;
+    }
+    const provider = this.providers.get(cleanEngine) || null;
+    if (!provider) {
+      const availability = evaluateEngineAvailability({ engine: cleanEngine, installed: false, available: false });
+      throw createStructuredError(`Engine '${cleanEngine}' is not installed on this machine.`, {
+        engine: cleanEngine,
+        issue: availability.issue || "not_installed",
+        nextStep: availability.nextStep || "",
+      });
+    }
+    const runPromise = (async () => {
+      const res = await launchAgentEngine({
+        engine: cleanEngine,
+        provider,
+        homeDir: this.homeDir,
+        env: this._getEffectiveEnv(),
+        cwd: String(cwd || "").trim(),
+        waitReadyMs,
+        pollIntervalMs,
+        ...launchOverrides,
+        registerTimer: (timer) => {
+          if (this._closing) {
+            clearTimeout(timer);
+            return;
+          }
+          this._launchTimers.add(timer);
+        },
+        onStatusChange: (ev) => {
+          if (this._closing) return;
+          this._probeCache = { at: 0, value: null };
+          this.emitChange(ev || { type: "engine_status_changed", engine: cleanEngine, ready: true });
+        },
+      });
+      const nowMs = Date.now();
+      if (res.launched) {
+        this._remoteLaunched.set(cleanEngine, {
+          engine: cleanEngine,
+          pid: res.pid || null,
+          targetPath: res.targetPath || "",
+          targetLabel: res.targetLabel || "",
+          launchedAt: nowMs,
+          lastActivityAt: nowMs,
+        });
+        this._ensureIdleSweepTimer();
+      } else if (res.alreadyRunning) {
+        this.touchEngineActivity(cleanEngine, nowMs);
+      }
+      this._probeCache = { at: 0, value: null };
+      this.emitChange({
+        type: "engine_launched",
+        engine: cleanEngine,
+        launched: Boolean(res.launched),
+        alreadyRunning: Boolean(res.alreadyRunning),
+        ready: Boolean(res.ready),
+      });
+      return res;
+    })();
+    this._launchInFlight.set(cleanEngine, runPromise);
+    try {
+      return await runPromise;
+    } finally {
+      if (this._launchInFlight.get(cleanEngine) === runPromise) {
+        this._launchInFlight.delete(cleanEngine);
+      }
+    }
+  }
+
+  touchEngineActivity(engine, atMs = Date.now()) {
+    const cleanEngine = normalizeEngineName(engine);
+    if (!cleanEngine) return;
+    const rec = this._remoteLaunched.get(cleanEngine);
+    if (rec && atMs > rec.lastActivityAt) {
+      rec.lastActivityAt = atMs;
+    }
+  }
+
+  setEngineActivityResolver(fn) {
+    this._engineLastActivityResolver = typeof fn === "function" ? fn : null;
+  }
+
+  getIdleAutoStopMinutes() {
+    return this._idleAutoStopMinutes;
+  }
+
+  setIdleAutoStopMinutes(minutes) {
+    this._idleAutoStopMinutes = normalizeAgentIdleStopMinutes(minutes, 0);
+    this._ensureIdleSweepTimer();
+    return this._idleAutoStopMinutes;
+  }
+
+  _ensureIdleSweepTimer() {
+    if (this._closing) return;
+    if (this._idleAutoStopMinutes <= 0 || this._remoteLaunched.size === 0) {
+      if (this._idleSweepTimer) {
+        clearInterval(this._idleSweepTimer);
+        this._idleSweepTimer = null;
+      }
+      return;
+    }
+    if (this._idleSweepTimer) return;
+    this._idleSweepTimer = setInterval(() => {
+      void this.sweepIdleLaunchedEngines().catch(() => {});
+    }, 60_000);
+    this._idleSweepTimer.unref?.();
+  }
+
+  _hasActiveTasksForEngine(cleanEngine) {
+    try {
+      const tasks = this.store.listTasks({ limit: 200 }) || [];
+      return tasks.some(
+        (t) =>
+          t &&
+          normalizeEngineName(t.engine) === cleanEngine &&
+          (t.status === "working" || t.status === "queued" || t.status === "input_required")
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  async stopEngine(engine, { reason = "manual", waitStopMs = 4000, pollIntervalMs = 400, ...stopOverrides } = {}) {
+    const cleanEngine = normalizeEngineName(engine);
+    if (!cleanEngine) {
+      throw createStructuredError("Missing target engine.", { issue: "not_installed" });
+    }
+    if (this._hasActiveTasksForEngine(cleanEngine)) {
+      throw createStructuredError(`Engine '${cleanEngine}' still has active running tasks.`, {
+        engine: cleanEngine,
+        issue: "busy",
+      });
+    }
+    const provider = this.providers.get(cleanEngine) || null;
+    if (!provider) {
+      throw createStructuredError(`Engine '${cleanEngine}' is not installed on this machine.`, {
+        engine: cleanEngine,
+        issue: "not_installed",
+      });
+    }
+    const launchRecord = this._remoteLaunched.get(cleanEngine) || null;
+    const res = await stopAgentEngine({
+      engine: cleanEngine,
+      provider,
+      launchRecord,
+      homeDir: this.homeDir,
+      env: this._getEffectiveEnv(),
+      waitStopMs,
+      pollIntervalMs,
+      ...stopOverrides,
+    });
+    if (res.stopped || res.alreadyStopped || res.requested) {
+      this._remoteLaunched.delete(cleanEngine);
+      this._ensureIdleSweepTimer();
+    }
+    this._probeCache = { at: 0, value: null };
+    this.emitChange({
+      type: "engine_stopped",
+      engine: cleanEngine,
+      reason,
+      stopped: Boolean(res.stopped || res.alreadyStopped),
+    });
+    return { ...res, reason };
+  }
+
+  async sweepIdleLaunchedEngines({ nowMs = Date.now(), ...stopOverrides } = {}) {
+    if (this._closing || this._idleAutoStopMinutes <= 0 || this._remoteLaunched.size === 0) {
+      return { checked: 0, stopped: [] };
+    }
+    const idleLimitMs = this._idleAutoStopMinutes * 60_000;
+    const entries = Array.from(this._remoteLaunched.values());
+    const stoppedEngines = [];
+    for (const rec of entries) {
+      const eng = rec.engine;
+      if (this._hasActiveTasksForEngine(eng)) {
+        rec.lastActivityAt = Math.max(rec.lastActivityAt, nowMs);
+        continue;
+      }
+      let effectiveLastMs = rec.lastActivityAt || rec.launchedAt || 0;
+      if (typeof this._engineLastActivityResolver === "function") {
+        try {
+          const diskLastMs = Number(this._engineLastActivityResolver(eng) || 0);
+          if (diskLastMs > effectiveLastMs) {
+            effectiveLastMs = diskLastMs;
+            rec.lastActivityAt = diskLastMs;
+          }
+        } catch {}
+      }
+      if (nowMs - effectiveLastMs < idleLimitMs) continue;
+      try {
+        const res = await this.stopEngine(eng, { reason: "idle_timeout", ...stopOverrides });
+        if (res.stopped || res.alreadyStopped || res.requested) {
+          stoppedEngines.push(eng);
+        }
+      } catch {}
+    }
+    return { checked: entries.length, stopped: stoppedEngines };
   }
 }
 

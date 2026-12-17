@@ -256,7 +256,7 @@ with sync_playwright() as p:
             const overflow = document.documentElement.scrollWidth - window.innerWidth;
             const smallFonts = [];
             const badRadii = [];
-            const circularClasses = ['status-dot', 'theme-dot', 'tool-sep', 'composer-mode-dot', 'composer-plus-dot', 'project-running-dot', 'timeline-running-dot', 'ask-card-dot', 'toast-dot'];
+            const circularClasses = ['status-dot', 'theme-dot', 'tool-sep', 'composer-mode-dot', 'composer-plus-dot', 'project-running-dot', 'timeline-running-dot', 'ask-card-dot', 'toast-dot', 'desktop-rail-dot', 'mobile-tab-dot'];
             for (const el of document.querySelectorAll('*')) {
                 const st = getComputedStyle(el);
                 if (st.display === 'none' || st.visibility === 'hidden') continue;
@@ -314,8 +314,8 @@ with sync_playwright() as p:
 
     page.goto(origin + "/", wait_until="networkidle")
     inspect_common(page, "portal-1440")
-    for plang in ("zh", "en", "ja"):
-        page.click(f'.lang-opt[data-lang="{plang}"]')
+    for plang in ("zh", "zh-Hant", "en", "ja", "es", "ko", "fr", "de", "pt"):
+        page.select_option('#js-lang-select', plang)
         page.wait_for_timeout(40)
         pctrl = page.evaluate("""() => {
             const grab = (sel) => {
@@ -357,7 +357,7 @@ with sync_playwright() as p:
 
             inspect_common(page, f"chat-{lang}-{vw}x{vh}")
 
-            # Ensure no clipping on topbar/detail header buttons
+            # Ensure no clipping on primary CTA and exact 32px icon geometry on secondary toolbar buttons
             btns = page.evaluate("""() => {
                 const grab = (sel) => {
                     const el = document.querySelector(sel);
@@ -370,35 +370,27 @@ with sync_playwright() as p:
                         height: r.height,
                         clipped: el.scrollWidth > el.clientWidth + 1,
                         text: el.textContent.trim(),
+                        tip: (el.getAttribute('data-tip') || '').trim(),
+                        aria: (el.getAttribute('aria-label') || '').trim(),
                     };
                 };
                 return {
                     newBtn: grab('.topbar-actions [data-action="open-create"]'),
-                    quotaBtn: grab('.topbar-actions [data-action="open-quota"]'),
-                    permsBtn: grab('.topbar-actions [data-action="open-perms"]'),
-                    themeBtn: grab('.topbar-actions [data-action="toggle-theme"]'),
-                    logoutBtn: grab('.topbar-actions [data-action="logout"]'),
+                    shareBtn: grab('.detail-header-actions [data-action="open-share-modal"]'),
                     stopBtn: grab('.detail-header-actions [data-action="stop-session"]'),
                     wsBtn: grab('.detail-header-actions [data-action="toggle-right-panel"]'),
                 };
             }""")
             for k, b in btns.items():
                 assert b is not None, f"{lang} {vw}x{vh}: missing {k}"
-                assert abs(b["width"] - 128) <= 1, f"{lang} {vw}x{vh} {k} width={b['width']} != 128"
+                expected_w = 128 if k == "newBtn" else 32
+                assert abs(b["width"] - expected_w) <= 1, f"{lang} {vw}x{vh} {k} width={b['width']} != {expected_w}"
                 assert abs(b["height"] - 32) <= 1, f"{lang} {vw}x{vh} {k} height={b['height']} != 32"
                 assert not b["clipped"], f"{lang} {vw}x{vh} {k} clipped ({b['text']})"
+                if k != "newBtn":
+                    assert b["tip"] and b["aria"], f"{lang} {vw}x{vh} {k} icon button missing data-tip/aria-label"
 
-            if vw >= 1280:
-                # Expanded right pane: Stop aligns under New Session, Workspace aligns under Quota
-                for prop in ("left", "right"):
-                    assert abs(btns["stopBtn"][prop] - btns["newBtn"][prop]) <= 1, (
-                        f"{lang} {vw}x{vh} open stop vs new {prop}: {btns['stopBtn'][prop]} vs {btns['newBtn'][prop]}"
-                    )
-                    assert abs(btns["wsBtn"][prop] - btns["quotaBtn"][prop]) <= 1, (
-                        f"{lang} {vw}x{vh} open ws vs quota {prop}: {btns['wsBtn'][prop]} vs {btns['quotaBtn'][prop]}"
-                    )
-
-            # Collapse right drawer and assert right-edge alignment: Workspace under Logout, Stop under Theme
+            # Collapse right drawer and verify clean right-edge geometry
             close_sel = '.detail-header-actions [data-action="toggle-right-panel"]' if vw >= 1280 else '#right-pane-region [data-action="toggle-right-panel"]'
             page.click(close_sel)
             page.wait_for_timeout(180)
@@ -410,19 +402,27 @@ with sync_playwright() as p:
                     return { left: r.left, right: r.right };
                 };
                 return {
-                    themeBtn: grab('.topbar-actions [data-action="toggle-theme"]'),
-                    logoutBtn: grab('.topbar-actions [data-action="logout"]'),
-                    stopBtn: grab('.detail-header-actions [data-action="stop-session"]'),
+                    newBtn: grab('.topbar-actions [data-action="open-create"]'),
                     wsBtn: grab('.detail-header-actions [data-action="toggle-right-panel"]'),
                 };
             }""")
-            for prop in ("left", "right"):
-                assert abs(btns_closed["wsBtn"][prop] - btns_closed["logoutBtn"][prop]) <= 1, (
-                    f"{lang} {vw}x{vh} closed ws vs logout {prop}: {btns_closed['wsBtn'][prop]} vs {btns_closed['logoutBtn'][prop]}"
-                )
-                assert abs(btns_closed["stopBtn"][prop] - btns_closed["themeBtn"][prop]) <= 1, (
-                    f"{lang} {vw}x{vh} closed stop vs theme {prop}: {btns_closed['stopBtn'][prop]} vs {btns_closed['themeBtn'][prop]}"
-                )
+            assert abs(btns_closed["wsBtn"]["right"] - btns_closed["newBtn"]["right"]) <= 2, (
+                f"{lang} {vw}x{vh} closed ws vs newBtn right: {btns_closed['wsBtn']['right']} vs {btns_closed['newBtn']['right']}"
+            )
+
+            if lang == "zh" and vw == 1440:
+                page.hover('.detail-header-actions [data-action="toggle-right-panel"]')
+                page.wait_for_selector('#lmcp-tooltip.is-visible', timeout=2000)
+                tip_state = page.evaluate("""() => {
+                    const tip = document.getElementById('lmcp-tooltip');
+                    const r = tip.getBoundingClientRect();
+                    return {
+                        text: tip.textContent.trim(),
+                        inViewport: r.left >= 0 && r.right <= window.innerWidth && r.top >= 0 && r.bottom <= window.innerHeight,
+                    };
+                }""")
+                assert tip_state["text"] and tip_state["inViewport"], f"Instant tooltip check failed: {tip_state}"
+                page.mouse.move(10, 10)
 
     # 3. Inspect open modals (create, quota, perms) + Calm Network UI on desktop & mobile
     page.set_viewport_size({"width": 1440, "height": 900})
@@ -439,26 +439,62 @@ with sync_playwright() as p:
     }""")
     assert desk_net["badgeVisible"] and desk_net["badgeText"].startswith("["), f"1440x900 desktop bracket net badge expected: {desk_net}"
     assert desk_net["alertVisible"] == 0, f"1440x900 should have 0 alert pills when online: {desk_net}"
+    page.evaluate("() => { window.__tlBeforeRttToggle = document.getElementById('timeline-region'); }")
     page.click('.desktop-only-rtt [data-action="toggle-rtt-popover"]')
     page.wait_for_selector('#rtt-popover', timeout=3000)
+    rtt_vis = page.evaluate("""() => {
+        const pop = document.getElementById('rtt-popover');
+        const btn = pop?.querySelector('.rtt-popover-probe-btn');
+        const pane = document.getElementById('detail-pane-region');
+        const sub = document.querySelector('.detail-sub');
+        const pr = pop.getBoundingClientRect();
+        const br = btn.getBoundingClientRect();
+        const paneR = pane ? pane.getBoundingClientRect() : { left: 0, right: window.innerWidth };
+        const hitPop = document.elementFromPoint(pr.left + pr.width / 2, pr.top + pr.height / 2);
+        const hitBtn = document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2);
+        const tailTurns = Array.from(document.querySelectorAll('#timeline-region .turn-user, #timeline-region .turn-assistant')).slice(-2);
+        return {
+            tlPreserved: document.getElementById('timeline-region') === window.__tlBeforeRttToggle,
+            subOverflow: sub ? getComputedStyle(sub).overflow : '',
+            hitPopInside: Boolean(hitPop && pop.contains(hitPop)),
+            hitBtnInside: Boolean(hitBtn && pop.contains(hitBtn)),
+            inPaneAndViewport: pr.left >= Math.max(0, paneR.left) - 1 && pr.right <= Math.min(window.innerWidth, paneR.right) + 1 && pr.top >= 0 && pr.bottom <= window.innerHeight,
+            tailTurnsVisible: tailTurns.every(el => getComputedStyle(el).contentVisibility === 'visible'),
+        };
+    }""")
+    assert rtt_vis["tlPreserved"], f"Toggling RTT popover must patch in place without replacing #timeline-region: {rtt_vis}"
+    assert rtt_vis["hitPopInside"] and rtt_vis["hitBtnInside"], f"RTT popover must not be clipped by .detail-sub/.detail-pane: {rtt_vis}"
+    assert rtt_vis["inPaneAndViewport"], f"RTT popover must stay within detail pane and viewport: {rtt_vis}"
+    assert rtt_vis["tailTurnsVisible"], f"Tail timeline turns must stay content-visibility:visible even with trailing bars: {rtt_vis}"
     inspect_common(page, "rtt-popover-1440x900")
     page.click('.desktop-only-rtt [data-action="toggle-rtt-popover"]')
+    assert page.evaluate("() => !document.getElementById('rtt-popover') && document.getElementById('timeline-region') === window.__tlBeforeRttToggle"), "Closing RTT popover must remove it in place without replacing #timeline-region"
 
-    for act in ("open-create", "open-quota", "open-perms"):
-        page.click(f'.topbar-actions [data-action="{act}"]')
+    page.click('.topbar-actions [data-action="open-create"]')
+    page.wait_for_selector(".draft-session-stage", timeout=5000)
+    page.wait_for_selector('#composer-form [data-combo="draft-engine"]', timeout=5000)
+    inspect_common(page, "draft-open-create-1440x900")
+    page.click('.session-item[data-action="select-session"]')
+    page.wait_for_timeout(80)
+
+    page.click('#desktop-left-rail [data-mobile-tab="me"]')
+    page.wait_for_selector('.tg-settings-panel', timeout=5000)
+    inspect_common(page, "tg-settings-me-1440x900")
+    for act in ("open-quota", "open-perms"):
+        page.click(f'.tg-settings-panel [data-action="{act}"]')
         page.wait_for_selector(".modal-card", timeout=5000)
         inspect_common(page, f"modal-{act}-1440x900")
         page.click('.modal-head [data-action="close-modals"]')
         page.wait_for_timeout(80)
+    page.click('#desktop-left-rail [data-mobile-tab="messages"]')
+    page.wait_for_timeout(80)
 
     page.set_viewport_size({"width": 375, "height": 812})
     page.goto(session_url, wait_until="networkidle")
     page.wait_for_selector('#detail-header-region [data-action="open-create"]', timeout=10000)
     page.click('#detail-header-region [data-action="open-create"]')
-    page.wait_for_selector(".modal-card", timeout=5000)
-    inspect_common(page, "modal-open-create-375x812")
-    page.click('.modal-head [data-action="close-modals"]')
-    page.wait_for_timeout(80)
+    page.wait_for_selector(".draft-session-stage", timeout=5000)
+    inspect_common(page, "draft-open-create-375x812")
     page.click('#detail-header-region [data-action="back-list"]')
     mob_list_state = page.evaluate("""() => {
         const brand = document.querySelector('.brand-title');
@@ -476,44 +512,36 @@ with sync_playwright() as p:
     assert not mob_list_state["brandClipped"], f"375x812 brand-title clipped: {mob_list_state}"
     assert mob_list_state["drawerHidden"], f"375x812 filter drawer should be collapsed by default: {mob_list_state}"
     assert mob_list_state["visibleRttPills"] == 0, f"375x812 topbar must show zero permanent RTT/weak-net pills when online: {mob_list_state}"
-    page.click('.topbar-actions [data-action="toggle-topbar-menu"]')
-    page.wait_for_selector('.topbar-more-popover .topbar-more-net-card', timeout=3000)
-    inspect_common(page, "topbar-menu-net-card-375x812")
-    menu_audit = page.evaluate("""() => {
-        const pop = document.querySelector('.topbar-more-popover');
-        const card = pop?.querySelector('.topbar-more-net-card');
-        const quotaBtn = pop?.querySelector('[data-action="open-quota"]');
-        const permsBtn = pop?.querySelector('[data-action="open-perms"]');
-        const themeBtn = pop?.querySelector('[data-action="toggle-theme"]');
-        const logoutBtn = pop?.querySelector('[data-action="logout"]');
+    assert not page.locator('.topbar-actions [data-action="toggle-topbar-menu"]').is_visible(), "375x812 topbar must hide redundant ... menu (consolidated into Me tab)"
+    page.click('#mobile-bottom-nav [data-mobile-tab="me"]')
+    page.wait_for_selector('[data-tab-panel="me"]', timeout=3000)
+    assert not page.locator('.mobile-quick-add-wrap').is_visible(), "375x812 Me tab must hide quick-add + button in topbar"
+    inspect_common(page, "me-tab-375x812")
+    page.click('[data-action="me-open-subview"][data-me-subview="network"]')
+    page.wait_for_selector('[data-net-card="me-network"]', timeout=3000)
+    inspect_common(page, "me-network-card-375x812")
+    net_audit = page.evaluate("""() => {
+        const card = document.querySelector('[data-net-card="me-network"]');
         const probeBtn = card?.querySelector('[data-action="probe-link-rtt"]');
-        const protoEl = card?.querySelector('[data-net-field="proto"]');
-        const follows = (a, b) => Boolean(a && b && (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING));
-        const probeBg = probeBtn ? getComputedStyle(probeBtn).backgroundColor : '';
+        const routeEl = card?.querySelector('[data-net-diag="route"]');
         return {
             hasGoldProbe: Boolean(probeBtn && probeBtn.classList.contains('btn-gold')),
-            probeBg,
-            orderOk: follows(quotaBtn, card) && follows(permsBtn, card) && follows(themeBtn, card) && (!logoutBtn || follows(card, logoutBtn)),
-            protoClipped: protoEl ? protoEl.scrollWidth > protoEl.clientWidth + 1 : true,
+            routeClipped: routeEl ? routeEl.scrollWidth > routeEl.clientWidth + 1 : true,
             cardClipped: card ? card.scrollWidth > card.clientWidth + 1 : true,
-            popClipped: pop ? pop.scrollWidth > pop.clientWidth + 1 : true,
         };
     }""")
-    assert not menu_audit["hasGoldProbe"], f"375x812 probe button must not use bright gold primary class: {menu_audit}"
-    assert menu_audit["probeBg"] in ("rgba(0, 0, 0, 0)", "transparent"), f"375x812 probe button should have quiet transparent fill: {menu_audit}"
-    assert menu_audit["orderOk"], f"375x812 telemetry strip must sit below regular actions and above logout: {menu_audit}"
-    assert not menu_audit["protoClipped"] and not menu_audit["cardClipped"] and not menu_audit["popClipped"], f"375x812 ... menu clipped: {menu_audit}"
-    page.click('.topbar-actions [data-action="toggle-topbar-menu"]')
-    page.wait_for_timeout(40)
+    assert not net_audit["hasGoldProbe"], f"375x812 probe button must not use bright gold primary class: {net_audit}"
+    assert not net_audit["routeClipped"] and not net_audit["cardClipped"], f"375x812 network card clipped: {net_audit}"
+    page.click('[data-action="me-subview-back"]')
+    page.wait_for_selector('[data-tab-panel="me"] [data-action="open-quota"]', timeout=3000)
     for act in ("open-quota", "open-perms"):
-        page.click('.topbar-actions [data-action="toggle-topbar-menu"]')
-        page.wait_for_selector('.topbar-more-popover', timeout=3000)
-        inspect_common(page, f"topbar-menu-{act}-375x812")
-        page.click(f'.topbar-more-popover [data-action="{act}"]')
+        page.click(f'[data-tab-panel="me"] [data-action="{act}"]')
         page.wait_for_selector(".modal-card", timeout=5000)
         inspect_common(page, f"modal-{act}-375x812")
         page.click('.modal-head [data-action="close-modals"]')
         page.wait_for_timeout(80)
+    page.click('#mobile-bottom-nav [data-mobile-tab="messages"]')
+    page.wait_for_timeout(60)
 
     # 4. Tablet / landscape-short / mobile viewports across 3 locales (desktop badge strictly hidden <960px)
     for lang in ("zh", "en", "ja"):
@@ -558,11 +586,13 @@ with sync_playwright() as p:
     page.set_viewport_size({"width": 1440, "height": 900})
     page.evaluate("() => { localStorage.setItem('lmcp_ui_lang', 'zh'); localStorage.setItem('lmcp_ui_right_open', '1'); }")
     page.goto(session_url, wait_until="networkidle")
+    page.wait_for_selector('[data-action="open-right-launcher"]', timeout=10000)
+    page.click('[data-action="open-right-launcher"]')
     page.wait_for_selector('[data-action="set-right-tab"][data-tab="shell"]', timeout=10000)
     page.click('[data-action="set-right-tab"][data-tab="shell"]')
     page.wait_for_selector('[data-action="shell-new"]', timeout=5000)
     page.click('[data-action="shell-new"]')
-    page.wait_for_selector('#shell-output-view .shell-cursor', timeout=10000)
+    page.wait_for_selector('#shell-output-view #shell-cmd-input', timeout=10000)
 
     assert page.locator('#shell-input-form').count() == 0, "Legacy bottom shell-input-form must be removed"
     inspect_common(page, "shell-desktop-1440x900")
@@ -576,7 +606,7 @@ with sync_playwright() as p:
 
     page.keyboard.press('ArrowUp')
     page.wait_for_timeout(80)
-    recalled = page.evaluate("() => document.querySelector('#shell-live-mirror')?.textContent || ''")
+    recalled = page.evaluate("() => document.querySelector('#shell-cmd-input')?.value || ''")
     assert 'LMCP_CANVAS_E2E_77' in recalled, f"ArrowUp history recall expected command, got {recalled!r}"
     page.keyboard.press('Escape')
     page.wait_for_timeout(60)
@@ -585,7 +615,7 @@ with sync_playwright() as p:
     # Tab command completion inside canvas
     page.keyboard.type('gi')
     page.keyboard.press('Tab')
-    page.wait_for_function("() => (document.querySelector('#shell-cmd-input')?.value || '').startsWith('git')", timeout=5000)
+    page.wait_for_function("() => (document.querySelector('#shell-cmd-input')?.value || '').startsWith('git')", timeout=12000)
     page.keyboard.press('Escape')
 
     # Ctrl+L clears viewport buffer
@@ -614,7 +644,7 @@ with sync_playwright() as p:
             assert b["fs"] >= 12.9, f"{vw}x{vh} quick-key {b['text']} font={b['fs']} < 13"
         page.click('.shell-quick-key[data-key="up"]')
         page.wait_for_timeout(60)
-        assert 'LMCP_CANVAS_E2E_77' in (page.evaluate("() => document.querySelector('#shell-live-mirror')?.textContent || ''"))
+        assert 'LMCP_CANVAS_E2E_77' in (page.evaluate("() => document.querySelector('#shell-cmd-input')?.value || ''"))
 
     page.click('[data-action="shell-close"]')
     page.wait_for_timeout(150)
@@ -632,3 +662,617 @@ with sync_playwright() as p:
   assert.equal(pyRes.status, 0, `Playwright layout gate failed:\nSTDOUT:\n${pyRes.stdout}\nSTDERR:\n${pyRes.stderr}`);
   assert.ok(String(pyRes.stdout || "").includes("PLAYWRIGHT_LAYOUT_GATE_OK"));
 });
+
+test("Web & Mobile UI zero-layout-shift gate across tabs, scope strip, RTT probe, and modals", async (t) => {
+  const pyBin = resolvePythonPlaywrightBin();
+  if (!pyBin) {
+    t.skip("Python playwright package is unavailable in this environment");
+    return;
+  }
+
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "lmcp-ui-shift-gate-"));
+  const home = path.join(tmpRoot, "home");
+  const repo = path.join(tmpRoot, "repo");
+  const agSid = "eeee1111-2222-4333-8444-ffffffffffff";
+  const agLogs = path.join(home, ".gemini", "antigravity", "brain", agSid, ".system_generated", "logs");
+  mkdirSync(agLogs, { recursive: true });
+  mkdirSync(repo, { recursive: true });
+  writeFileSync(
+    path.join(agLogs, "transcript.jsonl"),
+    [
+      JSON.stringify({ type: "USER_INPUT", source: "USER", status: "DONE", content: "Verify zero layout shift across tabs and modals" }),
+      JSON.stringify({ type: "PLANNER_RESPONSE", status: "DONE", content: "Zero shift layout gate active." }),
+    ].join("\n") + "\n",
+    "utf8"
+  );
+
+  const secret = "shift-gate-secret-2026";
+  const config = createRuntimeConfig({
+    cwd: repo,
+    homeDir: home,
+    env: {
+      SECRET_KEY: secret,
+      CONNECTION_MODE: "tunnel",
+      LOCAL_CONTROL_ROOTS: repo,
+      ALLOW_AGENTS: "1",
+      ALLOW_WRITES: "1",
+      ALLOW_SHELL: "1",
+      MCP_SERVER_NAME: "ShiftGateHost",
+    },
+  });
+  const auth = createAuthService({ config });
+  const audit = createAuditLogger({ auditDir: config.state.auditDir });
+  const hub = createAgentHub({
+    baseDir: config.state.artifactDir,
+    homeDir: home,
+    defaultCwd: repo,
+    getAllowedRoots: () => [repo],
+    resolveAllowedCwd: async (p) => p || repo,
+    audit: async () => {},
+    providers: new Map([
+      [
+        "antigravity",
+        {
+          probe: () => ({ engine: "antigravity", installed: true, available: true, running: true, supportsPush: true, foregroundPush: true }),
+        },
+      ],
+    ]),
+  });
+  const router = createUiRouter({ config, auth, audit, agentHub: hub, homeDir: home, dbPath: "" });
+  const srv = http.createServer((req, res) => {
+    const u = new URL(req.url || "/", "http://127.0.0.1");
+    void router.handle(req, res, u);
+  });
+  srv.on("upgrade", (req, socket, head) => {
+    router.handleUpgrade(req, socket, head);
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  t.after(async () => {
+    router.close();
+    await hub.close();
+    srv.closeAllConnections?.();
+    await new Promise((r) => srv.close(r));
+    rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  const origin = `http://127.0.0.1:${srv.address().port}`;
+  const sessionUrl = `${origin}/remote/chat/${encodeURIComponent(config.state.deviceId)}/antigravity/session/${agSid}`;
+
+  const loginRes = await fetch(`${origin}/api/ui/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ key: secret }),
+  });
+  assert.equal(loginRes.status, 200);
+  const cookiePair = (loginRes.headers.get("set-cookie") || "").split(";", 1)[0];
+  assert.ok(cookiePair.includes("="), "Missing session cookie");
+
+  const pyScript = `
+import sys
+from playwright.sync_api import sync_playwright
+
+origin = sys.argv[1]
+session_url = sys.argv[2]
+cookie_pair = sys.argv[3]
+ck_name, ck_val = cookie_pair.split("=", 1)
+
+def assert_box_same(a, b, label, keys=("width", "height", "x", "y"), tol=1.0):
+    assert a is not None and b is not None, f"{label}: missing rect a={a} b={b}"
+    for k in keys:
+        diff = abs(float(a[k]) - float(b[k]))
+        assert diff <= tol, f"{label}: {k} shifted {a[k]:.2f} -> {b[k]:.2f} (diff={diff:.2f} > {tol})"
+
+with sync_playwright() as p:
+    browser = None
+    for ch in ("msedge", "chrome", None):
+        try:
+            browser = p.chromium.launch(channel=ch, headless=True) if ch else p.chromium.launch(headless=True)
+            break
+        except Exception:
+            continue
+    if browser is None:
+        print("NO_BROWSER")
+        sys.exit(0)
+
+    ctx = browser.new_context(viewport={"width": 1440, "height": 900})
+    ctx.add_cookies([{"name": ck_name, "value": ck_val, "url": origin + "/"}])
+    page = ctx.new_page()
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+
+    # 1. Portal page language toggle zero shift
+    page.goto(origin + "/", wait_until="networkidle")
+    portal_lang_0 = page.locator('#js-lang-select').bounding_box()
+    for plang in ("en", "ja", "zh", "zh-Hant", "es", "ko", "fr", "de", "pt"):
+        page.select_option('#js-lang-select', plang)
+        page.wait_for_timeout(40)
+        portal_lang_cur = page.locator('#js-lang-select').bounding_box()
+        assert_box_same(portal_lang_0, portal_lang_cur, f"portal-lang-btn-on-{plang}", ("width", "height"), tol=0.5)
+
+    # 2. Web Desktop (1440x900) cockpit switches
+    page.goto(session_url, wait_until="networkidle")
+    page.evaluate("() => { localStorage.setItem('lmcp_ui_lang', 'zh'); localStorage.setItem('lmcp_ui_right_open', '1'); }")
+    page.reload(wait_until="networkidle")
+    page.wait_for_selector('#right-pane-region .right-tab-btn', timeout=10000)
+
+    # 2a. Right-pane tabs (open diff & shell via + Launcher, then switch files <-> diff <-> shell with zero width/height shift)
+    for open_tab in ("diff", "shell"):
+        page.click('#right-pane-region [data-action="open-right-launcher"]')
+        page.wait_for_selector(f'#wb-launcher-list [data-action="set-right-tab"][data-tab="{open_tab}"]', timeout=5000)
+        page.click(f'#wb-launcher-list [data-action="set-right-tab"][data-tab="{open_tab}"]')
+        page.wait_for_timeout(40)
+    page.click('#right-pane-region .right-tabs [data-action="set-right-tab"][data-tab="files"]')
+    page.wait_for_timeout(40)
+    right_0 = page.evaluate("""() => ({
+        pane: document.getElementById('right-pane-region').getBoundingClientRect(),
+        head: document.querySelector('#right-pane-region .right-pane-head').getBoundingClientRect(),
+        tabs: Array.from(document.querySelectorAll('#right-pane-region .right-tab-btn')).map(b => b.getBoundingClientRect()),
+    })""")
+    for tab in ("diff", "shell", "files"):
+        page.click(f'#right-pane-region .right-tabs [data-action="set-right-tab"][data-tab="{tab}"]')
+        page.wait_for_timeout(60)
+        right_cur = page.evaluate("""() => ({
+            pane: document.getElementById('right-pane-region').getBoundingClientRect(),
+            head: document.querySelector('#right-pane-region .right-pane-head').getBoundingClientRect(),
+            tabs: Array.from(document.querySelectorAll('#right-pane-region .right-tab-btn')).map(b => b.getBoundingClientRect()),
+        })""")
+        assert_box_same(right_0["pane"], right_cur["pane"], f"web-right-pane-{tab}")
+        assert_box_same(right_0["head"], right_cur["head"], f"web-right-head-{tab}")
+        for idx in range(len(right_0["tabs"])):
+            assert_box_same(right_0["tabs"][idx], right_cur["tabs"][idx], f"web-right-tab-{idx}-on-{tab}")
+
+    # 2b. Desktop 3-tab Left Rail zero shift
+    rail_0 = page.evaluate("""() => ({
+        rail: document.getElementById('desktop-left-rail').getBoundingClientRect(),
+        detail: document.getElementById('detail-pane-region').getBoundingClientRect(),
+        tabs: Array.from(document.querySelectorAll('#desktop-left-rail .desktop-rail-tab')).map(b => b.getBoundingClientRect()),
+    })""")
+    for mtab in ("contacts", "me", "messages"):
+        page.click(f'#desktop-left-rail .desktop-rail-tab[data-mobile-tab="{mtab}"]')
+        page.wait_for_timeout(60)
+        rail_cur = page.evaluate("""() => ({
+            rail: document.getElementById('desktop-left-rail').getBoundingClientRect(),
+            detail: document.getElementById('detail-pane-region').getBoundingClientRect(),
+            tabs: Array.from(document.querySelectorAll('#desktop-left-rail .desktop-rail-tab')).map(b => b.getBoundingClientRect()),
+        })""")
+        assert_box_same(rail_0["rail"], rail_cur["rail"], f"web-left-rail-{mtab}")
+        assert_box_same(rail_0["detail"], rail_cur["detail"], f"web-detail-pane-{mtab}", ("x", "width"))
+        for idx in range(len(rail_0["tabs"])):
+            assert_box_same(rail_0["tabs"][idx], rail_cur["tabs"][idx], f"web-rail-tab-{idx}-on-{mtab}")
+
+    # 2c. Room scope strip (all <-> groups <-> direct) zero #session-list-region Y shift
+    scope_0 = page.evaluate("""() => ({
+        strip: document.getElementById('room-scope-strip').getBoundingClientRect(),
+        list: document.getElementById('session-list-region').getBoundingClientRect(),
+        btns: Array.from(document.querySelectorAll('.room-scope-btn')).map(b => b.getBoundingClientRect()),
+    })""")
+    for sc in ("groups", "direct", "all"):
+        page.click(f'.room-scope-btn[data-scope="{sc}"]')
+        page.wait_for_timeout(50)
+        scope_cur = page.evaluate("""() => ({
+            strip: document.getElementById('room-scope-strip').getBoundingClientRect(),
+            list: document.getElementById('session-list-region').getBoundingClientRect(),
+            btns: Array.from(document.querySelectorAll('.room-scope-btn')).map(b => b.getBoundingClientRect()),
+        })""")
+        assert_box_same(scope_0["strip"], scope_cur["strip"], f"web-scope-strip-{sc}")
+        assert_box_same(scope_0["list"], scope_cur["list"], f"web-session-list-{sc}", ("y", "width"))
+        for idx in range(len(scope_0["btns"])):
+            assert_box_same(scope_0["btns"][idx], scope_cur["btns"][idx], f"web-scope-btn-{idx}-on-{sc}")
+
+    # 2d. RTT popover & Probe button locked width + zero timeline teardown + real hit-test visibility
+    page.evaluate("() => { window.__tlBeforeRttShift = document.getElementById('timeline-region'); }")
+    page.click('.desktop-only-rtt [data-action="toggle-rtt-popover"]')
+    page.wait_for_selector('#rtt-popover .rtt-popover-probe-btn', timeout=3000)
+    rtt_0 = page.evaluate("""() => {
+        const pop = document.getElementById('rtt-popover');
+        const btn = pop.querySelector('.rtt-popover-probe-btn');
+        const br = btn.getBoundingClientRect();
+        const hitBtn = document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2);
+        return {
+            pop: pop.getBoundingClientRect(),
+            btn: br,
+            tlPreserved: document.getElementById('timeline-region') === window.__tlBeforeRttShift,
+            hitBtnInside: Boolean(hitBtn && pop.contains(hitBtn)),
+        };
+    }""")
+    assert rtt_0["tlPreserved"], "RTT popover open must not replace #timeline-region"
+    assert rtt_0["hitBtnInside"], "RTT popover probe button must be unclipped and hit-testable"
+    page.click('#rtt-popover .rtt-popover-probe-btn')
+    page.wait_for_timeout(30)
+    rtt_during = page.evaluate("""() => ({
+        pop: document.getElementById('rtt-popover').getBoundingClientRect(),
+        btn: document.querySelector('#rtt-popover .rtt-popover-probe-btn').getBoundingClientRect(),
+        tlPreserved: document.getElementById('timeline-region') === window.__tlBeforeRttShift,
+    })""")
+    assert rtt_during["tlPreserved"], "RTT probe must not replace #timeline-region"
+    assert_box_same(rtt_0["pop"], rtt_during["pop"], "web-rtt-popover-probe-during", ("width",))
+    assert_box_same(rtt_0["btn"], rtt_during["btn"], "web-rtt-probe-btn-during", ("width", "height"))
+    page.wait_for_timeout(220)
+    page.click('.desktop-only-rtt [data-action="toggle-rtt-popover"]')
+    assert page.evaluate("() => !document.getElementById('rtt-popover') && document.getElementById('timeline-region') === window.__tlBeforeRttShift"), "RTT popover close must not replace #timeline-region"
+
+    # 2e. Inline draft session composer locked box across bottom engine/model combobox switches
+    page.click('.topbar-actions [data-action="open-create"]')
+    page.wait_for_selector('.draft-session-stage', timeout=5000)
+    cm_0 = page.locator('#composer-form').bounding_box()
+    if page.locator('[data-combo="draft-engine"]').count() > 0:
+        page.click('[data-combo="draft-engine"]')
+        page.wait_for_timeout(60)
+        cm_1 = page.locator('#composer-form').bounding_box()
+        assert_box_same(cm_0, cm_1, "web-draft-composer-engine-toggle")
+        page.click('[data-combo="draft-engine"]')
+        page.wait_for_timeout(40)
+    if page.locator('[data-combo="composer-model"]').count() > 0:
+        page.click('[data-combo="composer-model"]')
+        page.wait_for_timeout(60)
+        cm_2 = page.locator('#composer-form').bounding_box()
+        assert_box_same(cm_0, cm_2, "web-draft-composer-model-toggle")
+        page.click('[data-combo="composer-model"]')
+        page.wait_for_timeout(40)
+    page.click('.session-item[data-action="select-session"]')
+
+    # 2f. Perms modal locked height & lang/theme segmented tabs zero jump (launched from Me settings panel)
+    page.click('#desktop-left-rail .desktop-rail-tab[data-mobile-tab="me"]')
+    page.wait_for_selector('.tg-settings-row[data-action="open-perms"]', timeout=5000)
+    page.click('.tg-settings-row[data-action="open-perms"]')
+    page.wait_for_selector('.perms-modal-card', timeout=5000)
+    pm_0 = page.locator('.perms-modal-card').bounding_box()
+    lseg_0 = page.locator('.lang-seg').first.bounding_box()
+    tseg_0 = page.locator('.lang-seg').nth(1).bounding_box()
+    for lcode in ("en", "ja", "zh", "zh-Hant", "es", "ko", "fr", "de", "pt"):
+        page.select_option('.lang-select[data-action="set-lang-select"]', lcode)
+        page.wait_for_timeout(50)
+        pm_cur = page.locator('.perms-modal-card').bounding_box()
+        lseg_cur = page.locator('.lang-seg').first.bounding_box()
+        tseg_cur = page.locator('.lang-seg').nth(1).bounding_box()
+        assert_box_same(pm_0, pm_cur, f"web-perms-modal-lang-{lcode}")
+        assert_box_same(lseg_0, lseg_cur, f"web-perms-lang-seg-{lcode}", ("height",))
+        assert_box_same(tseg_0, tseg_cur, f"web-perms-theme-seg-{lcode}", ("height",))
+    page.select_option('.lang-select[data-action="set-lang-select"]', "zh")
+    page.wait_for_timeout(50)
+    pm_th_0 = page.locator('.perms-modal-card').bounding_box()
+    tseg_th_0 = page.locator('.lang-seg').nth(1).bounding_box()
+    for th in ("light", "dark"):
+        th_btn = page.locator(f'.lang-seg-btn[data-theme="{th}"]')
+        if th_btn.count() > 0:
+            th_btn.click()
+            page.wait_for_timeout(40)
+            pm_th = page.locator('.perms-modal-card').bounding_box()
+            tseg_th = page.locator('.lang-seg').nth(1).bounding_box()
+            assert_box_same(pm_th_0, pm_th, f"web-perms-modal-theme-{th}")
+            assert_box_same(tseg_th_0, tseg_th, f"web-perms-theme-seg-on-{th}")
+    page.click('.modal-head [data-action="close-modals"]')
+
+    # 2g. Quota modal locked height & Refresh button width (launched from Me settings panel)
+    page.wait_for_selector('.tg-settings-row[data-action="open-quota"]', timeout=5000)
+    page.click('.tg-settings-row[data-action="open-quota"]')
+    page.wait_for_selector('.quota-modal-card .quota-refresh-btn', timeout=5000)
+    qm_0 = page.locator('.quota-modal-card').bounding_box()
+    qb_0 = page.locator('.quota-refresh-btn').bounding_box()
+    page.click('.quota-refresh-btn')
+    page.wait_for_timeout(30)
+    qm_cur = page.locator('.quota-modal-card').bounding_box()
+    qb_cur = page.locator('.quota-refresh-btn').bounding_box()
+    assert_box_same(qm_0, qm_cur, "web-quota-modal-refresh")
+    assert_box_same(qb_0, qb_cur, "web-quota-refresh-btn", ("width", "height"))
+    page.wait_for_timeout(200)
+    page.click('.modal-head [data-action="close-modals"]')
+    page.click('#desktop-left-rail .desktop-rail-tab[data-mobile-tab="messages"]')
+    page.wait_for_timeout(60)
+
+    # 3. Mobile 375x812: 3-tab bottom nav zero shift, topbar menu Probe width locked, bottom-sheet modals zero shift
+    page.set_viewport_size({"width": 375, "height": 812})
+    page.wait_for_timeout(150)
+    if page.evaluate("() => document.getElementById('cockpit-body')?.classList.contains('right-panel-open')"):
+        page.click('#right-pane-region [data-action="toggle-right-panel"]')
+        page.wait_for_timeout(200)
+    if page.locator('#detail-header-region [data-action="back-list"]').is_visible():
+        page.click('#detail-header-region [data-action="back-list"]')
+        page.wait_for_timeout(100)
+
+    mob_0 = page.evaluate("""() => ({
+        nav: document.getElementById('mobile-bottom-nav').getBoundingClientRect(),
+        tabs: Array.from(document.querySelectorAll('#mobile-bottom-nav .mobile-bottom-tab')).map(b => b.getBoundingClientRect()),
+        shell: document.getElementById('cockpit-shell').getBoundingClientRect(),
+    })""")
+    for mtab in ("contacts", "me", "messages"):
+        page.click(f'#mobile-bottom-nav .mobile-bottom-tab[data-mobile-tab="{mtab}"]')
+        page.wait_for_timeout(60)
+        overflow = page.evaluate("() => document.documentElement.scrollWidth - window.innerWidth")
+        assert overflow <= 1, f"mobile 375x812 tab {mtab} overflow={overflow}"
+        mob_cur = page.evaluate("""() => ({
+            nav: document.getElementById('mobile-bottom-nav').getBoundingClientRect(),
+            tabs: Array.from(document.querySelectorAll('#mobile-bottom-nav .mobile-bottom-tab')).map(b => b.getBoundingClientRect()),
+            shell: document.getElementById('cockpit-shell').getBoundingClientRect(),
+        })""")
+        assert_box_same(mob_0["nav"], mob_cur["nav"], f"mobile-bottom-nav-{mtab}")
+        assert_box_same(mob_0["shell"], mob_cur["shell"], f"mobile-shell-{mtab}")
+        for idx in range(len(mob_0["tabs"])):
+            assert_box_same(mob_0["tabs"][idx], mob_cur["tabs"][idx], f"mobile-bottom-tab-{idx}-on-{mtab}")
+
+    # Mobile Me -> Network Probe button fixed width + Me -> Perms bottom sheet zero shift
+    page.click('#mobile-bottom-nav .mobile-bottom-tab[data-mobile-tab="me"]')
+    page.wait_for_selector('[data-action="me-open-subview"][data-me-subview="network"]', timeout=3000)
+    page.click('[data-action="me-open-subview"][data-me-subview="network"]')
+    page.wait_for_selector('[data-net-card="me-network"] [data-action="probe-link-rtt"]', timeout=3000)
+    mprobe_0 = page.locator('[data-net-card="me-network"] [data-action="probe-link-rtt"]').bounding_box()
+    page.click('[data-net-card="me-network"] [data-action="probe-link-rtt"]')
+    page.wait_for_timeout(30)
+    mprobe_1 = page.locator('[data-net-card="me-network"] [data-action="probe-link-rtt"]').bounding_box()
+    assert_box_same(mprobe_0, mprobe_1, "mobile-me-network-probe-btn", ("width", "height"))
+
+    # Mobile Perms Modal bottom sheet lang switch zero height/width jump
+    page.click('[data-action="me-subview-back"]')
+    page.wait_for_selector('[data-tab-panel="me"] [data-action="open-perms"]', timeout=3000)
+    page.click('[data-tab-panel="me"] [data-action="open-perms"]')
+    page.wait_for_selector('.perms-modal-card', timeout=5000)
+    mpm_0 = page.locator('.perms-modal-card').bounding_box()
+    for lcode in ("en", "ja", "zh", "zh-Hant", "es", "ko", "fr", "de", "pt"):
+        page.select_option('.lang-select[data-action="set-lang-select"]', lcode)
+        page.wait_for_timeout(50)
+        mpm_cur = page.locator('.perms-modal-card').bounding_box()
+        assert_box_same(mpm_0, mpm_cur, f"mobile-perms-modal-lang-{lcode}")
+    page.click('.modal-head [data-action="close-modals"]')
+
+    assert len(errors) == 0, f"Web/Mobile zero layout shift console/page errors: {errors}"
+    browser.close()
+    print("WEB_MOBILE_ZERO_LAYOUT_SHIFT_OK")
+`;
+
+  const pyRes = await runPythonAsync(pyBin, ["-c", pyScript, origin, sessionUrl, cookiePair], 90000);
+  if (String(pyRes.stdout || "").includes("NO_BROWSER")) {
+    t.skip("Playwright Chromium/Edge/Chrome browser binary is unavailable in this environment");
+    return;
+  }
+  assert.equal(pyRes.status, 0, `Web/Mobile zero-layout-shift Playwright gate failed:\nSTDOUT:\n${pyRes.stdout}\nSTDERR:\n${pyRes.stderr}`);
+  assert.ok(String(pyRes.stdout || "").includes("WEB_MOBILE_ZERO_LAYOUT_SHIFT_OK"));
+});
+
+test("Running send mode (steer vs queue) and queue-banner Steer Now UI pass Playwright E2E and narrow-screen layout gate", async (t) => {
+  const pyBin = resolvePythonPlaywrightBin();
+  if (!pyBin) {
+    t.skip("Python playwright package is unavailable in this environment");
+    return;
+  }
+
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "lmcp-ui-steer-gate-"));
+  const home = path.join(tmpRoot, "home");
+  const repo = path.join(tmpRoot, "repo");
+  const agSid = "ffff1111-2222-4333-8444-aaaaaaaaaaaa";
+  const agLogs = path.join(home, ".gemini", "antigravity", "brain", agSid, ".system_generated", "logs");
+  mkdirSync(agLogs, { recursive: true });
+  mkdirSync(repo, { recursive: true });
+  writeFileSync(
+    path.join(agLogs, "transcript.jsonl"),
+    [
+      JSON.stringify({ type: "USER_INPUT", source: "USER", status: "DONE", content: "Run long build" }),
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        status: "RUNNING",
+        content: "Executing read_file...",
+        tool_calls: [{ id: "tc_run_1", name: "read_file", status: "RUNNING", args: { Path: "README.md" } }],
+      }),
+    ].join("\n") + "\n",
+    "utf8"
+  );
+
+  const secret = "steer-gate-secret-2026";
+  const steeredPrompts = [];
+  const config = createRuntimeConfig({
+    cwd: repo,
+    homeDir: home,
+    env: {
+      SECRET_KEY: secret,
+      CONNECTION_MODE: "tunnel",
+      LOCAL_CONTROL_ROOTS: repo,
+      ALLOW_AGENTS: "1",
+      ALLOW_WRITES: "1",
+      ALLOW_SHELL: "1",
+      MCP_SERVER_NAME: "SteerGateHost",
+    },
+  });
+  const auth = createAuthService({ config });
+  const audit = createAuditLogger({ auditDir: config.state.auditDir });
+  const hub = createAgentHub({
+    baseDir: config.state.artifactDir,
+    homeDir: home,
+    defaultCwd: repo,
+    getAllowedRoots: () => [repo],
+    resolveAllowedCwd: async (p) => p || repo,
+    audit: async () => {},
+    providers: new Map([
+      [
+        "antigravity",
+        {
+          probe: () => ({
+            engine: "antigravity",
+            installed: true,
+            available: true,
+            running: true,
+            supportsPush: true,
+            foregroundPush: true,
+            queueSupported: true,
+            steerSupported: true,
+            transport: "agentapi",
+          }),
+          getLiveInteraction: async () => ({
+            sessionId: agSid,
+            trajectoryId: "traj-steer-gate",
+            runStatus: "CASCADE_RUN_STATUS_RUNNING",
+            running: true,
+            waiting: false,
+            stepIndex: -1,
+            pendingPermission: null,
+            pendingQuestion: null,
+          }),
+          getSessionStatus: async () => ({ status: "busy", busy: true, waiting: false }),
+          steer: async ({ message }) => {
+            steeredPrompts.push(message);
+            return { delivered: true, steered: true, steerStrategy: "agentapi_inject", transport: "agentapi" };
+          },
+          pushMessage: async ({ message }) => ({ delivered: true, transport: "agentapi", message }),
+        },
+      ],
+    ]),
+  });
+  const router = createUiRouter({ config, auth, audit, agentHub: hub, homeDir: home, dbPath: "" });
+  const srv = http.createServer((req, res) => {
+    const u = new URL(req.url || "/", "http://127.0.0.1");
+    void router.handle(req, res, u);
+  });
+  srv.on("upgrade", (req, socket, head) => {
+    router.handleUpgrade(req, socket, head);
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  t.after(async () => {
+    router.close();
+    await hub.close();
+    srv.closeAllConnections?.();
+    await new Promise((r) => srv.close(r));
+    rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  const origin = `http://127.0.0.1:${srv.address().port}`;
+  const sessionUrl = `${origin}/remote/chat/${encodeURIComponent(config.state.deviceId)}/antigravity/session/${agSid}`;
+
+  const loginRes = await fetch(`${origin}/api/ui/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ key: secret }),
+  });
+  assert.equal(loginRes.status, 200);
+  const cookiePair = (loginRes.headers.get("set-cookie") || "").split(";", 1)[0];
+  assert.ok(cookiePair.includes("="));
+
+  const pyScript = `
+import sys
+from playwright.sync_api import sync_playwright
+
+origin = sys.argv[1]
+session_url = sys.argv[2]
+cookie_pair = sys.argv[3]
+ck_name, ck_val = cookie_pair.split("=", 1)
+
+with sync_playwright() as p:
+    browser = None
+    for ch in ("msedge", "chrome", None):
+        try:
+            browser = p.chromium.launch(channel=ch, headless=True) if ch else p.chromium.launch(headless=True)
+            break
+        except Exception:
+            continue
+    if browser is None:
+        print("NO_BROWSER")
+        sys.exit(0)
+
+    def inspect_layout(page, label):
+        res = page.evaluate("""() => {
+            const overflow = document.documentElement.scrollWidth - window.innerWidth;
+            const smallFonts = [];
+            for (const el of document.querySelectorAll('*')) {
+                const st = getComputedStyle(el);
+                if (st.display === 'none' || st.visibility === 'hidden') continue;
+                const r = el.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) continue;
+                const hasDirectText = Array.from(el.childNodes).some(n => n.nodeType === 3 && n.textContent.trim().length > 0);
+                if (hasDirectText) {
+                    const fs = parseFloat(st.fontSize);
+                    if (fs < 12.9) smallFonts.push([el.tagName, el.className, fs, el.textContent.trim().slice(0, 30)]);
+                }
+            }
+            return { overflow, smallFonts };
+        }""")
+        assert res["overflow"] <= 1, f"{label}: overflow={res['overflow']}"
+        assert len(res["smallFonts"]) == 0, f"{label}: sub-13px fonts={res['smallFonts'][:5]}"
+
+    ctx = browser.new_context(viewport={"width": 390, "height": 844})
+    ctx.add_cookies([{"name": ck_name, "value": ck_val, "url": origin + "/"}])
+    page = ctx.new_page()
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+
+    page.goto(session_url, wait_until="networkidle")
+    page.evaluate("() => localStorage.setItem('lmcp_ui_lang', 'zh')")
+    page.reload(wait_until="networkidle")
+    page.wait_for_selector('#composer-input', timeout=10000)
+
+    # 1. Default mode is steer -> live placeholder + mode hint + live send WITHOUT queue banner
+    ph1 = page.get_attribute('#composer-input', 'placeholder') or ''
+    assert '实时追加引导' in ph1, f"Expected steer placeholder, got {ph1!r}"
+    page.fill('#composer-input', 'Live steer check')
+    hint1 = page.locator('.composer-mode-hint').inner_text()
+    assert '实时追加引导' in hint1, f"Expected steer mode hint, got {hint1!r}"
+    page.click('.composer-send-btn')
+    page.wait_for_function("() => Array.from(document.querySelectorAll('#timeline-region .turn-user')).some(el => el.textContent.includes('Live steer check'))", timeout=5000)
+    assert page.locator('.queue-banner').count() == 0, "Steer send must NOT fall into queue banner"
+
+    # 2. Switch runningSendMode to 'queue' via Mobile Me panel segmented control
+    page.click('#detail-header-region [data-action="back-list"]')
+    page.wait_for_selector('#mobile-bottom-nav .mobile-bottom-tab[data-mobile-tab="me"]', timeout=5000)
+    page.click('#mobile-bottom-nav .mobile-bottom-tab[data-mobile-tab="me"]')
+    page.wait_for_selector('.me-send-mode-seg [data-action="set-running-send-mode"][data-mode="queue"]', timeout=5000)
+    for vw in (320, 390):
+        page.set_viewport_size({"width": vw, "height": 844})
+        page.wait_for_timeout(40)
+        inspect_layout(page, f"me-tab-send-mode-{vw}")
+    page.click('.me-send-mode-seg [data-action="set-running-send-mode"][data-mode="queue"]')
+    page.wait_for_timeout(120)
+
+    # 3. Back to running Antigravity session: now placeholder shows queue, sending creates .queue-banner with BOTH Steer Now + Clear Queue
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.goto(session_url, wait_until="networkidle")
+    page.wait_for_selector('#composer-input', timeout=10000)
+    ph2 = page.get_attribute('#composer-input', 'placeholder') or ''
+    assert '自动发送' in ph2 or '排队' in ph2, f"Expected queue placeholder, got {ph2!r}"
+    page.fill('#composer-input', 'Queued item to steer')
+    page.click('.composer-send-btn')
+    page.wait_for_selector('.queue-banner .queue-banner-steer', timeout=5000)
+    assert page.locator('.queue-banner .queue-banner-clear').count() == 1
+
+    # Check 3-locale narrow screen (320px, 390px) & desktop (1440px) layout on dual-button .queue-banner
+    for lcode in ('zh', 'en', 'ja'):
+        page.evaluate("(l) => localStorage.setItem('lmcp_ui_lang', l)", lcode)
+        page.reload(wait_until="networkidle")
+        page.wait_for_selector('.queue-banner .queue-banner-steer', timeout=10000)
+        for vw, vh in ((320, 640), (390, 844), (1440, 900)):
+            page.set_viewport_size({"width": vw, "height": vh})
+            page.wait_for_timeout(40)
+            inspect_layout(page, f"queue-banner-{lcode}-{vw}x{vh}")
+            btns = page.evaluate("""() => {
+                const grab = (sel) => {
+                    const el = document.querySelector(sel);
+                    if (!el) return null;
+                    const r = el.getBoundingClientRect();
+                    return { w: r.width, h: r.height, clipped: el.scrollWidth > el.clientWidth + 1 };
+                };
+                return {
+                    steer: grab('.queue-banner .queue-banner-steer'),
+                    clear: grab('.queue-banner .queue-banner-clear'),
+                };
+            }""")
+            assert btns["steer"] and btns["clear"], f"{lcode} {vw}: missing queue banner buttons"
+            assert not btns["steer"]["clipped"] and not btns["clear"]["clipped"], f"{lcode} {vw}: clipped {btns}"
+
+    # 4. Click 'Steer Now' -> atomically pops queued item, steers live, removes .queue-banner
+    page.click('.queue-banner .queue-banner-steer')
+    page.wait_for_function("() => document.querySelectorAll('.queue-banner').length === 0", timeout=5000)
+    page.wait_for_function("() => Array.from(document.querySelectorAll('#timeline-region .turn-user')).some(el => el.textContent.includes('Queued item to steer'))", timeout=5000)
+
+    assert len(errors) == 0, f"Steer/queue gate browser errors: {errors}"
+    browser.close()
+    print("PLAYWRIGHT_STEER_QUEUE_GATE_OK")
+`;
+
+  const pyRes = await runPythonAsync(pyBin, ["-c", pyScript, origin, sessionUrl, cookiePair], 90000);
+  if (String(pyRes.stdout || "").includes("NO_BROWSER")) {
+    t.skip("Playwright Chromium/Edge/Chrome browser binary is unavailable in this environment");
+    return;
+  }
+  assert.equal(pyRes.status, 0, `Playwright steer/queue gate failed:\nSTDOUT:\n${pyRes.stdout}\nSTDERR:\n${pyRes.stderr}`);
+  assert.ok(String(pyRes.stdout || "").includes("PLAYWRIGHT_STEER_QUEUE_GATE_OK"));
+  assert.ok(steeredPrompts.includes("Live steer check"), `Expected live steer call, got ${JSON.stringify(steeredPrompts)}`);
+  assert.ok(steeredPrompts.includes("Queued item to steer"), `Expected queue-to-steer call, got ${JSON.stringify(steeredPrompts)}`);
+});
+

@@ -10,14 +10,27 @@ if ($scriptDir) {
   } catch {}
 }
 
+$localAppData = [Environment]::GetFolderPath('LocalApplicationData')
+$stopPrefixes = @()
 if ($installDir) {
-  $normPrefix = $installDir.ToLowerInvariant() + '\'
+  $stopPrefixes += ($installDir.ToLowerInvariant() + '\')
+}
+if ($localAppData) {
+  $stopPrefixes += ((Join-Path $localAppData 'local-mcp\everything').ToLowerInvariant() + '\')
+}
+if ($stopPrefixes.Count -gt 0) {
   foreach ($procName in @('LocalMCP', 'cloudflared', 'Everything', 'cua-driver')) {
     Get-Process -Name $procName -ErrorAction SilentlyContinue | ForEach-Object {
       $procPath = ''
       try { $procPath = [string]$_.Path } catch {}
-      if ($procPath -and $procPath.ToLowerInvariant().StartsWith($normPrefix)) {
-        Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+      if ($procPath) {
+        $lowerPath = $procPath.ToLowerInvariant()
+        foreach ($pfx in $stopPrefixes) {
+          if ($lowerPath.StartsWith($pfx)) {
+            Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+            break
+          }
+        }
       }
     }
   }
@@ -35,6 +48,20 @@ if (Test-Path -LiteralPath $runRegPath) {
         Remove-ItemProperty -LiteralPath $runRegPath -Name $prop.Name -ErrorAction SilentlyContinue
       }
     }
+  }
+}
+
+$protoRegPath = 'HKCU:\Software\Classes\localmcp'
+if (Test-Path -LiteralPath $protoRegPath) {
+  $cmdKey = Join-Path $protoRegPath 'shell\open\command'
+  $cmdVal = ''
+  if (Test-Path -LiteralPath $cmdKey) {
+    try {
+      $cmdVal = [string](Get-ItemProperty -LiteralPath $cmdKey -ErrorAction SilentlyContinue).'(default)'
+    } catch {}
+  }
+  if ($cmdVal -and ((-not $installDir) -or ($cmdVal.ToLowerInvariant().Contains($installDir.ToLowerInvariant())))) {
+    Remove-Item -LiteralPath $protoRegPath -Recurse -Force -ErrorAction SilentlyContinue
   }
 }
 
@@ -213,6 +240,15 @@ if ($appData) {
       if (Test-Path -LiteralPath $target) {
         Remove-SafeDirectoryTree -TargetPath $target -ExpectedParent $dataDir
       }
+    }
+  }
+}
+
+if ($localAppData) {
+  foreach ($localRel in @('local-mcp\everything', 'local-mcp-updater')) {
+    $localTarget = Join-Path $localAppData $localRel
+    if (Test-Path -LiteralPath $localTarget) {
+      Remove-SafeDirectoryTree -TargetPath $localTarget -ExpectedParent $localAppData
     }
   }
 }

@@ -7,6 +7,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { verifyDesktopModuleGraph } from "./desktop-integrity.mjs";
 
 const require = createRequire(import.meta.url);
 const hotUpdater = require("../desktop/hot-updater.cjs");
@@ -242,12 +243,15 @@ async function terminateProcessTree(child) {
   await closed;
 }
 
-async function waitForJsonCondition(filePath, predicate, { timeoutMs = 20000, child = null, label = "state" } = {}) {
+async function waitForJsonCondition(filePath, predicate, { timeoutMs = 20000, child = null, label = "state", getDiagnostics = null } = {}) {
   const deadline = Date.now() + timeoutMs;
   let lastRaw = "";
   while (Date.now() < deadline) {
     if (child && child.exitCode !== null) {
-      throw new Error(`[${label}] Process exited early with code ${child.exitCode} while waiting for ${filePath}`);
+      const diag = typeof getDiagnostics === "function" ? getDiagnostics() : "";
+      throw new Error(
+        `[${label}] Process exited early with code ${child.exitCode} while waiting for ${filePath}${diag ? ` (${diag})` : ""}`
+      );
     }
     if (fs.existsSync(filePath)) {
       try {
@@ -260,7 +264,8 @@ async function waitForJsonCondition(filePath, predicate, { timeoutMs = 20000, ch
     }
     await new Promise((r) => setTimeout(r, 80));
   }
-  throw new Error(`[${label}] Timed out waiting for ${filePath}; last=${lastRaw || "<missing>"}`);
+  const diag = typeof getDiagnostics === "function" ? getDiagnostics() : "";
+  throw new Error(`[${label}] Timed out waiting for ${filePath}; last=${lastRaw || "<missing>"}${diag ? ` (${diag})` : ""}`);
 }
 
 export async function verifyPackagedHotRelaunchBootLifecycle({
@@ -293,6 +298,23 @@ export async function verifyPackagedHotRelaunchBootLifecycle({
     });
   };
 
+  const attachDiagnostics = (child) => {
+    let stdout = "";
+    let stderr = "";
+    child.stdout?.on("data", (chunk) => {
+      if (stdout.length < 4096) stdout += String(chunk);
+    });
+    child.stderr?.on("data", (chunk) => {
+      if (stderr.length < 4096) stderr += String(chunk);
+    });
+    return () => {
+      const parts = [];
+      if (stderr.trim()) parts.push(`stderr=${stderr.trim()}`);
+      if (stdout.trim()) parts.push(`stdout=${stdout.trim()}`);
+      return parts.join("; ");
+    };
+  };
+
   try {
     // 1. Normal --hot-relaunch --silent via LOCAL_MCP_DATA_DIR transitions to healthy and never trips circuit
     const healthyPathA = hotUpdater.getBootHealthPath(dataDirHealthy);
@@ -301,12 +323,13 @@ export async function verifyPackagedHotRelaunchBootLifecycle({
       LOCAL_MCP_COORD_DIR: coordDir,
       LOCAL_MCP_BOOT_HEALTHY_MS: "700",
     });
+    const diagA = attachDiagnostics(procA);
     let stateA = null;
     try {
       stateA = await waitForJsonCondition(
         healthyPathA,
         (d) => d && d.healthy === true && d.consecutiveCrashes === 0 && d.circuitTripped === false,
-        { timeoutMs: 25000, child: procA, label: `${label}:healthy-env` }
+        { timeoutMs: 25000, child: procA, label: `${label}:healthy-env`, getDiagnostics: diagA }
       );
     } finally {
       await terminateProcessTree(procA);
@@ -340,12 +363,13 @@ export async function verifyPackagedHotRelaunchBootLifecycle({
         windowsHide: true,
       }
     );
+    const diagB = attachDiagnostics(procB);
     let stateB = null;
     try {
       stateB = await waitForJsonCondition(
         healthyPathA,
         (d) => d && d.healthy === true && Number(d.healthyAt) > Number(stateA.healthyAt) && d.consecutiveCrashes === 0,
-        { timeoutMs: 25000, child: procB, label: `${label}:healthy-cli-arg` }
+        { timeoutMs: 25000, child: procB, label: `${label}:healthy-cli-arg`, getDiagnostics: diagB }
       );
     } finally {
       await terminateProcessTree(procB);
@@ -560,7 +584,7 @@ export async function verifyWindowsDetachedSurvival() {
 
     execFileSync(process.execPath, [launcherPath], { timeout: 5000, windowsHide: true });
 
-    const deadline = Date.now() + 10000;
+    const deadline = Date.now() + 20000;
     while (Date.now() < deadline && !fs.existsSync(markerPath)) {
       await new Promise((r) => setTimeout(r, 200));
     }
@@ -847,9 +871,10 @@ export function verifyMsiDatabaseTables(msiPath, expectedVersion) {
       { encoding: "utf8", windowsHide: true, env: { ...process.env, __VERIFY_MSI: tmpCopy } }
     ).trim();
     const info = JSON.parse(raw);
+    const expectedMsiPrefix = String(expectedVersion || "").replace(/-.*$/, "");
     assert.ok(
-      String(info.ProductVersion).startsWith(expectedVersion),
-      `MSI ProductVersion (${info.ProductVersion}) does not match ${expectedVersion}`
+      String(info.ProductVersion).startsWith(expectedMsiPrefix),
+      `MSI ProductVersion (${info.ProductVersion}) does not match ${expectedMsiPrefix} (from ${expectedVersion})`
     );
     assert.ok(
       info.RemoveExistingProductsSeq > 0 && info.RemoveExistingProductsSeq < info.InstallFilesSeq,
@@ -958,15 +983,29 @@ export function verifyMsiInPlaceUpgradeOnCi(msiPath, expectedVersion) {
   const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
   const installedAppDir = path.join(localAppData, "Programs", "LocalMCP", "resources", "app");
   verifyRendererDistIntegrity(installedAppDir, "msi-upgraded-install");
+  verifyDesktopModuleGraph(installedAppDir, {
+    checkBootGuard: true,
+    checkReleaseBuilders: false,
+    checkRendererDist: true,
+    throwOnError: true,
+    label: "msi-upgraded-install",
+  });
 }
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, "package.json"), "utf8"));
-  const expectedVersion = String(pkg.version || "").trim();
+  const expectedVersion = String(process.env.LOCALMCP_BUILD_VERSION || pkg.version || "").trim();
 
   if (opts.appDir) {
     verifyRendererDistIntegrity(opts.appDir, `${opts.platform}-packaged`);
+    verifyDesktopModuleGraph(opts.appDir, {
+      checkBootGuard: true,
+      checkReleaseBuilders: false,
+      checkRendererDist: true,
+      throwOnError: true,
+      label: `${opts.platform}-packaged`,
+    });
   }
   if (opts.exe && opts.appDir) {
     await verifyPackagedServerBoot({

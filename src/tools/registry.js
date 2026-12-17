@@ -1,8 +1,5 @@
-import Ajv from "ajv";
 import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
-import { Server } from "@modelcontextprotocol/sdk/server/index.js";
-import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { errorResult } from "../core/protocol.js";
 import { buildServerInstructions } from "../core/context-discovery.js";
 import {
@@ -55,7 +52,21 @@ function stripControlPinFromSchema(schema) {
   return { ...schema, properties: restProps };
 }
 
-export function createToolRegistry({ config, auth, audit, agentHub, portProxy, ovArchiver, onToolsChanged }) {
+export function createToolRegistry({
+  config,
+  auth,
+  audit,
+  agentHub = null,
+  getAgentHub = null,
+  getLoadedAgentHub = null,
+  ensureRoomService = null,
+  portProxy,
+  ovArchiver = null,
+  onToolsChanged,
+  peerGateway = null,
+}) {
+  const resolveLoadedHub = () =>
+    typeof getLoadedAgentHub === "function" ? getLoadedAgentHub() : agentHub;
   let getToolMetaImpl = () => ({ toolCount: 0, toolsHash: "" });
   let executeToolImpl = null;
   const systemTools = createSystemTools({
@@ -65,12 +76,13 @@ export function createToolRegistry({ config, auth, audit, agentHub, portProxy, o
     agentHub,
     getToolMeta: (authContext) => getToolMetaImpl(authContext),
     onToolsChanged,
+    peerGateway,
   });
   const diagTools = createDiagnosticsTools({ config, auth });
   const fsTools = createFilesystemTools({ config, auth });
   const guiTools = createWindowsGuiTools({ config, auth });
   const cuaTools = createDesktopCuaTools({ config, auth });
-  const agentTools = createAgentTools({ config, auth, agentHub });
+  const agentTools = createAgentTools({ config, auth, agentHub, getAgentHub, ensureRoomService });
   const proxyTools = createPortProxyTools({ config, auth, portProxy });
   const openVikingTools = createOpenVikingTools({ config, auth });
 
@@ -141,6 +153,12 @@ export function createToolRegistry({ config, auth, audit, agentHub, portProxy, o
 
   const descriptors = orderedTools.map(({ handler: _handler, ...descriptor }) => descriptor);
   const descriptorCache = new Map();
+  if (peerGateway?.onChange) {
+    peerGateway.onChange(() => {
+      descriptorCache.clear();
+      onToolsChanged?.();
+    });
+  }
 
   function isToolVisibleOnPlatform(name, platform, allowAgents, allowOpenViking) {
     if (!allowAgents && AGENT_TOOLS.has(name)) return false;
@@ -161,8 +179,9 @@ export function createToolRegistry({ config, auth, audit, agentHub, portProxy, o
         authContext?.kind !== "secret" &&
         (config.state.controlPin || config.state.requireOAuthApprovalPin)
     );
+    const peerVersion = peerGateway ? peerGateway.getSchemaVersion() : "0";
 
-    const cacheKey = `${platform}|${allowAgents ? 1 : 0}|${allowOpenViking ? 1 : 0}|${isOAuth ? 1 : 0}|${showPin ? 1 : 0}`;
+    const cacheKey = `${platform}|${allowAgents ? 1 : 0}|${allowOpenViking ? 1 : 0}|${isOAuth ? 1 : 0}|${showPin ? 1 : 0}|${peerVersion}`;
     const hit = descriptorCache.get(cacheKey);
     if (hit) return hit;
 
@@ -185,8 +204,12 @@ export function createToolRegistry({ config, auth, audit, agentHub, portProxy, o
         };
       });
 
-    descriptorCache.set(cacheKey, filtered);
-    return filtered;
+    const finalTools = peerGateway ? peerGateway.getInjectedDescriptors(filtered) : filtered;
+    if (descriptorCache.size >= 32) {
+      descriptorCache.clear();
+    }
+    descriptorCache.set(cacheKey, finalTools);
+    return finalTools;
   }
 
   let instructionsCache = { key: "", at: 0, text: "" };
@@ -197,11 +220,14 @@ export function createToolRegistry({ config, auth, audit, agentHub, portProxy, o
     try {
       if (config.state.guideFilePath) guideMtime = statSync(config.state.guideFilePath).mtimeMs || 0;
     } catch {}
-    const key = `${config.state.configGeneration || 0}|${guideMtime}|${config.state.platform}|${config.state.defaultShell || "auto"}|${config.state.serverName}|${config.state.uiLanguage}|${config.state.primarySkillDir}|${(config.state.disabledSkills || []).join(",")}|${(config.state.pinnedSkills || []).join(",")}|${config.state.allowedRoots.join(";")}`;
+    const peerVersion = peerGateway ? peerGateway.getSchemaVersion() : "0";
+    const loadedHub = resolveLoadedHub();
+    const roomCount = loadedHub?.roomService?.listRooms?.().length || 0;
+    const key = `${config.state.configGeneration || 0}|${guideMtime}|${config.state.platform}|${config.state.defaultShell || "auto"}|${config.state.serverName}|${config.state.uiLanguage}|${config.state.primarySkillDir}|${(config.state.disabledSkills || []).join(",")}|${(config.state.pinnedSkills || []).join(",")}|${config.state.allowedRoots.join(";")}|${peerVersion}|r${roomCount}`;
     if (instructionsCache.key === key && now - instructionsCache.at < 5000) {
       return instructionsCache.text;
     }
-    const text = buildServerInstructions({ config });
+    const text = buildServerInstructions({ config, peerGateway, roomService: loadedHub?.roomService || null });
     instructionsCache = { key, at: now, text };
     return text;
   }
@@ -219,7 +245,23 @@ export function createToolRegistry({ config, auth, audit, agentHub, portProxy, o
     };
   };
 
-  function createStatelessMcpServer(authContext, { includeInstructions = true } = {}) {
+  let mcpSdkPromise = null;
+  function loadMcpSdk() {
+    if (!mcpSdkPromise) {
+      mcpSdkPromise = Promise.all([
+        import("@modelcontextprotocol/sdk/server/index.js"),
+        import("@modelcontextprotocol/sdk/types.js"),
+      ]).then(([serverMod, typesMod]) => ({
+        Server: serverMod.Server,
+        CallToolRequestSchema: typesMod.CallToolRequestSchema,
+        ListToolsRequestSchema: typesMod.ListToolsRequestSchema,
+      }));
+    }
+    return mcpSdkPromise;
+  }
+
+  async function createStatelessMcpServer(authContext, { includeInstructions = true } = {}) {
+    const { Server, CallToolRequestSchema, ListToolsRequestSchema } = await loadMcpSdk();
     const server = new Server(
       { name: config.state.serverName, version: config.state.version },
       {
@@ -234,8 +276,19 @@ export function createToolRegistry({ config, auth, audit, agentHub, portProxy, o
     return server;
   }
 
-  const ajv = new Ajv({ strict: false });
-  const validators = new Map(orderedTools.map((tool) => [tool.name, ajv.compile(tool.inputSchema)]));
+  let ajvPromise = null;
+  const validators = new Map();
+  async function getToolValidator(tool) {
+    const cached = validators.get(tool.name);
+    if (cached) return cached;
+    if (!ajvPromise) {
+      ajvPromise = import("ajv").then(({ default: Ajv }) => new Ajv({ strict: false }));
+    }
+    const ajv = await ajvPromise;
+    const compiled = ajv.compile(tool.inputSchema);
+    validators.set(tool.name, compiled);
+    return compiled;
+  }
 
   function formatAjvValidationError(toolName, errors) {
     if (!Array.isArray(errors) || errors.length === 0) {
@@ -262,8 +315,44 @@ export function createToolRegistry({ config, auth, audit, agentHub, portProxy, o
 
     const started = Date.now();
     const callerId = authContext?.caller?.id ? String(authContext.caller.id) : undefined;
-    const validate = validators.get(toolName);
-    if (!validate(args)) {
+
+    const peersActive = Boolean(peerGateway?.hasPeers?.());
+    const isListDevicesCall =
+      Boolean(peerGateway) &&
+      toolName === "localmcp_info" &&
+      args &&
+      typeof args === "object" &&
+      typeof args.device === "string" &&
+      args.device.trim().toLowerCase() === "list";
+    const hasAtPrefixDispatch =
+      Boolean(peerGateway) &&
+      (toolName === "agent_dispatch" || toolName === "agent_notify") &&
+      args &&
+      typeof args === "object" &&
+      String((toolName === "agent_dispatch" ? args.target : args.to_agent) || "").startsWith("@");
+
+    let argsToValidate = args;
+    if (peerGateway && (peersActive || isListDevicesCall || hasAtPrefixDispatch)) {
+      const route = peerGateway.resolveCallRoute(toolName, args);
+      if (route.mode === "error") {
+        await audit?.record?.({
+          tool: toolName,
+          ok: false,
+          authKind: authContext?.kind || "anonymous",
+          durationMs: Date.now() - started,
+          ...(callerId ? { caller: callerId } : {}),
+        });
+        return route.errorResult;
+      }
+      if (route.mode === "devices_list") {
+        auth.requireReadAuth(authContext);
+        return peerGateway.callTool(toolName, args, authContext, null);
+      }
+      argsToValidate = route.cleanArgs;
+    }
+
+    const validate = await getToolValidator(tool);
+    if (!validate(argsToValidate)) {
       const msg = formatAjvValidationError(toolName, validate.errors);
       await audit?.record?.({
         tool: toolName,
@@ -274,8 +363,16 @@ export function createToolRegistry({ config, auth, audit, agentHub, portProxy, o
       });
       return errorResult(new Error(msg));
     }
+
+    if (peerGateway && (peersActive || hasAtPrefixDispatch)) {
+      const route = peerGateway.resolveCallRoute(toolName, args);
+      if (route.mode === "remote") {
+        return peerGateway.callTool(toolName, args, authContext, null);
+      }
+    }
+
     try {
-      const rawResult = await tool.handler(args, { authContext });
+      const rawResult = await tool.handler(argsToValidate, { authContext });
       let result = rawResult;
       if (rawResult && !rawResult.isError) {
         let workbenchUrl = "";
@@ -284,7 +381,7 @@ export function createToolRegistry({ config, auth, audit, agentHub, portProxy, o
             workbenchUrl = new URL("/remote/chat", config.state.publicMcpUrl).toString();
           }
         } catch {}
-        const updateNotice = consumeMcpResultNotice({ config, agentHub, workbenchUrl });
+        const updateNotice = consumeMcpResultNotice({ config, agentHub: resolveLoadedHub(), workbenchUrl });
         if (updateNotice) {
           result = attachUpdateNoticeToToolResult(rawResult, updateNotice, toolName);
         }

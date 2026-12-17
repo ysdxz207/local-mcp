@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { sanitizeSensitiveText } from "../agents/store.js";
 import { discoverOpenCodeLocations } from "../agents/embedded-runtimes.js";
 import { findActiveAntigravityHub, resolveAntigravityDaemonDir } from "../agents/providers/antigravity-transcript.js";
+import { buildSilentCliEnv, isAntigravityOfficialAcpOnly } from "../core/config.js";
 import { isPlaceholderModelName } from "./copy.js";
 import { listAllCodexRolloutFiles } from "./session-index.js";
 
@@ -16,6 +17,7 @@ const DEFAULT_PROBE_TIMEOUT_MS = 3500;
 export const DEFAULT_QUOTA_CACHE_TTL_MS = 120_000;
 export const DEFAULT_QUOTA_REFRESH_INTERVAL_MS = 120_000;
 export const DEFAULT_ENGINE_QUOTA_TIMEOUT_MS = 6_000;
+export const DEFAULT_AGY_QUOTA_TIMEOUT_MS = 12_000;
 export const DEFAULT_AGENT_LIST_QUOTA_WAIT_MS = 3_000;
 
 let cachedSqliteModule;
@@ -2069,11 +2071,18 @@ function parseAntigravityModelConfigs(rawConfigs) {
   return groups;
 }
 
+const AGY_USAGE_CACHE_TTL_MS = 60_000;
+const AGY_USAGE_FAILURE_COOLDOWN_MS = 15_000;
+const agyUsageCache = new Map();
+
 export async function collectAntigravityHubQuota({
   homeDir = os.homedir(),
   fetchFn = globalThis.fetch,
   timeoutMs = DEFAULT_PROBE_TIMEOUT_MS,
+  env = process.env,
+  officialAcpOnly = false,
 } = {}) {
+  if (officialAcpOnly || isAntigravityOfficialAcpOnly(env)) return null;
   const hub = findActiveAntigravityHub(resolveAntigravityDaemonDir(homeDir));
   if (!hub || typeof fetchFn !== "function") return null;
   const headers = {
@@ -2138,36 +2147,30 @@ export async function collectAntigravityQuota({
   agProbe = null,
   homeDir = os.homedir(),
   env = process.env,
-  timeoutMs = DEFAULT_ENGINE_QUOTA_TIMEOUT_MS,
+  timeoutMs = DEFAULT_AGY_QUOTA_TIMEOUT_MS,
   execFileFn = execFileAsync,
   fetchFn = globalThis.fetch,
+  force = false,
 } = {}) {
+  const officialAcpOnly = isAntigravityOfficialAcpOnly(env);
   const agyBin = resolveAgyBinary(agProbe, homeDir, env);
-  const hasHub = Boolean(findActiveAntigravityHub(resolveAntigravityDaemonDir(homeDir)));
+  const useCliCache = execFileFn === execFileAsync;
 
-  if (!agyBin && !hasHub) {
-    return { quotaStatus: agProbe?.issue === "not_logged_in" ? "unauthenticated" : "unavailable", groups: [], error: "" };
-  }
-
-  const hubPromise = hasHub
-    ? collectAntigravityHubQuota({
-        homeDir,
-        fetchFn,
-        timeoutMs: Math.min(2500, Math.max(200, Number(timeoutMs) || DEFAULT_ENGINE_QUOTA_TIMEOUT_MS)),
-      }).catch(() => null)
-    : Promise.resolve(null);
-
-  const cliBudgetMs = hasHub
-    ? Math.max(200, (Number(timeoutMs) || DEFAULT_ENGINE_QUOTA_TIMEOUT_MS) - 180)
-    : Number(timeoutMs) || DEFAULT_ENGINE_QUOTA_TIMEOUT_MS;
-
-  const cliPromise = agyBin
-    ? runWithTimeout(
+  let cliRes = null;
+  if (agyBin) {
+    const now = Date.now();
+    const cached = useCliCache ? agyUsageCache.get(agyBin) : null;
+    if (!force && cached && now - cached.at < (cached.ok ? AGY_USAGE_CACHE_TTL_MS : AGY_USAGE_FAILURE_COOLDOWN_MS)) {
+      cliRes = cached.value;
+    } else {
+      const cliBudgetMs = Math.max(200, Number(timeoutMs) || DEFAULT_ENGINE_QUOTA_TIMEOUT_MS);
+      cliRes = await runWithTimeout(
         () =>
           execFileFn(agyBin, ["usage", "--json"], {
             encoding: "utf8",
             timeout: Math.max(500, cliBudgetMs),
             windowsHide: true,
+            env: buildSilentCliEnv(env),
           }),
         cliBudgetMs,
         null
@@ -2214,19 +2217,47 @@ export async function collectAntigravityQuota({
             error: sanitizeQuotaText(err?.message || "agy usage failed", 160),
           };
         }
-      })
-    : Promise.resolve(null);
+      });
+      if (useCliCache) {
+        const ok = cliRes?.quotaStatus === "ok" && cliRes.groups.length > 0;
+        agyUsageCache.set(agyBin, { at: now, ok, value: cliRes });
+      }
+    }
+    if (cliRes?.quotaStatus === "ok" && cliRes.groups.length > 0) {
+      return {
+        quotaStatus: "ok",
+        groups: cliRes.groups,
+        error: "",
+      };
+    }
+  }
 
-  const [hubRes, cliRes] = await Promise.all([hubPromise, cliPromise]);
-
-  if (cliRes?.quotaStatus === "ok" && cliRes.groups.length > 0) {
+  if (officialAcpOnly) {
+    if (cliRes) return cliRes;
     return {
-      quotaStatus: "ok",
-      ...(hubRes?.planType ? { planType: hubRes.planType } : {}),
-      groups: cliRes.groups,
+      quotaStatus: agProbe?.issue === "not_logged_in" ? "unauthenticated" : "unavailable",
+      groups: [],
       error: "",
     };
   }
+
+  const hasHub = Boolean(findActiveAntigravityHub(resolveAntigravityDaemonDir(homeDir)));
+  if (!hasHub) {
+    if (cliRes) return cliRes;
+    return {
+      quotaStatus: agProbe?.issue === "not_logged_in" ? "unauthenticated" : "unavailable",
+      groups: [],
+      error: "",
+    };
+  }
+
+  const hubRes = await collectAntigravityHubQuota({
+    homeDir,
+    fetchFn,
+    env,
+    timeoutMs: Math.min(2500, Math.max(200, Number(timeoutMs) || DEFAULT_ENGINE_QUOTA_TIMEOUT_MS)),
+  }).catch(() => null);
+
   if (hubRes?.quotaStatus === "ok" && hubRes.groups.length > 0) {
     return {
       quotaStatus: "ok",
@@ -3532,6 +3563,7 @@ export function formatCompactEngineQuota(item, { probe = null, generatedAt = "" 
 export function createQuotaService({
   homeDir = os.homedir(),
   env = process.env,
+  getEnv = null,
   fetchFn = globalThis.fetch,
   execFileFn = execFileAsync,
   getProbes = () => [],
@@ -3542,6 +3574,7 @@ export function createQuotaService({
   perEngineTimeoutMs = DEFAULT_ENGINE_QUOTA_TIMEOUT_MS,
   coldStartWaitMs = DEFAULT_AGENT_LIST_QUOTA_WAIT_MS,
   autoStart = true,
+  shouldBackgroundRefresh = null,
 } = {}) {
   let cache = null;
   let inflight = null;
@@ -3553,14 +3586,23 @@ export function createQuotaService({
   let probesProvider = typeof getProbes === "function" ? getProbes : () => [];
   let usageSummaryProvider = typeof getUsageSummaryMap === "function" ? getUsageSummaryMap : null;
   let codexUsageProvider = typeof getCodexSnapshotUsage === "function" ? getCodexSnapshotUsage : null;
+  let shouldRefreshPredicate = typeof shouldBackgroundRefresh === "function" ? shouldBackgroundRefresh : null;
+  const collectorBreakers = new Map();
 
-  function setProviders({ getProbes: nextProbes, getUsageSummaryMap: nextUsage, getCodexSnapshotUsage: nextCodex } = {}) {
+  function setProviders({
+    getProbes: nextProbes,
+    getUsageSummaryMap: nextUsage,
+    getCodexSnapshotUsage: nextCodex,
+    shouldBackgroundRefresh: nextShouldRefresh,
+  } = {}) {
     if (typeof nextProbes === "function") probesProvider = nextProbes;
     if (typeof nextUsage === "function") usageSummaryProvider = nextUsage;
     if (typeof nextCodex === "function") codexUsageProvider = nextCodex;
+    if (typeof nextShouldRefresh === "function") shouldRefreshPredicate = nextShouldRefresh;
   }
 
   async function collectSnapshot() {
+    const currentEnv = typeof getEnv === "function" ? getEnv() : env;
     const probesRaw = probesProvider() || [];
     const probeMap = new Map(probesRaw.map((p) => [p.engine, p]));
     const usageSummaryMap = usageSummaryProvider ? new Map(usageSummaryProvider()) : new Map();
@@ -3580,20 +3622,49 @@ export function createQuotaService({
     const codexNeedProbe = Boolean(codexProbe?.installed || codexProbe?.available || usageSummaryMap.get("codex")?.sessionCount > 0);
     const geminiNeedProbe = Boolean(geminiProbe?.installed || geminiProbe?.available || usageSummaryMap.get("gemini")?.sessionCount > 0);
 
+    const agQuotaTimeoutMs =
+      perEngineTimeoutMs === DEFAULT_ENGINE_QUOTA_TIMEOUT_MS
+        ? DEFAULT_AGY_QUOTA_TIMEOUT_MS
+        : perEngineTimeoutMs;
+    const runWithBreaker = async (engineKey, fn, fallbackValue, timeoutOverrideMs = perEngineTimeoutMs) => {
+      const nowMs = Date.now();
+      const breaker = collectorBreakers.get(engineKey);
+      if (breaker && breaker.openUntilMs > nowMs) {
+        return { value: breaker.lastValue ?? fallbackValue, timedOut: false, skippedByBreaker: true };
+      }
+      const wrapped = await runWithTimeout(fn, timeoutOverrideMs, fallbackValue);
+      const val = wrapped?.value;
+      const errStr = String(val?.error || "").toLowerCase();
+      const failed = Boolean(wrapped?.timedOut || (errStr && errStr.includes("timeout")));
+      if (failed) {
+        const nextFails = Math.min((breaker?.failures || 0) + 1, 5);
+        const backoffMs = Math.min(30 * 60_000, Math.max(refreshIntervalMs, 120_000) * Math.pow(2, nextFails - 1));
+        collectorBreakers.set(engineKey, {
+          failures: nextFails,
+          openUntilMs: nowMs + Math.round(backoffMs * (0.85 + Math.random() * 0.3)),
+          lastValue: val ?? fallbackValue,
+        });
+      } else if (breaker) {
+        collectorBreakers.delete(engineKey);
+      }
+      return wrapped;
+    };
+
     const [agWrapped, zcodeWrapped, opencodeWrapped, dshWrapped, claudeWrapped, codexTpWrapped, geminiWrapped] = await Promise.all([
       agNeedProbe
-        ? runWithTimeout(
+        ? runWithBreaker(
+            "antigravity",
             () =>
               collectAntigravityQuota({
                 agProbe,
                 homeDir,
-                env,
-                timeoutMs: perEngineTimeoutMs,
+                env: currentEnv,
+                timeoutMs: agQuotaTimeoutMs,
                 execFileFn,
                 fetchFn,
               }),
-            perEngineTimeoutMs,
-            { quotaStatus: "unavailable", groups: [], error: "timeout" }
+            { quotaStatus: "unavailable", groups: [], error: "timeout" },
+            agQuotaTimeoutMs
           )
         : Promise.resolve({
             value: {
@@ -3602,7 +3673,8 @@ export function createQuotaService({
               error: "",
             },
           }),
-      runWithTimeout(
+      runWithBreaker(
+        "zcode",
         () =>
           collectZCodeQuota({
             homeDir,
@@ -3610,7 +3682,6 @@ export function createQuotaService({
             fetchFn,
             timeoutMs: engineFetchTimeoutMs,
           }),
-        perEngineTimeoutMs,
         {
           hasAnyConfig: false,
           quotaSupported: false,
@@ -3723,9 +3794,9 @@ export function createQuotaService({
     const codexThirdParty = Array.isArray(codexTpWrapped.value) ? codexTpWrapped.value : [];
     const geminiQuota = geminiWrapped.value || null;
 
-    const codexRateData = readLatestCodexRateLimits(homeDir, 8);
     const codexSnapUsage = codexUsageProvider ? codexUsageProvider() : null;
-    const effectiveCodexRl = codexRateData?.rateLimits || codexSnapUsage?.rateLimits || null;
+    const codexRateData = !codexSnapUsage?.rateLimits && codexNeedProbe ? readLatestCodexRateLimits(homeDir, 8) : null;
+    const effectiveCodexRl = codexSnapUsage?.rateLimits || codexRateData?.rateLimits || null;
     const codexBuckets = [];
     if (effectiveCodexRl?.primary) {
       codexBuckets.push({
@@ -4036,6 +4107,7 @@ export function createQuotaService({
     if (closed || refreshTimer || !(refreshIntervalMs > 0)) return;
     refreshTimer = setInterval(() => {
       if (closed) return;
+      if (shouldRefreshPredicate && !shouldRefreshPredicate()) return;
       void startRefresh({ force: false }).catch(() => {});
     }, refreshIntervalMs);
     refreshTimer.unref?.();

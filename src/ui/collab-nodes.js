@@ -41,6 +41,12 @@ export function buildSessionCollaborationContext({ sessions = [], tasks = [], re
       engine: String(s.engine || "").toLowerCase(),
       title: s.title || s.sessionId || s.id,
       status: s.status || "ready",
+      updatedAt: s.updatedAt || "",
+      mtimeMs: Number(s.mtimeMs) || Date.parse(s.updatedAt || 0) || 0,
+      createdMs: Date.parse(s.createdAt || "") || Number(s.mtimeMs) || Date.parse(s.updatedAt || 0) || 0,
+      nativeTopLevel: Boolean(s._nativeTopLevel),
+      subagentAuthoritative: Boolean(s._subagentAuthoritative),
+      hasSubagentInbound: Boolean(s.inboundCollabHint?.isSubagent),
     };
     sessionsById.set(entry.id, entry);
     if (entry.sessionId && !sessionsBySid.has(entry.sessionId)) {
@@ -244,6 +250,141 @@ export function buildSessionCollaborationContext({ sessions = [], tasks = [], re
     }
   }
 
+  const subagentParentByChild = new Map();
+  const subagentsByParent = new Map();
+  const unlinkSubagent = (childId) => {
+    const parentRec = subagentParentByChild.get(childId);
+    if (!parentRec) return;
+    subagentParentByChild.delete(childId);
+    const childMap = subagentsByParent.get(parentRec.parentId);
+    if (childMap) {
+      childMap.delete(childId);
+      if (childMap.size === 0) subagentsByParent.delete(parentRec.parentId);
+    }
+  };
+  const linkSubagent = (parentEntry, childEntry) => {
+    if (!parentEntry?.id || !childEntry?.id || parentEntry.id === childEntry.id) return;
+    if (childEntry.nativeTopLevel) return;
+    if (!subagentParentByChild.has(childEntry.id)) {
+      subagentParentByChild.set(childEntry.id, {
+        parentId: parentEntry.id,
+        parentTitle: parentEntry.title || parentEntry.sessionId || parentEntry.id,
+        parentEngine: parentEntry.engine || "",
+      });
+    }
+    let childMap = subagentsByParent.get(parentEntry.id);
+    if (!childMap) {
+      childMap = new Map();
+      subagentsByParent.set(parentEntry.id, childMap);
+    }
+    if (!childMap.has(childEntry.id)) {
+      childMap.set(childEntry.id, {
+        id: childEntry.id,
+        sessionId: childEntry.sessionId || childEntry.id,
+        engine: childEntry.engine || "",
+        title: childEntry.title || childEntry.sessionId || childEntry.id,
+        status: childEntry.status || "ready",
+        updatedAt: childEntry.updatedAt || "",
+        mtimeMs: Number(childEntry.mtimeMs) || 0,
+      });
+    }
+  };
+
+  for (const s of Array.isArray(sessions) ? sessions : []) {
+    if (!s?.id) continue;
+    const childEntry = sessionsById.get(s.id) || s;
+    if (!childEntry.nativeTopLevel) {
+      const inHint = s.inboundCollabHint?.fromRef ? s.inboundCollabHint : null;
+      if (inHint?.isSubagent && inHint.fromRef) {
+        const parentResolved = resolveSessionRef(inHint.fromRef, inHint.fromEngine || s.engine);
+        if (parentResolved?.canNavigate && parentResolved.id !== s.id) {
+          linkSubagent(parentResolved, childEntry);
+        }
+      } else if (s.isSubagent && s.parentSessionId) {
+        const parentResolved = resolveSessionRef(s.parentSessionId, s.parentEngine || s.engine);
+        if (parentResolved?.canNavigate && parentResolved.id !== s.id) {
+          linkSubagent(parentResolved, childEntry);
+        }
+      }
+    }
+    for (const outHint of Array.isArray(s.outboundCollabHints) ? s.outboundCollabHints : []) {
+      if (!outHint?.isSubagent || !outHint?.targetRef) continue;
+      const childResolved = resolveSessionRef(outHint.targetRef, outHint.peerEngine || s.engine);
+      if (!childResolved?.canNavigate || childResolved.id === s.id) continue;
+      if (childResolved.nativeTopLevel) continue;
+      if (childResolved.subagentAuthoritative && !childResolved.hasSubagentInbound) continue;
+      linkSubagent(childEntry, childResolved);
+    }
+  }
+
+  // Strict cycle-breaking & orphan-ancestor protection:
+  // Never allow mutual cycles (A <-> B) or missing roots to hide sessions from the sidebar.
+  let cycleRemoved = true;
+  while (cycleRemoved) {
+    cycleRemoved = false;
+    for (const startId of Array.from(subagentParentByChild.keys())) {
+      const pathNodes = [];
+      const idxByNode = new Map();
+      let cur = startId;
+      while (cur && subagentParentByChild.has(cur)) {
+        if (idxByNode.has(cur)) {
+          const cycleSlice = pathNodes.slice(idxByNode.get(cur));
+          let promoteId = cycleSlice[0];
+          let bestScore = -Infinity;
+          for (const cid of cycleSlice) {
+            const ent = sessionsById.get(cid);
+            const score =
+              (ent?.nativeTopLevel ? 1000 : 0) +
+              (!ent?.hasSubagentInbound ? 100 : 0) +
+              (ent?.createdMs ? -ent.createdMs / 1e13 : 0);
+            if (score > bestScore || (score === bestScore && cid < promoteId)) {
+              bestScore = score;
+              promoteId = cid;
+            }
+          }
+          unlinkSubagent(promoteId);
+          cycleRemoved = true;
+          break;
+        }
+        idxByNode.set(cur, pathNodes.length);
+        pathNodes.push(cur);
+        cur = subagentParentByChild.get(cur)?.parentId || "";
+      }
+      if (cycleRemoved) break;
+    }
+  }
+  for (const childId of Array.from(subagentParentByChild.keys())) {
+    let cur = childId;
+    let steps = 0;
+    const maxSteps = sessionsById.size + 2;
+    while (cur && subagentParentByChild.has(cur) && steps < maxSteps) {
+      cur = subagentParentByChild.get(cur)?.parentId || "";
+      steps += 1;
+    }
+    if (!cur || !sessionsById.has(cur) || steps >= maxSteps) {
+      unlinkSubagent(childId);
+    }
+  }
+
+  for (const [parentId, childMap] of subagentsByParent.entries()) {
+    const items = Array.from(childMap.values())
+      .sort((a, b) => {
+        const aAct = a.status === "running" || a.status === "waiting" ? 1 : 0;
+        const bAct = b.status === "running" || b.status === "waiting" ? 1 : 0;
+        if (aAct !== bAct) return bAct - aAct;
+        return (b.mtimeMs || 0) - (a.mtimeMs || 0);
+      })
+      .map(({ mtimeMs: _ignoreMtime, ...rest }) => rest);
+    const runningSubagentCount = items.filter((c) => c.status === "running" || c.status === "waiting").length;
+    const sum = ensureSummary(parentId);
+    sum.subagents = items.slice(0, 24);
+    sum.subagentCount = items.length;
+    sum.runningSubagentCount = runningSubagentCount;
+    if (runningSubagentCount > sum.runningCount) {
+      sum.runningCount = runningSubagentCount;
+    }
+  }
+
   for (const [sid, sum] of collabSummaryBySession.entries()) {
     delete sum._peerIds;
     collabSummaryBySession.set(sid, sum);
@@ -256,6 +397,8 @@ export function buildSessionCollaborationContext({ sessions = [], tasks = [], re
     registeredByAgentId,
     resolveSessionRef,
     collabSummaryBySession,
+    subagentParentByChild,
+    subagentsByParent,
   };
 }
 
@@ -431,16 +574,22 @@ export function mergeCollabStepsInTurn(steps, collabCtx = null, { currentSession
       // Update live remote status
       const liveTaskStatus = taskRecord ? mapRemoteTaskStatus(taskRecord.status) : "";
       const outStatus = mapRemoteTaskStatus(c.remoteTaskStatus);
+      const childLiveStatus =
+        resolved?.status === "waiting"
+          ? "waiting"
+          : resolved?.status === "running"
+          ? "running"
+          : "";
       if (liveTaskStatus) {
         meta.status = liveTaskStatus;
       } else if (outStatus) {
         meta.status = outStatus;
+      } else if (childLiveStatus && (c.isSubagentDispatch || (meta.dispatchCount > 0 && meta.pollCount === 0))) {
+        meta.status = childLiveStatus;
       } else if (step.status === "running") {
         meta.status = "running";
       } else if (step.status === "error") {
         meta.status = "error";
-      } else if (resolved?.status === "running" && meta.dispatchCount > 0 && meta.pollCount === 0) {
-        meta.status = "running";
       } else {
         meta.status = "ok";
       }

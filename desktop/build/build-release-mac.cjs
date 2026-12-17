@@ -9,14 +9,18 @@ const {
   ensureCloudflaredBinary,
   ensureCuaDriverBinaries,
   ensureReleaseTsfunnelBinary,
+  installReproducibleProdDependencies,
 } = require("./release-bins.cjs");
 const { createMacDmgBackgroundPng, createMacDmgInstallHelperHtml } = require("./dmg-guide-gen.cjs");
 
 const ROOT_DIR = path.resolve(__dirname, "..", "..");
 const RELEASE_DIR = path.join(ROOT_DIR, "dist-release");
-const DISPLAY_NAME = "本地智控";
+const DISPLAY_NAME = "LocalMCP";
 const ASCII_NAME = "LocalMCP";
-const PKG_VERSION = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, "package.json"), "utf8")).version || "0.0.2";
+const PKG_VERSION =
+  String(process.env.LOCALMCP_BUILD_VERSION || "").trim() ||
+  JSON.parse(fs.readFileSync(path.join(ROOT_DIR, "package.json"), "utf8")).version ||
+  "0.0.2";
 
 function copyFileChecked(src, dest) {
   if (!fs.existsSync(src)) {
@@ -93,6 +97,7 @@ async function main() {
       "desktop/migration.cjs",
       "desktop/perf-profile.cjs",
       "desktop/preload.cjs",
+      "desktop/protocol-handler.cjs",
       "desktop/runtime-manager.cjs",
       "desktop/tunnel-subdomain.cjs",
       "desktop/frp-helper.cjs",
@@ -113,12 +118,8 @@ async function main() {
       }
     }
 
-    console.log("[mac-release] Installing minimal production dependencies...");
-    execSync("npm install --omit=dev --ignore-scripts --no-audit --no-fund", {
-      cwd: stageDir,
-      stdio: "inherit",
-      windowsHide: true,
-    });
+    console.log("[mac-release] Installing minimal production dependencies via npm ci...");
+    installReproducibleProdDependencies({ rootDir: ROOT_DIR, destDir: stageDir });
     const pruned = pruneNodeModules(path.join(stageDir, "node_modules"));
     console.log(`[mac-release] Pruned ${pruned.removedFiles} non-runtime files and ${pruned.removedDirs} dirs from node_modules.`);
 
@@ -179,6 +180,13 @@ async function main() {
         identity: null,
         extendInfo: {
           LSHasLocalizedDisplayName: true,
+          CFBundleURLTypes: [
+            {
+              CFBundleURLName: "dev.localmcp.desktop",
+              CFBundleURLSchemes: ["localmcp"],
+              CFBundleTypeRole: "Editor",
+            },
+          ],
         },
         target: [{ target: "dmg", arch: ["arm64"] }],
         artifactName: `${ASCII_NAME}-${PKG_VERSION}-mac-\${arch}.\${ext}`,

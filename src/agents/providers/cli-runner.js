@@ -161,6 +161,7 @@ export function spawnAsyncCli({
     timeoutTimer.unref?.();
   }
 
+  let sessionIdPersisted = false;
   const handleStdout = (text) => {
     diskLogger.writeChunk("stdout", text);
     if (aborted) return;
@@ -171,11 +172,15 @@ export function spawnAsyncCli({
     for (const line of lines) {
       if (parseLine) parseLine(line, state, "stdout");
       if (checkAbort()) return;
+      flushLiveFinalMessage();
     }
-    if (state.sessionId) {
+    if (state.sessionId && !sessionIdPersisted) {
       const cur = store.getTask(taskId);
-      if (cur && !cur.sessionId) {
-        store.updateTask(taskId, { sessionId: state.sessionId });
+      if (cur) {
+        if (!cur.sessionId) {
+          store.updateTask(taskId, { sessionId: state.sessionId });
+        }
+        sessionIdPersisted = true;
       }
     }
     flushLiveFinalMessage();
@@ -303,7 +308,7 @@ export function formatCuaDispatchResult(cuaRes) {
     statusMessage: cuaRes.output,
     remoteStopSupported: false,
     transport: "cua_ui",
-    foregroundVisible: true,
+    foregroundVisible: cuaRes?.foregroundVisible !== undefined ? Boolean(cuaRes.foregroundVisible) : true,
     initialOutput: cuaRes.output,
   };
 }

@@ -7,8 +7,10 @@ import {
   evaluateEngineAvailability,
   inspectWorkBuddyAuth,
 } from "../availability.js";
-import { pushViaCua } from "../cua-push.js";
+import { pushViaCua, stopViaCua } from "../cua-push.js";
 import { resolveEngineDispatchDefaults } from "../model-catalog.js";
+import { resolveWorkBuddyPermissionMode } from "../permission-modes.js";
+import { findWorkBuddySessionCwd } from "../../ui/sessions/workbuddy.js";
 import {
   createBinResolver,
   findBundledAppExecutable,
@@ -68,6 +70,9 @@ export function createWorkBuddyAdapter({
     async refreshProbe(opts) {
       await winState.refresh(opts);
     },
+    resolveSessionCwd(sessionId) {
+      return findWorkBuddySessionCwd(effectiveHome, sessionId);
+    },
     probe() {
       const binRes = resolveWorkBuddyBin();
       const bin = binRes.path;
@@ -75,7 +80,9 @@ export function createWorkBuddyAdapter({
         typeof findBinOverride === "function"
           ? ""
           : findBundledAppExecutable("workbuddy", { home: effectiveHome, env: effectiveEnv });
-      const dataDir = path.join(effectiveHome, ".workbuddy");
+      const wbDataDir = path.join(effectiveHome, ".workbuddy");
+      const cbDataDir = path.join(effectiveHome, ".codebuddy");
+      const dataDir = existsSync(wbDataDir) ? wbDataDir : existsSync(cbDataDir) ? cbDataDir : "";
       const win = winState.get();
       const windowDetected = Boolean(win.detected);
       const wbAuth = bin ? inspectWorkBuddyAuth({ home: effectiveHome, env: effectiveEnv }) : undefined;
@@ -98,6 +105,7 @@ export function createWorkBuddyAdapter({
         cliReady,
         desktopInstalled,
         desktopRunning: windowDetected,
+        desktopExecutable: desktopExe || "",
         supportsPush: available,
         foregroundPush: windowDetected,
         queueSupported: false,
@@ -110,7 +118,7 @@ export function createWorkBuddyAdapter({
           ? "WorkBuddy Desktop window open (CUA foreground push ready)"
           : "Open WorkBuddy window or install codebuddy CLI",
         executable: bin || desktopExe || "",
-        dataDir: existsSync(dataDir) ? dataDir : "",
+        dataDir,
         detail:
           transport === "cua_ui"
             ? "WorkBuddy Desktop window ready (CUA UI)"
@@ -129,7 +137,7 @@ export function createWorkBuddyAdapter({
       });
       return applyAvailabilityToProbe(baseProbe, availability);
     },
-    async dispatch({ prompt, cwd, model, title = "", foreground = false, taskId, store }) {
+    async dispatch({ prompt, cwd, model, mode = "", title = "", foreground = false, taskId, store }) {
       const bin = findBin();
       const targetCwd = resolveCwdPath(cwd);
       const cliAuthed = Boolean(bin && inspectWorkBuddyAuth({ home: effectiveHome, env: effectiveEnv }).loggedIn);
@@ -148,9 +156,11 @@ export function createWorkBuddyAdapter({
         env: effectiveEnv,
         allowNativeFallback: true,
       });
+      const cleanPermMode = resolveWorkBuddyPermissionMode(mode);
       const args = ["-p", "--output-format", "stream-json"];
       if (targetCwd) args.push("--add-dir", targetCwd);
       if (effectiveModel) args.push("--model", effectiveModel);
+      if (cleanPermMode) args.push("--permission-mode", cleanPermMode);
       args.push(prompt);
       const child = runSpawnCli({
         bin,
@@ -170,12 +180,33 @@ export function createWorkBuddyAdapter({
         foregroundVisible: false,
       };
     },
-    async pushMessage({ targetId = "", message, title = "", cwd, model, foreground = false, taskId, store }) {
+    async steer({ targetId = "", message, title = "", cwd } = {}) {
       const bin = findBin();
+      if (!bin || !targetId) {
+        await winState.refresh();
+        if (winState.get().detected) {
+          return await pushViaCua({ engine: "workbuddy", message, title, cwd, mode: "steer", cuaClient });
+        }
+      }
+      return { supported: false, reason: "codebuddy_cli_oneshot_no_steer" };
+    },
+    async pushMessage({ targetId = "", message, title = "", cwd, model, mode = "", deliveryMode = "auto", foreground = false, taskId, store }) {
+      const bin = findBin();
+      const effectiveCwd =
+        resolveCwdPath(cwd) ||
+        resolveCwdPath(targetId ? findWorkBuddySessionCwd(effectiveHome, targetId) : "") ||
+        cwd;
       if (foreground || !bin || !targetId) {
         await winState.refresh();
         if (winState.get().detected && (foreground || !bin || !targetId)) {
-          return await pushViaCua({ engine: "workbuddy", message, title, cuaClient });
+          return await pushViaCua({
+            engine: "workbuddy",
+            message,
+            title,
+            cwd: effectiveCwd,
+            mode: deliveryMode === "interrupt" ? "interrupt" : deliveryMode === "steer" ? "steer" : "send",
+            cuaClient,
+          });
         }
       }
       if (!bin) throw new Error("CodeBuddy CLI is not installed on this machine.");
@@ -190,10 +221,12 @@ export function createWorkBuddyAdapter({
         allowCuaFallback: true,
       });
       if (guard.cuaResult) return guard.cuaResult;
+      const cleanPermMode = resolveWorkBuddyPermissionMode(mode);
       const args = ["-p", "--resume", targetId, "--output-format", "stream-json"];
       if (model) args.push("--model", model);
+      if (cleanPermMode) args.push("--permission-mode", cleanPermMode);
       args.push(message);
-      const child = runSpawnCli({ bin, args, cwd, taskId, store, parseLine: parseCodeBuddyLine });
+      const child = runSpawnCli({ bin, args, cwd: effectiveCwd, taskId, store, parseLine: parseCodeBuddyLine });
       return {
         delivered: true,
         transport: "codebuddy_cli",
@@ -202,6 +235,11 @@ export function createWorkBuddyAdapter({
       };
     },
     inspect: createCliProcessInspector("CodeBuddy process"),
-    cancel: createCliProcessCanceller({ remoteStopFromPid: false }),
+    async cancel(task, reason = "") {
+      if (task?.transport === "cua_ui") {
+        return await stopViaCua({ engine: "workbuddy", cwd: task?.cwd || "", cuaClient });
+      }
+      return await createCliProcessCanceller({ remoteStopFromPid: false })(task, reason);
+    },
   };
 }

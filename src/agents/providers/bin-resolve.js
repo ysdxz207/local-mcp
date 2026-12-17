@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -112,6 +112,40 @@ export function findNewestGlobFile(rootDir, prefix, relParts = []) {
   return "";
 }
 
+function findWindowsStoreCodexAliases({ home = os.homedir(), env = process.env } = {}) {
+  const localAppData = env.LOCALAPPDATA || path.join(home, "AppData", "Local");
+  const winAppsDir = path.join(localAppData, "Microsoft", "WindowsApps");
+  if (!existsSync(winAppsDir)) return { appDirs: [], directBins: [] };
+  const appDirs = [];
+  const directBins = [];
+  const probeAlias = (aliasPath) => {
+    try {
+      const target = readlinkSync(aliasPath);
+      if (!target) return;
+      const appDir = path.basename(path.dirname(target)).toLowerCase() === "resources"
+        ? path.dirname(path.dirname(target))
+        : path.dirname(target);
+      if (appDir && !appDirs.includes(appDir)) appDirs.push(appDir);
+    } catch {}
+  };
+  try {
+    for (const entry of readdirSync(winAppsDir, { withFileTypes: true })) {
+      if (entry.isDirectory() && /^OpenAI\.Codex_/i.test(entry.name)) {
+        const sub = path.join(winAppsDir, entry.name);
+        probeAlias(path.join(sub, "codex.exe"));
+        probeAlias(path.join(sub, "chatgpt-desktop.exe"));
+        probeAlias(path.join(sub, "codex-core-command-runner.exe"));
+        const subCodex = path.join(sub, "codex.exe");
+        if (existsSync(subCodex) && !directBins.includes(subCodex)) directBins.push(subCodex);
+      }
+    }
+  } catch {}
+  probeAlias(path.join(winAppsDir, "codex.exe"));
+  probeAlias(path.join(winAppsDir, "chatgpt-desktop.exe"));
+  probeAlias(path.join(winAppsDir, "codex-core-command-runner.exe"));
+  return { appDirs, directBins };
+}
+
 export function findBundledCodexCandidates({
   platform = PLATFORM,
   home = os.homedir(),
@@ -123,14 +157,19 @@ export function findBundledCodexCandidates({
     const progFiles = env.ProgramFiles || "C:\\Program Files";
     const msixCodex = findNewestGlobFile(path.join(progFiles, "WindowsApps"), "OpenAI.Codex_", ["app", "resources", "codex.exe"]);
     if (msixCodex) list.push(msixCodex);
+    const storeAliases = findWindowsStoreCodexAliases({ home, env });
+    for (const appDir of storeAliases.appDirs) {
+      list.push(path.join(appDir, "resources", "codex.exe"));
+    }
     list.push(
+      ...storeAliases.directBins,
       path.join(localAppData, "Programs", "Codex", "resources", "codex.exe"),
       path.join(localAppData, "Microsoft", "WindowsApps", "codex.exe")
     );
   } else if (platform === "darwin") {
     list.push("/Applications/Codex.app/Contents/Resources/codex");
   }
-  return list.filter(Boolean);
+  return Array.from(new Set(list.filter(Boolean)));
 }
 
 export function findBundledClaudeCandidates({
@@ -242,9 +281,10 @@ export function findBundledZCodeCandidates({
     ]);
   }
   if (platform === "darwin") {
+    const macAppsDir = env.LOCALMCP_MACOS_APPS_DIR || "/Applications";
     return rankExistingZCodeCandidates([
       path.join(home, ".zcode", "cli-shim", "entry.cjs"),
-      "/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs",
+      path.join(macAppsDir, "ZCode.app", "Contents", "Resources", "glm", "zcode.cjs"),
     ]);
   }
   return [path.join(home, ".zcode", "cli-shim", "entry.cjs")];
@@ -260,7 +300,8 @@ export function findBundledDshCandidates({
     return [path.join(localAppData, "Programs", "DeepSeek Harness", "resources", "runtime", "cli", "bin", "dsh.cmd")];
   }
   if (platform === "darwin") {
-    return ["/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"];
+    const macAppsDir = env.LOCALMCP_MACOS_APPS_DIR || "/Applications";
+    return [path.join(macAppsDir, "DeepSeek Harness.app", "Contents", "Resources", "runtime", "cli", "bin", "dsh")];
   }
   return [];
 }
@@ -275,7 +316,16 @@ export function findBundledAppExecutable(engine, { platform = PLATFORM, home = o
       ? ["/Applications/Antigravity.app"]
       : [],
     codex: platform === "win32"
-      ? [findNewestGlobFile(path.join(progFiles, "WindowsApps"), "OpenAI.Codex_", ["app", "Codex.exe"]), path.join(localAppData, "Programs", "Codex", "Codex.exe")]
+      ? [
+          findNewestGlobFile(path.join(progFiles, "WindowsApps"), "OpenAI.Codex_", ["app", "ChatGPT.exe"]),
+          findNewestGlobFile(path.join(progFiles, "WindowsApps"), "OpenAI.Codex_", ["app", "Codex.exe"]),
+          ...findWindowsStoreCodexAliases({ home, env }).appDirs.flatMap((appDir) => [
+            path.join(appDir, "ChatGPT.exe"),
+            path.join(appDir, "Codex.exe"),
+          ]),
+          path.join(localAppData, "Programs", "Codex", "ChatGPT.exe"),
+          path.join(localAppData, "Programs", "Codex", "Codex.exe"),
+        ]
       : platform === "darwin"
       ? ["/Applications/Codex.app"]
       : [],
@@ -303,9 +353,23 @@ export function findBundledAppExecutable(engine, { platform = PLATFORM, home = o
       ? ["/Applications/ZCode.app"]
       : [],
     cursor: platform === "win32"
-      ? [path.join(localAppData, "Programs", "cursor", "resources", "app", "bin", "cursor.cmd"), path.join(localAppData, "Programs", "cursor", "Cursor.exe"), path.join(progFiles, "Cursor", "Cursor.exe")]
+      ? [
+          path.join(localAppData, "Programs", "cursor", "resources", "app", "bin", "grok-build.cmd"),
+          path.join(localAppData, "Programs", "cursor", "resources", "app", "bin", "cursor.cmd"),
+          path.join(localAppData, "Programs", "cursor", "Cursor.exe"),
+          path.join(localAppData, "Programs", "Grok Build", "Grok Build.exe"),
+          path.join(progFiles, "Cursor", "Cursor.exe"),
+          path.join(progFiles, "Grok Build", "Grok Build.exe"),
+        ]
       : platform === "darwin"
-      ? ["/Applications/Cursor.app/Contents/Resources/app/bin/cursor", "/Applications/Cursor.app"]
+      ? [
+          "/Applications/Grok Build.app/Contents/Resources/app/bin/grok-build",
+          "/Applications/Grok Build.app/Contents/Resources/app/bin/cursor",
+          "/Applications/Grok Build.app",
+          "/Applications/Cursor.app/Contents/Resources/app/bin/grok-build",
+          "/Applications/Cursor.app/Contents/Resources/app/bin/cursor",
+          "/Applications/Cursor.app",
+        ]
       : [],
     windsurf: platform === "win32"
       ? [path.join(localAppData, "Programs", "Windsurf", "resources", "app", "bin", "windsurf.cmd"), path.join(localAppData, "Programs", "Windsurf", "Windsurf.exe"), path.join(progFiles, "Windsurf", "Windsurf.exe")]
@@ -316,6 +380,15 @@ export function findBundledAppExecutable(engine, { platform = PLATFORM, home = o
       ? [path.join(localAppData, "Programs", "OpenCode", "OpenCode.exe")]
       : platform === "darwin"
       ? ["/Applications/OpenCode.app", "/Applications/OpenCode.app/Contents/Resources/bin/opencode"]
+      : [],
+    gemini: platform === "win32"
+      ? [
+          path.join(localAppData, "Google", "Gemini", "Gemini.exe"),
+          path.join(localAppData, "Programs", "Google", "Gemini", "Gemini.exe"),
+          path.join(progFiles, "Google", "Gemini", "Gemini.exe"),
+        ]
+      : platform === "darwin"
+      ? ["/Applications/Google Gemini.app", "/Applications/Gemini.app"]
       : [],
     accio: platform === "win32"
       ? [path.join(localAppData, "Programs", "Accio", "Accio.exe")]

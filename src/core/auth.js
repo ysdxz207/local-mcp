@@ -216,16 +216,33 @@ export function verifyUiSessionToken(
   };
 }
 
-export function createAuthService({ config, now = () => Date.now() }) {
+export function createAuthService({ config, peerStore = null, now = () => Date.now() }) {
+  let activePeerStore = peerStore;
   const oauthClients = new Map();
   const oauthCodes = new Map();
   const consumedCodes = new Map();
   const oauthTokens = new Map();
   const mcpSessions = new Map();
   const MAX_OAUTH_CLIENTS = 128;
+  const MAX_OAUTH_CODES = 512;
+  const MAX_OAUTH_TOKENS = 512;
   const MAX_USED_CODES = 512;
   const MAX_MCP_SESSIONS = 512;
   const MCP_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+  let lastSessionsFileSig = "";
+
+  function pruneBoundedExpiryMap(map, maxEntries, nowMs = Date.now()) {
+    for (const [k, v] of map) {
+      if (!v || (Number.isFinite(v.expiresAt) && v.expiresAt <= nowMs)) {
+        map.delete(k);
+      }
+    }
+    while (map.size >= maxEntries) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  }
 
   function getAuthFingerprint() {
     const sk = String(config?.state?.secretKey || "");
@@ -367,9 +384,24 @@ export function createAuthService({ config, now = () => Date.now() }) {
     }
   }
 
-  function loadPersistedMcpSessions() {
+  function getFileSigSafe(filePath) {
+    if (!filePath) return "";
+    try {
+      const st = fs.statSync(filePath);
+      return `${st.size}:${st.mtimeMs}`;
+    } catch {
+      return "";
+    }
+  }
+
+  function loadPersistedMcpSessions({ force = false } = {}) {
+    const storePath = getSessionsStorePath();
+    const sig = getFileSigSafe(storePath);
+    if (!force && sig === lastSessionsFileSig) return;
+    lastSessionsFileSig = sig;
+    if (!sig) return;
     const now = Date.now();
-    for (const item of readMcpSessionsFromDisk(getSessionsStorePath(), now)) {
+    for (const item of readMcpSessionsFromDisk(storePath, now)) {
       const existing = mcpSessions.get(item.sessionId);
       if (!existing || item.lastSeenAt > existing.lastSeenAt) {
         mcpSessions.set(item.sessionId, item);
@@ -394,6 +426,7 @@ export function createAuthService({ config, now = () => Date.now() }) {
       }
       const all = Array.from(merged.values()).slice(-MAX_MCP_SESSIONS);
       writeJsonAtomic(storePath, { authFingerprint: getAuthFingerprint(), sessions: all });
+      lastSessionsFileSig = getFileSigSafe(storePath);
     } catch {}
   }
 
@@ -631,6 +664,35 @@ export function createAuthService({ config, now = () => Date.now() }) {
     return match ? match[1].trim() : "";
   }
 
+  function extractPeerToken(req, url) {
+    const headerToken = req?.headers?.["x-peer-token"];
+    if (typeof headerToken === "string" && headerToken.trim()) {
+      return headerToken.trim();
+    }
+    const queryToken = String(url?.searchParams?.get("peer-token") || "").trim();
+    if (queryToken) return queryToken;
+    const bearer = extractBearerToken(req);
+    if (bearer && bearer.startsWith("lmcp_pt_")) {
+      return bearer;
+    }
+    return "";
+  }
+
+  function authenticatePeer(req, url) {
+    if (!activePeerStore || typeof activePeerStore.verifyPeerToken !== "function") return null;
+    const token = extractPeerToken(req, url);
+    if (!token) return null;
+    return activePeerStore.verifyPeerToken(token);
+  }
+
+  function hasValidPeerToken(req, url) {
+    return Boolean(authenticatePeer(req, url));
+  }
+
+  function setPeerStore(nextStore) {
+    activePeerStore = nextStore || null;
+  }
+
   function hasValidSecretKey(req, url) {
     if (!config.state.secretKey) return false;
     const provided = extractSecretKey(req, url);
@@ -713,7 +775,14 @@ export function createAuthService({ config, now = () => Date.now() }) {
     const oauthClientName = oauthClientId ? String(oauthClients.get(oauthClientId)?.clientName || oauthClientId) : "";
     const userAgent = String(headers["user-agent"] || "").trim();
     const compactUa = userAgent ? userAgent.split(/\s+/)[0].slice(0, 60) : "";
-    const channel = baseAuth?.kind === "oauth" ? "oauth" : isDirectLoopback(req || { headers: {} }) ? "loopback" : "tunnel";
+    const channel =
+      baseAuth?.kind === "peer"
+        ? "peer"
+        : baseAuth?.kind === "oauth"
+          ? "oauth"
+          : isDirectLoopback(req || { headers: {} })
+            ? "loopback"
+            : "tunnel";
 
     let headerClient = headerCaller;
     let headerSession = "";
@@ -723,11 +792,15 @@ export function createAuthService({ config, now = () => Date.now() }) {
       headerSession = headerCaller.slice(colonIdx + 1).trim();
     }
 
+    const peerClientName =
+      baseAuth?.kind === "peer" ? String(baseAuth.peerAlias || baseAuth.peerDeviceId || "peer").trim() : "";
+
     const clientName =
       headerClient ||
       queryClient ||
       sessionEntry?.clientName ||
       oauthClientName ||
+      peerClientName ||
       compactUa ||
       (channel === "loopback" ? "local-client" : "remote-client");
 
@@ -744,13 +817,17 @@ export function createAuthService({ config, now = () => Date.now() }) {
         : `${sessionEntry.clientName}:${mcpSessionId.slice(0, 18)}`;
     } else if (oauthClientName) {
       id = oauthClientId && oauthClientName !== oauthClientId ? `${oauthClientName}:${oauthClientId}` : oauthClientName;
+    } else if (baseAuth?.kind === "peer" && baseAuth.peerDeviceId) {
+      id = `peer:${baseAuth.peerDeviceId}`;
     } else if (compactUa) {
       id = `${compactUa}@${channel}`;
     } else {
       id = `${baseAuth?.kind || "anonymous"}@${channel}`;
     }
 
-    const explicit = Boolean(headerCaller || queryClient || querySession || sessionEntry?.clientName || oauthClientId);
+    const explicit = Boolean(
+      headerCaller || queryClient || querySession || sessionEntry?.clientName || oauthClientId || baseAuth?.kind === "peer"
+    );
     return {
       id,
       clientName,
@@ -764,10 +841,21 @@ export function createAuthService({ config, now = () => Date.now() }) {
 
   function authenticateRequest(req, url) {
     let baseAuth = { kind: "anonymous", scope: "" };
+    const presentedPeerToken = extractPeerToken(req, url);
     if (hasValidSecretKey(req, url)) {
       baseAuth = { kind: "secret-key", scope: "local.control" };
     } else {
-      const token = extractBearerToken(req);
+      const peerMatch = authenticatePeer(req, url);
+      if (peerMatch) {
+        baseAuth = {
+          kind: "peer",
+          scope: peerMatch.permission === "full" ? "local.read local.control" : "local.read",
+          permission: peerMatch.permission,
+          peerDeviceId: peerMatch.deviceId,
+          peerAlias: peerMatch.alias,
+        };
+      }
+      const token = baseAuth.kind === "anonymous" && !presentedPeerToken ? extractBearerToken(req) : "";
       if (token) {
         const stateless = verifyStatelessOAuthToken(token, "access");
         if (stateless) {
@@ -783,7 +871,7 @@ export function createAuthService({ config, now = () => Date.now() }) {
           }
         }
       }
-      if (baseAuth.kind === "anonymous" && isTrustedDirectLoopback(req)) {
+      if (baseAuth.kind === "anonymous" && !presentedPeerToken && isTrustedDirectLoopback(req)) {
         baseAuth = { kind: "local", scope: "local.control" };
       }
     }
@@ -795,16 +883,32 @@ export function createAuthService({ config, now = () => Date.now() }) {
   }
 
   function requireReadAuth(authContext) {
+    if (authContext?.kind === "peer") {
+      if (!String(authContext.scope || "").trim()) {
+        throw new Error("Peer read authorization required.");
+      }
+      return;
+    }
     if (
       authContext.kind === "anonymous" ||
-      (config.state.quickTunnel && authContext.kind !== "secret-key" && authContext.kind !== "local")
+      (config.state.quickTunnel &&
+        authContext.kind !== "secret-key" &&
+        authContext.kind !== "local" &&
+        authContext.kind !== "peer")
     ) {
       throw new Error("Read authorization required.");
     }
   }
 
   function requireControlAuth(controlPin, authContext) {
-    if (authContext.kind === "secret-key" || authContext.kind === "local") return;
+    if (authContext?.kind === "secret-key" || authContext?.kind === "local") return;
+    if (authContext?.kind === "peer") {
+      const scopes = String(authContext.scope || "").split(/\s+/).filter(Boolean);
+      if (authContext.permission === "full" || (authContext.permission !== "readonly" && scopes.includes("local.control"))) {
+        return;
+      }
+      throw new Error("Peer connection is restricted to readonly permissions on this device.");
+    }
     if (authContext.kind === "oauth" && String(authContext.scope || "").split(/\s+/).includes("local.control")) {
       return;
     }
@@ -979,6 +1083,7 @@ export function createAuthService({ config, now = () => Date.now() }) {
       });
       const code = statelessCode || randomToken(24);
       if (!statelessCode) {
+        pruneBoundedExpiryMap(oauthCodes, MAX_OAUTH_CODES);
         oauthCodes.set(code, {
           clientId,
           redirectUri,
@@ -1043,6 +1148,7 @@ export function createAuthService({ config, now = () => Date.now() }) {
           scope: verified.scope,
           expiresAt: Date.now() + refreshTtl * 1000,
         });
+        pruneBoundedExpiryMap(oauthTokens, MAX_OAUTH_TOKENS);
         oauthTokens.set(nextAccess, {
           clientId: verified.clientId,
           scope: verified.scope,
@@ -1105,6 +1211,7 @@ export function createAuthService({ config, now = () => Date.now() }) {
         scope: record.scope,
         expiresAt: Date.now() + refreshTtl * 1000,
       });
+      pruneBoundedExpiryMap(oauthTokens, MAX_OAUTH_TOKENS);
       oauthTokens.set(accessToken, {
         clientId,
         scope: record.scope,
@@ -1132,6 +1239,10 @@ export function createAuthService({ config, now = () => Date.now() }) {
     extractSecretKey,
     extractBearerToken,
     hasValidSecretKey,
+    extractPeerToken,
+    authenticatePeer,
+    hasValidPeerToken,
+    setPeerStore,
     isTrustedMobileOrigin,
     signUiSessionToken: (opts = {}) =>
       signUiSessionToken({

@@ -21,7 +21,13 @@ const UPDATE_POLICIES = Object.freeze([
   "disabled",
 ]);
 
+const UPDATE_CHANNELS = Object.freeze([
+  "stable",
+  "preview",
+]);
+
 const DEFAULT_UPDATE_POLICY = "auto_hot_notify_restart";
+const DEFAULT_UPDATE_CHANNEL = "stable";
 const DEFAULT_RELEASE_URL = "https://github.com/ssesweb/local-mcp/releases/latest";
 const MAX_HIGHLIGHTS = 3;
 const MAX_SUMMARY_CHARS = 140;
@@ -71,26 +77,75 @@ function writeJsonAtomicSafe(filePath, data) {
   }
 }
 
+function parseSemverParts(raw) {
+  const clean = String(raw || "0.0.0")
+    .trim()
+    .replace(/^v/i, "")
+    .split("+")[0];
+  const dashIdx = clean.indexOf("-");
+  const coreStr = dashIdx >= 0 ? clean.slice(0, dashIdx) : clean;
+  const preStr = dashIdx >= 0 ? clean.slice(dashIdx + 1) : "";
+  const core = coreStr.split(".").map((n) => parseInt(n, 10) || 0);
+  const pre = preStr
+    ? preStr
+        .split(".")
+        .map((part) => part.trim())
+        .filter(Boolean)
+    : [];
+  return { core, pre };
+}
+
 /**
- * Compare two semantic version strings (major.minor.patch).
+ * Compare two SemVer 2.0 version strings (major.minor.patch with optional prerelease identifiers).
  */
 function compareSemver(a, b) {
-  const pa = String(a || "0.0.0")
-    .trim()
-    .replace(/^v/i, "")
-    .split(".")
-    .map((n) => parseInt(n, 10) || 0);
-  const pb = String(b || "0.0.0")
-    .trim()
-    .replace(/^v/i, "")
-    .split(".")
-    .map((n) => parseInt(n, 10) || 0);
+  const pa = parseSemverParts(a);
+  const pb = parseSemverParts(b);
   for (let i = 0; i < 3; i += 1) {
-    if ((pa[i] || 0) !== (pb[i] || 0)) {
-      return (pa[i] || 0) > (pb[i] || 0) ? 1 : -1;
+    if ((pa.core[i] || 0) !== (pb.core[i] || 0)) {
+      return (pa.core[i] || 0) > (pb.core[i] || 0) ? 1 : -1;
     }
   }
+  const aHasPre = pa.pre.length > 0;
+  const bHasPre = pb.pre.length > 0;
+  if (!aHasPre && !bHasPre) return 0;
+  if (!aHasPre && bHasPre) return 1;
+  if (aHasPre && !bHasPre) return -1;
+  const len = Math.max(pa.pre.length, pb.pre.length);
+  for (let i = 0; i < len; i += 1) {
+    if (i >= pa.pre.length) return -1;
+    if (i >= pb.pre.length) return 1;
+    const ia = pa.pre[i];
+    const ib = pb.pre[i];
+    if (ia === ib) continue;
+    const aNum = /^\d+$/.test(ia);
+    const bNum = /^\d+$/.test(ib);
+    if (aNum && bNum) {
+      const na = Number(ia);
+      const nb = Number(ib);
+      if (na !== nb) return na > nb ? 1 : -1;
+      continue;
+    }
+    if (aNum && !bNum) return -1;
+    if (!aNum && bNum) return 1;
+    return ia > ib ? 1 : -1;
+  }
   return 0;
+}
+
+function isPreviewVersion(version) {
+  return /-(?:preview|alpha|beta|rc)\b/i.test(String(version || "").trim());
+}
+
+function normalizeUpdateChannel(channel, currentVersion = "") {
+  const raw = String(channel || "").trim().toLowerCase();
+  if (UPDATE_CHANNELS.includes(raw)) {
+    return raw;
+  }
+  if (currentVersion && isPreviewVersion(currentVersion)) {
+    return "preview";
+  }
+  return DEFAULT_UPDATE_CHANNEL;
 }
 
 function maxSemver(a, b) {
@@ -163,7 +218,7 @@ function getDesktopSettingsFilePath(artifactDir) {
 /**
  * Read persisted update policy, agent notification mute toggle, and consumed versions.
  */
-function readUpdatePreferences({ artifactDir = "", dataDir = "", settings = null } = {}) {
+function readUpdatePreferences({ artifactDir = "", dataDir = "", settings = null, currentVersion = "" } = {}) {
   const resolvedArt = resolveArtifactDir({ artifactDir, dataDir });
   const diskSettings = settings && typeof settings === "object" ? settings : readJsonSafe(getDesktopSettingsFilePath(resolvedArt));
   const diskState = readJsonSafe(getUpdateStateFilePath(resolvedArt));
@@ -173,6 +228,13 @@ function readUpdatePreferences({ artifactDir = "", dataDir = "", settings = null
     policy = normalizeUpdatePolicy(diskSettings.updatePolicy, diskSettings.autoUpdate);
   } else if (diskState && (typeof diskState.policy === "string" || typeof diskState.updatePolicy === "string" || typeof diskState.autoUpdate === "boolean")) {
     policy = normalizeUpdatePolicy(diskState.policy || diskState.updatePolicy, diskState.autoUpdate);
+  }
+
+  let channel = normalizeUpdateChannel("", currentVersion);
+  if (diskSettings && typeof diskSettings.updateChannel === "string" && diskSettings.updateChannel.trim()) {
+    channel = normalizeUpdateChannel(diskSettings.updateChannel, currentVersion);
+  } else if (diskState && typeof (diskState.updateChannel || diskState.channel) === "string" && String(diskState.updateChannel || diskState.channel).trim()) {
+    channel = normalizeUpdateChannel(diskState.updateChannel || diskState.channel, currentVersion);
   }
 
   let notifyAgentOnUpdate = true;
@@ -192,6 +254,8 @@ function readUpdatePreferences({ artifactDir = "", dataDir = "", settings = null
 
   return {
     policy,
+    channel,
+    updateChannel: channel,
     autoUpdate: isAutoUpdateEnabledForPolicy(policy),
     notifyAgentOnUpdate,
     lastNotifiedVersion,
@@ -207,6 +271,8 @@ function writeUpdatePreferences({
   artifactDir = "",
   dataDir = "",
   policy = undefined,
+  channel = undefined,
+  updateChannel = undefined,
   autoUpdate = undefined,
   notifyAgentOnUpdate = undefined,
   lastNotifiedVersion = undefined,
@@ -235,6 +301,11 @@ function writeUpdatePreferences({
     next.policy = resolvedPolicy;
     next.updatePolicy = resolvedPolicy;
     next.autoUpdate = isAutoUpdateEnabledForPolicy(resolvedPolicy);
+  }
+  if (channel !== undefined || updateChannel !== undefined) {
+    const resolvedChannel = normalizeUpdateChannel(updateChannel !== undefined ? updateChannel : channel);
+    next.channel = resolvedChannel;
+    next.updateChannel = resolvedChannel;
   }
   if (typeof notifyAgentOnUpdate === "boolean") {
     next.notifyAgentOnUpdate = notifyAgentOnUpdate;
@@ -274,13 +345,22 @@ function writeUpdatePreferences({
   return next;
 }
 
+const RELEASE_LANG_BUCKETS = ["zh", "zh-Hant", "en", "ja", "es", "ko", "fr", "de", "pt"];
+
 function resolveLangBucket(uiLanguage = "") {
   const raw = String(uiLanguage || process.env.UI_LANGUAGE || process.env.LC_ALL || process.env.LANG || "zh")
     .trim()
-    .toLowerCase();
-  if (raw.startsWith("en")) return "en";
-  if (raw.startsWith("ja")) return "ja";
+    .toLowerCase()
+    .replace(/_/g, "-");
+  if (raw === "zh-tw" || raw === "zh-hk" || raw === "zh-mo" || raw.startsWith("zh-hant")) return "zh-Hant";
   if (raw.startsWith("zh")) return "zh";
+  if (raw.startsWith("ja")) return "ja";
+  if (raw.startsWith("es")) return "es";
+  if (raw.startsWith("ko")) return "ko";
+  if (raw.startsWith("fr")) return "fr";
+  if (raw.startsWith("de")) return "de";
+  if (raw.startsWith("pt")) return "pt";
+  if (raw.startsWith("en")) return "en";
   return "zh";
 }
 
@@ -329,6 +409,11 @@ function parseNotesFromReleaseBody(rawBody) {
       continue;
     }
     if (inFence || line.startsWith("|") || line.startsWith(">")) continue;
+    if (/^(?:###|<summary[^>]*>(?:<b>)?)\s*(繁體中文|繁体中文|Traditional Chinese)/i.test(line)) {
+      currentLang = "zh-Hant";
+      notesI18n["zh-Hant"] = notesI18n["zh-Hant"] || [];
+      continue;
+    }
     if (/^(?:###|<summary[^>]*>(?:<b>)?)\s*(简体中文|中文)/i.test(line)) {
       currentLang = "zh";
       notesI18n.zh = notesI18n.zh || [];
@@ -342,6 +427,31 @@ function parseNotesFromReleaseBody(rawBody) {
     if (/^(?:###|<summary[^>]*>(?:<b>)?)\s*(日本語|Japanese)/i.test(line)) {
       currentLang = "ja";
       notesI18n.ja = notesI18n.ja || [];
+      continue;
+    }
+    if (/^(?:###|<summary[^>]*>(?:<b>)?)\s*(Español|Spanish)/i.test(line)) {
+      currentLang = "es";
+      notesI18n.es = notesI18n.es || [];
+      continue;
+    }
+    if (/^(?:###|<summary[^>]*>(?:<b>)?)\s*(한국어|Korean)/i.test(line)) {
+      currentLang = "ko";
+      notesI18n.ko = notesI18n.ko || [];
+      continue;
+    }
+    if (/^(?:###|<summary[^>]*>(?:<b>)?)\s*(Français|French)/i.test(line)) {
+      currentLang = "fr";
+      notesI18n.fr = notesI18n.fr || [];
+      continue;
+    }
+    if (/^(?:###|<summary[^>]*>(?:<b>)?)\s*(Deutsch|German)/i.test(line)) {
+      currentLang = "de";
+      notesI18n.de = notesI18n.de || [];
+      continue;
+    }
+    if (/^(?:###|<summary[^>]*>(?:<b>)?)\s*(Português|Portuguese)/i.test(line)) {
+      currentLang = "pt";
+      notesI18n.pt = notesI18n.pt || [];
       continue;
     }
     if (/^<\/details>/i.test(line) || /^#{1,3}\s+/.test(line)) {
@@ -379,6 +489,36 @@ function extractFirstSentence(text, maxChars = MAX_SUMMARY_CHARS) {
   return truncateClean(clean, maxChars);
 }
 
+function localizePreviewSummaryText(rawSummary, bucket) {
+  const text = String(rawSummary || "").trim();
+  if (!text || bucket === "zh") return text;
+  const sinceMatch = text.match(/^较\s+(\S+)\s+共\s+(\d+)\s+项更新[（(]([^）)]+)[）)]$/);
+  if (sinceMatch) {
+    const [, prevTag, count, sha] = sinceMatch;
+    if (bucket === "zh-Hant") return `較 ${prevTag} 共 ${count} 項更新（${sha}）`;
+    if (bucket === "ja") return `${prevTag} から ${count} 件の更新（${sha}）`;
+    if (bucket === "es") return `${count} cambios desde ${prevTag} (${sha})`;
+    if (bucket === "ko") return `${prevTag} 이후 ${count}개 변경 (${sha})`;
+    if (bucket === "fr") return `${count} changements depuis ${prevTag} (${sha})`;
+    if (bucket === "de") return `${count} Änderungen seit ${prevTag} (${sha})`;
+    if (bucket === "pt") return `${count} alterações desde ${prevTag} (${sha})`;
+    return `${count} changes since ${prevTag} (${sha})`;
+  }
+  const previewMatch = text.match(/^预览版\s+(\S+)\s+共\s+(\d+)\s+项更新[（(]([^）)]+)[）)]$/);
+  if (previewMatch) {
+    const [, pv, count, sha] = previewMatch;
+    if (bucket === "zh-Hant") return `預覽版 ${pv} 共 ${count} 項更新（${sha}）`;
+    if (bucket === "ja") return `プレビュー版 ${pv}：${count} 件の更新（${sha}）`;
+    if (bucket === "es") return `Vista previa ${pv}: ${count} cambios (${sha})`;
+    if (bucket === "ko") return `프리뷰 ${pv}: ${count}개 변경 (${sha})`;
+    if (bucket === "fr") return `Aperçu ${pv} : ${count} changements (${sha})`;
+    if (bucket === "de") return `Vorschau ${pv}: ${count} Änderungen (${sha})`;
+    if (bucket === "pt") return `Prévia ${pv}: ${count} alterações (${sha})`;
+    return `Preview ${pv}: ${count} changes (${sha})`;
+  }
+  return text;
+}
+
 /**
  * Extract a concise 1-sentence summary, up to 3 highlights, and urgency from manifest or GitHub release body.
  */
@@ -388,6 +528,7 @@ function extractReleaseDigest({
   notes = [],
   notesI18n = {},
   summary = "",
+  summaryI18n = {},
   highlights = [],
   urgency = "",
   publishedAt = "",
@@ -396,7 +537,7 @@ function extractReleaseDigest({
 } = {}) {
   const parsedBody = rawBody ? parseNotesFromReleaseBody(rawBody) : { notes: [], notesI18n: {} };
   const mergedI18n = {};
-  for (const lang of ["zh", "en", "ja"]) {
+  for (const lang of RELEASE_LANG_BUCKETS) {
     const src =
       Array.isArray(notesI18n?.[lang]) && notesI18n[lang].length > 0
         ? notesI18n[lang]
@@ -408,12 +549,24 @@ function extractReleaseDigest({
     }
   }
 
+  const mergedSummaryI18n = {};
+  if (summaryI18n && typeof summaryI18n === "object") {
+    for (const lang of RELEASE_LANG_BUCKETS) {
+      const val = cleanMarkdownText(summaryI18n[lang]);
+      if (val) mergedSummaryI18n[lang] = truncateClean(val, MAX_SUMMARY_CHARS);
+    }
+  }
+
   const bucket = resolveLangBucket(uiLanguage);
   const rawCandidates = [];
-  if (Array.isArray(highlights) && highlights.length > 0) {
-    rawCandidates.push(...highlights);
-  } else if (mergedI18n[bucket]?.length) {
+  if (mergedI18n[bucket]?.length) {
     rawCandidates.push(...mergedI18n[bucket]);
+  } else if (bucket === "zh-Hant" && mergedI18n.zh?.length) {
+    rawCandidates.push(...mergedI18n.zh);
+  } else if (bucket !== "zh" && bucket !== "zh-Hant" && mergedI18n.en?.length) {
+    rawCandidates.push(...mergedI18n.en);
+  } else if (Array.isArray(highlights) && highlights.length > 0) {
+    rawCandidates.push(...highlights);
   } else if (Array.isArray(notes) && notes.length > 0) {
     rawCandidates.push(...notes);
   } else if (mergedI18n.zh?.length) {
@@ -436,9 +589,13 @@ function extractReleaseDigest({
     if (dedupedHighlights.length >= MAX_HIGHLIGHTS) break;
   }
 
-  const explicitSummary = cleanMarkdownText(summary);
-  const derivedSummary = explicitSummary
-    ? truncateClean(explicitSummary, MAX_SUMMARY_CHARS)
+  const localizedExplicitSummary =
+    mergedSummaryI18n[bucket] ||
+    (bucket === "zh-Hant" && mergedSummaryI18n.zh ? mergedSummaryI18n.zh : "") ||
+    (bucket !== "zh" && bucket !== "zh-Hant" && mergedSummaryI18n.en ? mergedSummaryI18n.en : "") ||
+    localizePreviewSummaryText(cleanMarkdownText(summary), bucket);
+  const derivedSummary = localizedExplicitSummary
+    ? truncateClean(localizedExplicitSummary, MAX_SUMMARY_CHARS)
     : dedupedHighlights.length > 0
     ? extractFirstSentence(dedupedHighlights[0], MAX_SUMMARY_CHARS)
     : cleanMarkdownText(releaseTitle)
@@ -448,7 +605,7 @@ function extractReleaseDigest({
   const normalizedUrgency = String(urgency || "").trim().toLowerCase();
   const signalText = [
     releaseTitle,
-    explicitSummary,
+    localizedExplicitSummary,
     ...dedupedHighlights,
     ...(Array.isArray(notes) ? notes : []),
     rawBody,
@@ -469,12 +626,14 @@ function extractReleaseDigest({
 
   return {
     summary: derivedSummary,
+    summaryI18n: mergedSummaryI18n,
     highlights: dedupedHighlights,
     urgency: resolvedUrgency,
     publishedAt: cleanPublishedAt,
     releaseUrl: cleanReleaseUrl,
     notes:
       mergedI18n[bucket] ||
+      (bucket === "zh-Hant" ? mergedI18n.zh : bucket !== "zh" ? mergedI18n.en : null) ||
       (Array.isArray(notes) && notes.length ? notes.map(String) : parsedBody.notes?.length ? parsedBody.notes : dedupedHighlights),
     notesI18n: mergedI18n,
   };
@@ -657,11 +816,16 @@ function buildUnifiedUpdateState({
   autoUpdate: autoUpdateOverride = undefined,
 } = {}) {
   const resolvedArt = resolveArtifactDir({ artifactDir, dataDir });
-  const prefs = readUpdatePreferences({ artifactDir: resolvedArt, dataDir, settings });
+  const curHint = String(currentVersion || raw?.currentVersion || "").trim().replace(/^v/i, "");
+  const prefs = readUpdatePreferences({ artifactDir: resolvedArt, dataDir, settings, currentVersion: curHint });
   const diskState = prefs.diskState || {};
   const mergedRaw = { ...diskState, ...(raw && typeof raw === "object" ? raw : {}) };
 
   const cur = String(currentVersion || mergedRaw.currentVersion || "").trim().replace(/^v/i, "");
+  const effectiveChannel = normalizeUpdateChannel(
+    mergedRaw.updateChannel || mergedRaw.channel || prefs.channel,
+    cur
+  );
   const rawLatest = String(mergedRaw.latestVersion || cur || "").trim().replace(/^v/i, "");
   const killSwitch = Boolean(mergedRaw.killSwitch);
   const rawHasUpdate = !killSwitch && Boolean(rawLatest && cur && compareSemver(rawLatest, cur) > 0);
@@ -688,6 +852,7 @@ function buildUnifiedUpdateState({
     notes: mergedRaw.notes,
     notesI18n: mergedRaw.notesI18n,
     summary: hasUpdate || mergedRaw.summary ? mergedRaw.summary : "",
+    summaryI18n: hasUpdate || mergedRaw.summaryI18n ? mergedRaw.summaryI18n : {},
     highlights: hasUpdate || Array.isArray(mergedRaw.highlights) ? mergedRaw.highlights : [],
     urgency: mergedRaw.urgency,
     publishedAt: mergedRaw.publishedAt || mergedRaw.releasedAt || "",
@@ -729,11 +894,14 @@ function buildUnifiedUpdateState({
   const updateInfo = {
     state,
     policy: effectivePolicy,
+    channel: effectiveChannel,
+    updateChannel: effectiveChannel,
     currentVersion: cur,
     latestVersion,
     updateType,
     requiresRestart,
     summary: hasUpdate ? digest.summary : "",
+    summaryI18n: hasUpdate ? digest.summaryI18n : {},
     highlights: hasUpdate ? digest.highlights : [],
     urgency: hasUpdate ? digest.urgency : "normal",
     publishedAt: digest.publishedAt,
@@ -754,9 +922,27 @@ function buildUnifiedUpdateState({
     downloadProgress: Number(mergedRaw.downloadProgress) || 0,
     downloadedBytes: Number(mergedRaw.downloadedBytes) || 0,
     totalBytes: Number(mergedRaw.totalBytes) || 0,
+    downloadSpeedBytesPerSec: policyDisabled ? 0 : Number(mergedRaw.downloadSpeedBytesPerSec) || 0,
+    downloadEtaSeconds: policyDisabled ? 0 : Number(mergedRaw.downloadEtaSeconds) || 0,
+    downloadSource: policyDisabled ? "" : String(mergedRaw.downloadSource || ""),
+    downloadTriedSources:
+      !policyDisabled && Array.isArray(mergedRaw.downloadTriedSources)
+        ? mergedRaw.downloadTriedSources.map((item) => (item && typeof item === "object" ? { ...item } : item))
+        : [],
+    lastSourceSwitchReason: policyDisabled ? "" : String(mergedRaw.lastSourceSwitchReason || ""),
+    downloadAttempt: policyDisabled ? 0 : Number(mergedRaw.downloadAttempt) || 0,
+    downloadRetryAttempt: policyDisabled ? 0 : Number(mergedRaw.downloadRetryAttempt) || 0,
+    downloadMode: policyDisabled ? "" : String(mergedRaw.downloadMode || ""),
+    downloadError:
+      !policyDisabled && mergedRaw.downloadError && typeof mergedRaw.downloadError === "object"
+        ? { ...mergedRaw.downloadError }
+        : null,
+    expectedSha256: String(mergedRaw.expectedSha256 || ""),
+    mirrors: Array.isArray(mergedRaw.mirrors) ? mergedRaw.mirrors.slice() : [],
     activeTaskCount,
     notifyAgentOnUpdate: prefs.notifyAgentOnUpdate,
     lastNotifiedVersion: prefs.lastNotifiedVersion,
+    hotFallbackRecommended: Boolean(hasUpdate && !readyToApply && mergedRaw.hotFallbackRecommended),
     justUpdated,
     ...(error ? { error } : {}),
   };
@@ -764,6 +950,8 @@ function buildUnifiedUpdateState({
   return {
     state,
     policy: effectivePolicy,
+    channel: effectiveChannel,
+    updateChannel: effectiveChannel,
     autoUpdate: isAutoUpdateEnabledForPolicy(effectivePolicy),
     notifyAgentOnUpdate: prefs.notifyAgentOnUpdate,
     lastNotifiedVersion: prefs.lastNotifiedVersion,
@@ -1093,15 +1281,21 @@ function recordUiActivity({
     clearTimeout(entry.flushTimer);
     entry.flushTimer = null;
   }
-  entry.state.lastUiOpenedAt = Math.max(entry.state.lastUiOpenedAt || 0, nowMs);
+  const prevOpenedAt = Number(entry.state.lastUiOpenedAt || 0);
+  const prevCallsSince = Number(entry.state.callsSinceUiOpen || 0);
+  const shouldPersistEngagement =
+    prevCallsSince > 0 || prevOpenedAt <= 0 || Math.abs(nowMs - prevOpenedAt) >= 60_000;
+  entry.state.lastUiOpenedAt = Math.max(prevOpenedAt, nowMs);
   entry.state.callsSinceUiOpen = 0;
   entry.dirty = false;
   entry.dirtyCalls = 0;
-  const doc = serializeEngagementDoc(entry.state);
-  if (writeJsonAtomicSafe(entry.fp, doc)) {
-    const sig = getFileStatSigSafe(entry.fp);
-    entry.lastSavedStat = sig.mtimeMs > 0 ? sig : { mtimeMs: Date.now(), ctimeMs: Date.now(), size: 0, ino: 0 };
-    entry.lastSavedMtimeMs = entry.lastSavedStat.mtimeMs;
+  if (shouldPersistEngagement) {
+    const doc = serializeEngagementDoc(entry.state);
+    if (writeJsonAtomicSafe(entry.fp, doc)) {
+      const sig = getFileStatSigSafe(entry.fp);
+      entry.lastSavedStat = sig.mtimeMs > 0 ? sig : { mtimeMs: Date.now(), ctimeMs: Date.now(), size: 0, ino: 0 };
+      entry.lastSavedMtimeMs = entry.lastSavedStat.mtimeMs;
+    }
   }
 
   if (consumeJustUpdated && currentVersion) {
@@ -1312,8 +1506,10 @@ module.exports = {
   AMBIENT_QUIET_THRESHOLD_MS,
   DEFAULT_RELEASE_URL,
   DEFAULT_STALE_TASK_MAX_AGE_MS,
+  DEFAULT_UPDATE_CHANNEL,
   DEFAULT_UPDATE_POLICY,
   MAX_HIGHLIGHTS,
+  UPDATE_CHANNELS,
   UPDATE_POLICIES,
   UPDATE_STATES,
   buildUnifiedUpdateState,
@@ -1329,9 +1525,11 @@ module.exports = {
   formatOneLineUpdateNotice,
   getUiEngagementFilePath,
   isAutoUpdateEnabledForPolicy,
+  isPreviewVersion,
   loadBundledVersionMeta,
   maxSemver,
   normalizeJustUpdatedReceipt,
+  normalizeUpdateChannel,
   normalizeUpdatePolicy,
   parseNotesFromReleaseBody,
   readUiEngagement,

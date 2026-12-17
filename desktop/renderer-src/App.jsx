@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDownUp,
   ArrowLeftRight,
@@ -11,15 +11,18 @@ import {
   ChevronRight,
   Copy,
   Download,
+  ExternalLink,
   Eye,
   EyeOff,
   FileText,
   Folder,
   FolderOpen,
+  Link2,
   Radar,
   Layers,
   Minus,
   Monitor,
+  MonitorSmartphone,
   Moon,
   Package,
   Pin,
@@ -32,6 +35,7 @@ import {
   Star,
   Sun,
   Terminal,
+  Users,
   X,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -44,10 +48,39 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { cn } from "@/lib/utils";
 import qqGroupQr from "./assets/qq-group-qr.webp";
 import wechatQr from "./assets/wechat-qr.webp";
-import { CopySecurityModal, QuickGuideModal } from "./QuickGuideModal.jsx";
+import { PeerSignalBars, PeerTelemetryPopover } from "./PeerTelemetryPopover.jsx";
+const QuickGuideModal = lazy(() =>
+  import("./QuickGuideModal.jsx").then((m) => ({ default: m.QuickGuideModal }))
+);
+const CopySecurityModal = lazy(() =>
+  import("./QuickGuideModal.jsx").then((m) => ({ default: m.CopySecurityModal }))
+);
+const PeerManagerModal = lazy(() =>
+  import("./PeerManagerModal.jsx").then((m) => ({ default: m.PeerManagerModal }))
+);
+const GroupMeshModal = lazy(() =>
+  import("./GroupMeshModal.jsx").then((m) => ({ default: m.GroupMeshModal }))
+);
+import {
+  dispatchProtocolJoinRequest,
+  installProtocolPasteInterceptor,
+} from "../../src/ui/public/protocol-paste.js";
 import { DeviceIconPicker } from "./components/DeviceIconPicker.jsx";
 import { QuotaRing } from "./components/QuotaRing.jsx";
+import { StageOpticalBackdrop } from "./components/StageOpticalBackdrop.jsx";
 import { formatResetCompact, formatTokensCompact, mapEngineQuotaToRingModel } from "./lib/quota-rings.js";
+import {
+  clearAllViewCaches,
+  clearLogsCache,
+  fetchLibrarySWR,
+  fetchQuotasSWR,
+  getCachedLibrary,
+  getCachedLogs,
+  getCachedQuotas,
+  setCachedLibrary,
+  setCachedLogs,
+  scheduleIdleTask,
+} from "./lib/view-cache.js";
 import {
   ICON_CLS,
   ICON_SIZE,
@@ -58,7 +91,13 @@ import {
 import {
   getUiCopy,
   isPlaceholderModelName,
+  localizeCommandOrSkillMeta,
+  localizePermDescription,
+  localizeToolMeta,
+  normalizeUiLocale,
+  pickLocalizedHighlights,
   pickLocalizedNotes,
+  pickLocalizedSummary,
   resolveAgentAvailabilityHint,
   resolveUiLocale,
 } from "../../src/ui/copy.js";
@@ -92,7 +131,7 @@ const api = typeof window !== "undefined" ? window.mcpDesktop : null;
 
 function getModShortBtnClass(label) {
   const text = String(label || "").trim();
-  const needsFluidWidth = /[^\x00-\x7f]{5,}|[A-Za-z0-9]{8,}/.test(text);
+  const needsFluidWidth = text.length >= 8 || /[^\x00-\x7f]{5,}|[A-Za-z0-9]{8,}/.test(text);
   return needsFluidWidth
     ? "h-8 min-w-[64px] shrink-0 px-2 justify-center"
     : "h-8 w-[64px] shrink-0 px-0 justify-center";
@@ -333,53 +372,71 @@ const PerfHud = React.memo(function PerfHud({ resetHint }) {
     };
 
     let perfPaused = document.documentElement.classList.contains("perf-paused");
+    let perfUnfocused = document.documentElement.classList.contains("perf-unfocused");
+    const isPerfLite = () => document.documentElement.classList.contains("perf-lite");
 
     const start = () => {
       if (active && rafId) return;
-      if (document.hidden || perfPaused) return;
+      if (document.hidden || perfPaused || perfUnfocused || isPerfLite()) return;
       active = true;
       lastFrameTs = 0;
       rafId = requestAnimationFrame(tick);
     };
 
-    const stop = () => {
+    const stop = (keepEcoDot = false) => {
       active = false;
       if (rafId) {
         cancelAnimationFrame(rafId);
         rafId = 0;
       }
       lastFrameTs = 0;
-      renderIdle();
+      if (!keepEcoDot) renderIdle();
     };
 
-    const onFocus = () => {
-      if (!document.hidden && !perfPaused) start();
-    };
-    const onBlur = () => {
-      stop();
-    };
     const onVisibility = () => {
-      if (document.hidden || perfPaused) stop();
+      if (document.hidden || perfPaused || isPerfLite()) stop(false);
+      else if (perfUnfocused) stop(true);
       else start();
     };
     const onPerfPause = (e) => {
-      perfPaused = Boolean(e?.detail?.paused);
-      if (perfPaused) stop();
-      else start();
+      const nextPaused = Boolean(e?.detail?.paused);
+      const nextUnfocused = Boolean(e?.detail?.unfocused);
+      const resumingFocused = !nextPaused && !nextUnfocused && (perfPaused || perfUnfocused);
+      perfPaused = nextPaused;
+      perfUnfocused = nextUnfocused;
+      if (perfPaused || isPerfLite()) {
+        stop(false);
+      } else if (perfUnfocused) {
+        stop(true);
+        if (dotRef.current) dotRef.current.dataset.level = "eco";
+      } else {
+        if (resumingFocused) resetSamples();
+        start();
+      }
+    };
+    const onOpticalFps = (e) => {
+      if (!perfUnfocused || perfPaused || document.hidden) return;
+      const d = e?.detail;
+      if (!d || typeof d.fps !== "number") return;
+      if (textRef.current) {
+        textRef.current.textContent = `${d.fps} FPS · ECO · ${Number(d.ms || 33.3).toFixed(1)}ms`;
+      }
+      if (dotRef.current) {
+        dotRef.current.dataset.level = "eco";
+      }
     };
 
-    if (!document.hidden && !perfPaused) start();
-    window.addEventListener("focus", onFocus);
-    window.addEventListener("blur", onBlur);
+    if (!document.hidden && !perfPaused && !perfUnfocused) start();
+    else if (perfUnfocused && dotRef.current) dotRef.current.dataset.level = "eco";
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("localmcp:perf-pause", onPerfPause);
+    window.addEventListener("localmcp:optical-fps", onOpticalFps);
     return () => {
       stop();
       resetFnRef.current = null;
-      window.removeEventListener("focus", onFocus);
-      window.removeEventListener("blur", onBlur);
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("localmcp:perf-pause", onPerfPause);
+      window.removeEventListener("localmcp:optical-fps", onOpticalFps);
     };
   }, []);
 
@@ -417,6 +474,36 @@ function formatUpdateBadgeMb(bytes) {
   return `${mb.toFixed(1)} MB`;
 }
 
+function formatUpdateSpeed(bytesPerSec) {
+  const num = Math.max(0, Number(bytesPerSec) || 0);
+  if (num <= 0) return "0 KB/s";
+  if (num < 1024 * 1024) return `${Math.max(1, Math.round(num / 1024))} KB/s`;
+  return `${(num / (1024 * 1024)).toFixed(1)} MB/s`;
+}
+
+function formatUpdateEta(seconds) {
+  const raw = Number(seconds) || 0;
+  if (raw > 0 && raw < 1) return `${Math.max(1, Math.round(raw * 1000))}ms`;
+  const total = Math.max(0, Math.ceil(raw));
+  if (total <= 0) return "";
+  if (total < 60) return `${total}s`;
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  if (m < 60) return `${m}m ${String(s).padStart(2, "0")}s`;
+  const h = Math.floor(m / 60);
+  return `${h}h ${String(m % 60).padStart(2, "0")}m`;
+}
+
+function formatUpdateSourceLabel(url) {
+  const raw = String(url || "").trim();
+  if (!raw) return "";
+  try {
+    return new URL(raw).host;
+  } catch {
+    return raw;
+  }
+}
+
 function formatFreedBytes(bytes) {
   const n = Number(bytes) || 0;
   if (n <= 0) return "0 B";
@@ -425,7 +512,7 @@ function formatFreedBytes(bytes) {
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function formatAuditEntry(rec, idx = 0, logsCopy, toolNames) {
+function formatAuditEntry(rec, idx = 0, logsCopy, uiCopyOrLocale) {
   if (!rec || typeof rec !== "object") return rec;
   if (rec.raw && String(rec.raw).trim().startsWith("{")) {
     try {
@@ -449,7 +536,8 @@ function formatAuditEntry(rec, idx = 0, logsCopy, toolNames) {
         if (isError) parts.push(logsCopy?.auditFailed || "调用失败");
         if (durationText) parts.push(durationText);
         if (authText) parts.push(authText);
-        const label = toolNames?.[obj.tool] || "";
+        const toolMeta = localizeToolMeta(obj.tool, uiCopyOrLocale);
+        const label = toolMeta.name || "";
         const head = label && label !== obj.tool ? `${label} [${obj.tool}]` : `[${obj.tool}]`;
         return {
           ...rec,
@@ -461,6 +549,7 @@ function formatAuditEntry(rec, idx = 0, logsCopy, toolNames) {
           auditMeta: {
             label: label || obj.tool,
             tool: obj.tool,
+            description: toolMeta.description || "",
             durationText,
             authText,
           },
@@ -471,19 +560,29 @@ function formatAuditEntry(rec, idx = 0, logsCopy, toolNames) {
   return rec;
 }
 
-function getPermDefs(platform, permsCopy) {
+function getPermDefs(platform, permsCopy, uiCopyOrLocale) {
   const p = permsCopy || {};
   const list = [
-    { key: "ALLOW_WRITES", code: "FS.WRITE", title: p.writes || "文件写入" },
-    { key: "ALLOW_SHELL", code: "SH.EXEC", title: p.shell || "命令执行" },
-    { key: "ALLOW_SCREENSHOT", code: "UI.SNAP", title: p.screenshot || "屏幕截图" },
-    { key: "ALLOW_OPEN", code: "OS.OPEN", title: p.open || "打开应用与链接" },
-    { key: "ALLOW_GUI", code: "UI.CTRL", title: p.gui || "后台桌面与键鼠控制" },
+    { key: "ALLOW_WRITES", code: "FS.WRITE", title: p.writes || "文件写入", desc: localizePermDescription("ALLOW_WRITES", uiCopyOrLocale) },
+    { key: "ALLOW_SHELL", code: "SH.EXEC", title: p.shell || "命令执行", desc: localizePermDescription("ALLOW_SHELL", uiCopyOrLocale) },
+    { key: "ALLOW_SCREENSHOT", code: "UI.SNAP", title: p.screenshot || "屏幕截图", desc: localizePermDescription("ALLOW_SCREENSHOT", uiCopyOrLocale) },
+    { key: "ALLOW_OPEN", code: "OS.OPEN", title: p.open || "打开应用与链接", desc: localizePermDescription("ALLOW_OPEN", uiCopyOrLocale) },
+    { key: "ALLOW_GUI", code: "UI.CTRL", title: p.gui || "后台桌面与键鼠控制", desc: localizePermDescription("ALLOW_GUI", uiCopyOrLocale) },
   ];
   if (platform === "darwin") {
-    list.push({ key: "ALLOW_APPLESCRIPT", code: "OS.ASCR", title: p.applescript || "AppleScript 自动化" });
+    list.push({
+      key: "ALLOW_APPLESCRIPT",
+      code: "OS.ASCR",
+      title: p.applescript || "AppleScript 自动化",
+      desc: localizePermDescription("ALLOW_APPLESCRIPT", uiCopyOrLocale),
+    });
   }
-  list.push({ key: "ALLOW_AGENTS", code: "AG.HUB", title: p.agents || "智能体调度与通知" });
+  list.push({
+    key: "ALLOW_AGENTS",
+    code: "AG.HUB",
+    title: p.agents || "智能体调度与通知",
+    desc: localizePermDescription("ALLOW_AGENTS", uiCopyOrLocale),
+  });
   return list;
 }
 
@@ -577,26 +676,41 @@ function LibraryPage({
   onJumpToSkills,
   onRefreshGuidePreview,
 }) {
-  const [library, setLibrary] = useState(null);
-  const [busy, setBusy] = useState(true);
+  const [library, setLibrary] = useState(() => getCachedLibrary());
+  const [busy, setBusy] = useState(false);
+  const [revalidating, setRevalidating] = useState(() => !getCachedLibrary());
   const [error, setError] = useState("");
-  const [quotaData, setQuotaData] = useState(null);
+  const [quotaData, setQuotaData] = useState(() => (section === "agents" ? getCachedQuotas() : null));
   const [quotaLoading, setQuotaLoading] = useState(false);
   const [quotaError, setQuotaError] = useState("");
   const [showMissing, setShowMissing] = useState(false);
   const [skillQuery, setSkillQuery] = useState("");
   const [selectedScope, setSelectedScope] = useState(initialScope || "");
   const [dirPickerOpen, setDirPickerOpen] = useState(false);
+  const [launchingEngine, setLaunchingEngine] = useState("");
   const mutationSeqRef = useRef(0);
   const quotaSeqRef = useRef(0);
+  const quotaDataRef = useRef(quotaData);
+  quotaDataRef.current = quotaData;
+
+  const commitLibrary = useCallback(
+    (next, { persist = true } = {}) => {
+      setLibrary(next);
+      if (next && typeof next === "object") {
+        setCachedLibrary(next, { locale: uiLocale, persist });
+      }
+    },
+    [uiLocale]
+  );
 
   const loadQuotas = useCallback(async ({ forceRefresh = false } = {}) => {
     if (!api || section !== "agents") return;
     const seq = ++quotaSeqRef.current;
-    setQuotaLoading(true);
+    const showSpinner = Boolean(forceRefresh || !quotaDataRef.current);
+    if (showSpinner) setQuotaLoading(true);
     setQuotaError("");
     try {
-      const data = await api.invoke("getAgentQuotas", { forceRefresh });
+      const data = await fetchQuotasSWR(api, { forceRefresh });
       if (seq === quotaSeqRef.current && data && Array.isArray(data.engines)) {
         setQuotaData(data);
       }
@@ -620,16 +734,20 @@ function LibraryPage({
   useEffect(() => {
     if (!api) return undefined;
     let active = true;
-    api
-      .invoke("discoverLocalTools")
+    const cached = getCachedLibrary();
+    if (cached && !library) {
+      setLibrary(cached);
+    }
+    setRevalidating(true);
+    fetchLibrarySWR(api, { force: false, autoSync: false, locale: uiLocale })
       .then((data) => {
-        if (active) setLibrary(data);
+        if (active && data) setLibrary(data);
       })
       .catch((err) => {
         if (active) setError(err.message);
       })
       .finally(() => {
-        if (active) setBusy(false);
+        if (active) setRevalidating(false);
       });
     return () => {
       active = false;
@@ -638,6 +756,10 @@ function LibraryPage({
 
   useEffect(() => {
     if (section === "agents") {
+      const cached = getCachedQuotas();
+      if (cached && !quotaDataRef.current) {
+        setQuotaData(cached);
+      }
       void loadQuotas({ forceRefresh: false });
     }
   }, [section, loadQuotas]);
@@ -650,7 +772,12 @@ function LibraryPage({
     }
     try {
       if (action) await api.invoke(action, payload);
-      setLibrary(await api.invoke("discoverLocalTools"));
+      const next = await fetchLibrarySWR(api, {
+        force: true,
+        autoSync: true,
+        locale: uiLocale,
+      });
+      if (next) setLibrary(next);
     } catch (err) {
       setError(err.message || String(err));
     } finally {
@@ -663,7 +790,7 @@ function LibraryPage({
     setError("");
     try {
       const next = await api.invoke("setAutoInjectMesh", { enabled: checked });
-      setLibrary(next);
+      commitLibrary(next);
       pushToast?.(checked ? libCopy.autoInjectOnToast : libCopy.autoInjectOffToast);
     } catch (err) {
       setError(err.message || String(err));
@@ -677,7 +804,7 @@ function LibraryPage({
     setError("");
     try {
       const next = await api.invoke("toggleSkillPack", { id: pack.id, enabled: checked });
-      setLibrary(next);
+      commitLibrary(next);
       const tpl = checked ? libCopy.packEnabledToast : libCopy.packDisabledToast;
       pushToast?.(tpl.replace("{name}", pack.skillName));
     } catch (err) {
@@ -693,13 +820,33 @@ function LibraryPage({
     setError("");
     try {
       const next = await api.invoke("setSessionEngineEnabled", { engine: row.engine, enabled: checked });
-      setLibrary(next);
+      commitLibrary(next);
       const tpl = checked ? libCopy.sessionEnabledToast : libCopy.sessionDisabledToast;
       pushToast?.((tpl || "{name}").replace("{name}", getScopeDisplayName(row) || row.label));
     } catch (err) {
       setError(err.message || String(err));
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function handleLaunchAgent(row) {
+    if (!row?.engine || launchingEngine) return;
+    setLaunchingEngine(row.engine);
+    setError("");
+    const displayName = resolveCatalogLabel(row) || row.label || row.engine;
+    try {
+      const res = await api.invoke("launchAgentEngine", { engine: row.engine });
+      if (res?.library) commitLibrary(res.library);
+      const tpl = res?.ready
+        ? libCopy.launchAgentReadyToast || "{engine} started"
+        : libCopy.launchAgentStartedToast || "Starting {engine}...";
+      pushToast?.(tpl.replace("{engine}", displayName));
+    } catch (err) {
+      const fallback = (libCopy.launchAgentFailedToast || "Failed to launch {engine}").replace("{engine}", displayName);
+      pushToast?.(err?.message || fallback, "error");
+    } finally {
+      setLaunchingEngine("");
     }
   }
 
@@ -710,8 +857,8 @@ function LibraryPage({
     setDirPickerOpen(false);
     try {
       await api.invoke("setPrimarySkillDir", { dir: targetDir });
-      const next = await api.invoke("discoverLocalTools");
-      setLibrary(next);
+      const next = await fetchLibrarySWR(api, { force: true, autoSync: false, locale: uiLocale });
+      if (next) setLibrary(next);
       setSelectedScope(next?.activeDirectory?.id || "all");
       onRefreshGuidePreview?.();
       pushToast?.((libCopy.defaultDirUpdatedToast || "{name}").replace("{name}", label || targetDir));
@@ -728,8 +875,8 @@ function LibraryPage({
     try {
       const res = await api.invoke("setPrimarySkillDir", { reset: false });
       if (res?.canceled) return;
-      const next = await api.invoke("discoverLocalTools");
-      setLibrary(next);
+      const next = await fetchLibrarySWR(api, { force: true, autoSync: false, locale: uiLocale });
+      if (next) setLibrary(next);
       setSelectedScope(next?.activeDirectory?.id || "all");
       onRefreshGuidePreview?.();
       const nextName =
@@ -751,8 +898,8 @@ function LibraryPage({
     setError("");
     try {
       await api.invoke("setPrimarySkillDir", { reset: true });
-      const next = await api.invoke("discoverLocalTools");
-      setLibrary(next);
+      const next = await fetchLibrarySWR(api, { force: true, autoSync: false, locale: uiLocale });
+      if (next) setLibrary(next);
       setSelectedScope(next?.activeDirectory?.id || "all");
       onRefreshGuidePreview?.();
       const nextName = next?.activeDirectory?.label || next?.activeDirectory?.path || "";
@@ -771,18 +918,22 @@ function LibraryPage({
     const prevLibrary = library;
     const seq = ++mutationSeqRef.current;
     setError("");
-    setLibrary((curr) => applyOptimisticExposure(curr, [skill.name], exposed));
+    setLibrary((curr) => {
+      const optimistic = applyOptimisticExposure(curr, [skill.name], exposed);
+      if (optimistic) setCachedLibrary(optimistic, { locale: uiLocale, persist: false });
+      return optimistic;
+    });
     try {
       const next = await api.invoke("setSkillExposed", { name: skill.name, exposed });
       if (seq === mutationSeqRef.current) {
-        setLibrary(next);
+        commitLibrary(next);
       }
       onRefreshGuidePreview?.();
       const tpl = exposed ? libCopy.skillExposedToast : libCopy.skillHiddenToast;
       pushToast?.((tpl || "{name}").replace("{name}", skill.name));
     } catch (err) {
       if (seq === mutationSeqRef.current) {
-        setLibrary(prevLibrary);
+        commitLibrary(prevLibrary, { persist: false });
       }
       setError(err.message || String(err));
     }
@@ -800,7 +951,7 @@ function LibraryPage({
         return;
       }
       if (seq === mutationSeqRef.current) {
-        setLibrary(next);
+        commitLibrary(next);
       }
       onRefreshGuidePreview?.();
       const tpl = pinned ? libCopy.skillPinnedToast : libCopy.skillUnpinnedToast;
@@ -817,18 +968,22 @@ function LibraryPage({
     const seq = ++mutationSeqRef.current;
     setBusy(true);
     setError("");
-    setLibrary((curr) => applyOptimisticExposure(curr, names, exposed));
+    setLibrary((curr) => {
+      const optimistic = applyOptimisticExposure(curr, names, exposed);
+      if (optimistic) setCachedLibrary(optimistic, { locale: uiLocale, persist: false });
+      return optimistic;
+    });
     try {
       const next = await api.invoke("setSkillsExposedBatch", { names, exposed });
       if (seq === mutationSeqRef.current) {
-        setLibrary(next);
+        commitLibrary(next);
       }
       onRefreshGuidePreview?.();
       const tpl = exposed ? libCopy.skillsBatchExposedToast : libCopy.skillsBatchHiddenToast;
       pushToast?.((tpl || "{n}").replace("{n}", String(names.length)));
     } catch (err) {
       if (seq === mutationSeqRef.current) {
-        setLibrary(prevLibrary);
+        commitLibrary(prevLibrary, { persist: false });
       }
       setError(err.message || String(err));
     } finally {
@@ -933,15 +1088,27 @@ function LibraryPage({
   };
 
   const filteredSkills = useMemo(() => {
-    const base = activeScopeRow ? activeScopeRow.dirSkills || [] : library?.skills || [];
+    const base = (activeScopeRow ? activeScopeRow.dirSkills || [] : library?.skills || []).map((s) => {
+      const meta = localizeCommandOrSkillMeta(s.name, s.description || "", uiLocale);
+      return {
+        ...s,
+        displayLabel:
+          meta.localized && meta.label && meta.label.toLowerCase() !== String(s.name || "").toLowerCase()
+            ? meta.label
+            : "",
+        displayDescription: meta.description || s.description || "",
+      };
+    });
     const kw = skillQuery.trim().toLowerCase();
     if (!kw) return base;
     return base.filter(
       (s) =>
         String(s.name || "").toLowerCase().includes(kw) ||
-        String(s.description || "").toLowerCase().includes(kw)
+        String(s.description || "").toLowerCase().includes(kw) ||
+        String(s.displayLabel || "").toLowerCase().includes(kw) ||
+        String(s.displayDescription || "").toLowerCase().includes(kw)
     );
-  }, [activeScopeRow, library?.skills, skillQuery]);
+  }, [activeScopeRow, library?.skills, skillQuery, uiLocale]);
 
   const exposedCount = useMemo(
     () => filteredSkills.filter((s) => s.exposed !== false).length,
@@ -970,11 +1137,13 @@ function LibraryPage({
     return (libCopy.quotaUpdatedAt || "采集 {time}").replace("{time}", `${hh}:${mm}:${ss}`);
   }, [quotaData?.generatedAt, libCopy.quotaUpdatedAt]);
 
+  const isInitialLoading = !library && (revalidating || busy);
+
   return (
     <section
       key={section}
       className="hg-view-enter hg-page-flow-wide flex h-full min-w-0 flex-col gap-4 overflow-x-hidden overflow-y-auto"
-      aria-busy={busy}
+      aria-busy={busy || isInitialLoading}
     >
       <div className="flex shrink-0 items-center justify-between gap-3 border-b border-border pb-2.5">
         <div className="flex items-baseline gap-2.5">
@@ -990,7 +1159,7 @@ function LibraryPage({
           </h2>
         </div>
         <Button size="sm" variant="outline" disabled={busy} onClick={() => refresh()}>
-          {libCopy.rescanBtn}
+          {busy ? libCopy.rescanningBtn || libCopy.rescanBtn : libCopy.rescanBtn}
         </Button>
       </div>
 
@@ -1004,12 +1173,12 @@ function LibraryPage({
         <section className="flex shrink-0 flex-col gap-2">
           <div className="flex items-baseline gap-2.5">
             <span className="font-mono text-[13px] text-muted-foreground">
-              [ AGENTS // {installedAgentRows.length} ]
+              [ AGENTS // {library ? installedAgentRows.length : "--"} ]
             </span>
             <h3 className="text-[14.5px] font-semibold text-foreground">
               {(libCopy.installedAgentsHeading || "本机智能体（已安装 {n} 个）").replace(
                 "{n}",
-                String(installedAgentRows.length)
+                library ? String(installedAgentRows.length) : "--"
               )}
             </h3>
           </div>
@@ -1023,6 +1192,26 @@ function LibraryPage({
               <span className="whitespace-nowrap text-right">{libCopy.colSessionAccess || "接入会话"}</span>
             </div>
             <div className="divide-y divide-border">
+              {isInitialLoading && (
+                <>
+                  {[0, 1, 2, 3].map((idx) => (
+                    <div
+                      key={`agent-skel-${idx}`}
+                      className="grid min-h-11 grid-cols-[172px_84px_minmax(0,1fr)_56px_124px_60px] items-center gap-2 px-3.5 py-2"
+                    >
+                      <div className="h-4 w-32 animate-pulse rounded-[2px] bg-muted/40" />
+                      <div className="h-4 w-16 animate-pulse rounded-[2px] bg-muted/35" />
+                      <div className="h-4 w-48 max-w-full animate-pulse rounded-[2px] bg-muted/30" />
+                      <div className="mx-auto h-4 w-9 animate-pulse rounded-[2px] bg-muted/30" />
+                      <div className="ml-auto h-4 w-20 animate-pulse rounded-[2px] bg-muted/35" />
+                      <div className="ml-auto h-5 w-9 animate-pulse rounded-[2px] bg-muted/35" />
+                    </div>
+                  ))}
+                  <div className="px-3.5 py-2 font-mono text-[13px] text-muted-foreground">
+                    {libCopy.loadingList || "正在加载..."}
+                  </div>
+                </>
+              )}
               {visibleAgentRows.map((row) => {
                 const exeName = row.executable
                   ? String(row.executable).split(/[\\/]/).pop() || row.executable
@@ -1138,23 +1327,45 @@ function LibraryPage({
                       )}
                     </div>
 
-                    <span
-                      className={`shrink-0 truncate whitespace-nowrap text-right font-mono text-[13.5px] tabular-nums ${
-                        isRunning
-                          ? "font-semibold text-[#b8821e] dark:text-[#dfb053]"
-                          : !row.installedProgram
-                          ? "text-muted-foreground"
-                          : "text-foreground"
-                      }`}
-                      title={
-                        resolveAgentAvailabilityHint(row, uiLocale) ||
-                        row.acpCommand ||
-                        hostSuffix ||
-                        ""
-                      }
+                    <div
+                      className="flex min-w-0 items-center justify-end gap-1.5"
+                      onClick={(e) => {
+                        if (row.canLaunch) e.stopPropagation();
+                      }}
                     >
-                      {row.skillDir ? `${countText} / ${statusText}` : statusText}
-                    </span>
+                      {row.status === "session" && row.canLaunch ? (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="xs"
+                          disabled={Boolean(launchingEngine)}
+                          title={resolveAgentAvailabilityHint(row, uiLocale) || ""}
+                          onClick={() => handleLaunchAgent(row)}
+                        >
+                          {launchingEngine === row.engine
+                            ? libCopy.launchingAgentBtn || "启动中"
+                            : libCopy.launchAgentBtn || "启动"}
+                        </Button>
+                      ) : (
+                        <span
+                          className={`shrink-0 truncate whitespace-nowrap text-right font-mono text-[13.5px] tabular-nums ${
+                            isRunning
+                              ? "font-semibold text-[#b8821e] dark:text-[#dfb053]"
+                              : !row.installedProgram
+                              ? "text-muted-foreground"
+                              : "text-foreground"
+                          }`}
+                          title={
+                            resolveAgentAvailabilityHint(row, uiLocale) ||
+                            row.acpCommand ||
+                            hostSuffix ||
+                            ""
+                          }
+                        >
+                          {row.skillDir ? `${countText} / ${statusText}` : statusText}
+                        </span>
+                      )}
+                    </div>
 
                     <div
                       className="flex justify-end"
@@ -1212,7 +1423,7 @@ function LibraryPage({
                   variant="outline"
                   disabled={quotaLoading}
                   onClick={() => loadQuotas({ forceRefresh: true })}
-                  className="gap-1.5"
+                  className="min-w-[120px] justify-center gap-1.5 tabular-nums"
                 >
                   <RefreshCw
                     size={ICON_SIZE.xs}
@@ -1569,14 +1780,14 @@ function LibraryPage({
             </div>
           </div>
 
-          {library && (
+          {library ? (
             <section className="flex shrink-0 flex-col gap-2.5 pt-1">
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-2.5">
                 <div className="flex flex-wrap items-baseline gap-2.5">
-                  <span className="font-mono text-[13px] text-muted-foreground">
+                  <span className="font-mono text-[13px] tabular-nums text-muted-foreground">
                     [ INDEX // {filteredSkills.length} ]
                   </span>
-                  <h2 className="text-[16px] font-semibold">
+                  <h2 className="text-[16px] font-semibold tabular-nums">
                     {activeScopeRow
                       ? `${getScopeDisplayName(activeScopeRow)}（${filteredSkills.length}）`
                       : libCopy.indexHeading.replace("{n}", String(library.skills.length))}
@@ -1623,9 +1834,9 @@ function LibraryPage({
                       key={tab.id}
                       type="button"
                       onClick={() => setSelectedScope(tab.id)}
-                      className={`inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-[2px] border px-2.5 py-1 font-mono text-[13px] transition-colors ${
+                      className={`inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-[2px] border px-2.5 py-1 font-mono text-[13px] font-medium tabular-nums transition-colors ${
                         active
-                          ? "border-[#e0ac42] bg-[#e0ac42]/15 font-semibold text-[#b8821e] dark:border-[#dfb053] dark:bg-[#dfb053]/15 dark:text-[#dfb053]"
+                          ? "border-[#e0ac42] bg-[#e0ac42]/15 text-[#b8821e] dark:border-[#dfb053] dark:bg-[#dfb053]/15 dark:text-[#dfb053]"
                           : "border-border bg-muted/20 text-muted-foreground hover:bg-muted/40 hover:text-foreground"
                       }`}
                     >
@@ -1673,9 +1884,13 @@ function LibraryPage({
                         className={`min-w-0 max-w-[460px] flex-1 truncate text-[13.5px] ${
                           isExposed ? "text-muted-foreground" : "text-muted-foreground/60"
                         }`}
-                        title={skill.description || ""}
+                        title={
+                          skill.displayLabel && skill.displayDescription
+                            ? `${skill.displayLabel} — ${skill.displayDescription}`
+                            : skill.displayDescription || ""
+                        }
                       >
-                        {skill.description || "—"}
+                        {skill.displayDescription || "—"}
                       </span>
                       <div className="flex shrink-0 items-center justify-end gap-1.5">
                         <Button
@@ -1727,15 +1942,66 @@ function LibraryPage({
                 })}
               </div>
             </section>
-          )}
+          ) : isInitialLoading ? (
+            <section className="flex shrink-0 flex-col gap-2.5 pt-1">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-2.5">
+                <div className="flex items-baseline gap-2.5">
+                  <span className="font-mono text-[13px] text-muted-foreground">
+                    [ INDEX // -- ]
+                  </span>
+                  <span className="font-mono text-[13.5px] text-muted-foreground">
+                    {libCopy.loadingList || "正在加载..."}
+                  </span>
+                </div>
+              </div>
+              <div className="hg-panel divide-y divide-border rounded-[3px] px-4">
+                {[0, 1, 2, 3, 4].map((idx) => (
+                  <div
+                    key={`skill-skel-${idx}`}
+                    className="flex min-h-11 items-center justify-between gap-3 py-2"
+                  >
+                    <div className="h-4 w-44 animate-pulse rounded-[2px] bg-muted/40" />
+                    <div className="h-4 flex-1 max-w-[360px] animate-pulse rounded-[2px] bg-muted/30" />
+                    <div className="flex shrink-0 items-center gap-2">
+                      <div className="h-6 w-6 animate-pulse rounded-[2px] bg-muted/30" />
+                      <div className="h-5 w-9 animate-pulse rounded-[2px] bg-muted/35" />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          ) : null}
         </>
       )}
 
       {isPacksPage && (
         <section className="flex shrink-0 flex-col gap-2">
           <div className="hg-panel divide-y divide-border rounded-[3px] px-4">
+            {isInitialLoading && (
+              <>
+                {[0, 1].map((idx) => (
+                  <div
+                    key={`pack-skel-${idx}`}
+                    className="flex min-h-12 items-center justify-between gap-4 py-2.5"
+                  >
+                    <div className="flex flex-1 flex-col gap-1.5">
+                      <div className="h-4 w-48 animate-pulse rounded-[2px] bg-muted/40" />
+                      <div className="h-3.5 w-80 max-w-full animate-pulse rounded-[2px] bg-muted/30" />
+                    </div>
+                    <div className="h-5 w-9 animate-pulse rounded-[2px] bg-muted/35" />
+                  </div>
+                ))}
+                <div className="py-2 font-mono text-[13px] text-muted-foreground">
+                  {libCopy.loadingList || "正在加载..."}
+                </div>
+              </>
+            )}
             {skillPacks.map((pack) => {
-              const localPack = (uiLocale && pack.i18n?.[uiLocale]) || pack;
+              const localPack =
+                (uiLocale &&
+                  (pack.i18n?.[uiLocale] ||
+                    (uiLocale === "zh-Hant" ? pack.i18n?.zh : pack.i18n?.en))) ||
+                pack;
               return (
                 <div
                   key={pack.id}
@@ -1780,6 +2046,7 @@ function LibraryPage({
 export default function App() {
   const [state, setState] = useState(null);
   const [view, setView] = useState("connect");
+  const [advancedNavOpen, setAdvancedNavOpen] = useState(false);
   const [skillScopeJump, setSkillScopeJump] = useState("");
   const [isDark, setIsDark] = useState(false);
   const [guideText, setGuideText] = useState("");
@@ -1906,15 +2173,95 @@ export default function App() {
   const [sessionOnboardingAcked, setSessionOnboardingAcked] = useState(false);
   const [copySecurityOpen, setCopySecurityOpen] = useState(false);
   const [sessionCopyAcked, setSessionCopyAcked] = useState(false);
+  const [peerModalOpen, setPeerModalOpen] = useState(false);
+  const [peerTelemetryOpen, setPeerTelemetryOpen] = useState(false);
+  const [peerTriggerRect, setPeerTriggerRect] = useState(null);
+  const peerTriggerRef = useRef(null);
+  const peerTelemetryCloseTimerRef = useRef(null);
+  const [groupMeshModalOpen, setGroupMeshModalOpen] = useState(false);
+  const [groupMeshTab, setGroupMeshTab] = useState("ask");
+  const [peersState, setPeersState] = useState({
+    ok: true,
+    self: null,
+    isTemporaryTunnel: false,
+    tunnelKind: "temporary",
+    peers: [],
+    discovery: { active: false, nearby: [], pendingRequests: [] },
+  });
+  const handleClosePeerModal = useCallback(() => setPeerModalOpen(false), []);
+  const refreshPeersState = useCallback(async () => {
+    if (!api) return null;
+    try {
+      const res = await api.invoke("getPeersState");
+      if (res && typeof res === "object") {
+        setPeersState((prev) => ({
+          ...prev,
+          ...res,
+          peers: Array.isArray(res.peers) ? res.peers : Array.isArray(res.devices) ? res.devices : prev.peers,
+          discovery: res.discovery || prev.discovery,
+        }));
+      }
+      return res;
+    } catch {
+      return null;
+    }
+  }, []);
+  const handlePingPeer = useCallback(
+    async (deviceId) => {
+      if (!api || !deviceId) return null;
+      try {
+        const res = await api.invoke("pingPeer", { deviceId });
+        await refreshPeersState();
+        return res;
+      } catch {
+        return null;
+      }
+    },
+    [refreshPeersState]
+  );
+  const openPeerTelemetry = useCallback(() => {
+    if (peerTelemetryCloseTimerRef.current) {
+      clearTimeout(peerTelemetryCloseTimerRef.current);
+      peerTelemetryCloseTimerRef.current = null;
+    }
+    const el = peerTriggerRef.current;
+    if (el) {
+      const rect = el.getBoundingClientRect();
+      setPeerTriggerRect({ left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom });
+    }
+    setPeerTelemetryOpen(true);
+    void refreshPeersState();
+  }, [refreshPeersState]);
+  const scheduleClosePeerTelemetry = useCallback(() => {
+    if (peerTelemetryCloseTimerRef.current) {
+      clearTimeout(peerTelemetryCloseTimerRef.current);
+    }
+    peerTelemetryCloseTimerRef.current = setTimeout(() => {
+      peerTelemetryCloseTimerRef.current = null;
+      setPeerTelemetryOpen(false);
+    }, 140);
+  }, []);
+  useEffect(() => {
+    if (peerModalOpen) setPeerTelemetryOpen(false);
+  }, [peerModalOpen]);
+  useEffect(() => {
+    return () => {
+      if (peerTelemetryCloseTimerRef.current) clearTimeout(peerTelemetryCloseTimerRef.current);
+    };
+  }, []);
+  const [protocolJoinState, setProtocolJoinState] = useState(null);
   const [communityQrTab, setCommunityQrTab] = useState("wechat");
   const [wechatQrSourceIdx, setWechatQrSourceIdx] = useState(0);
   const [wechatGroupVersion, setWechatGroupVersion] = useState(() => new Date().toISOString().slice(0, 10));
   const [wechatGroupExpired, setWechatGroupExpired] = useState(false);
   const [remoteQrOpen, setRemoteQrOpen] = useState(false);
+  const [remoteEndpointKey, setRemoteEndpointKey] = useState("public");
+  const [copiedEndpointKey, setCopiedEndpointKey] = useState("");
   const [agentsOnly, setAgentsOnly] = useState(false);
 
   const [restartingApp, setRestartingApp] = useState(false);
   const [cancellingDownload, setCancellingDownload] = useState(false);
+  const [retryingUpdateDownload, setRetryingUpdateDownload] = useState(false);
   const [cleaningCache, setCleaningCache] = useState(false);
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
   const [resetClearGuide, setResetClearGuide] = useState(false);
@@ -1926,6 +2273,7 @@ export default function App() {
   const [logSource, setLogSource] = useState("audit");
   const [logRecords, setLogRecords] = useState([]);
   const [logMeta, setLogMeta] = useState({ totalCount: 0, truncated: false, omittedCount: 0 });
+  const [logLoading, setLogLoading] = useState(false);
   const [logKeyword, setLogKeyword] = useState("");
   const [logNewestFirst, setLogNewestFirst] = useState(true);
   const [followTail, setFollowTail] = useState(true);
@@ -1933,8 +2281,11 @@ export default function App() {
   const logScrollHeightRef = useRef(0);
   const followTailRef = useRef(true);
   const logNewestFirstRef = useRef(true);
+  const logSourceRef = useRef(logSource);
+  const logReqSeqRef = useRef(0);
   followTailRef.current = followTail;
   logNewestFirstRef.current = logNewestFirst;
+  logSourceRef.current = logSource;
 
   const attachLogBodyRef = useCallback((node) => {
     logBodyRef.current = node;
@@ -1953,6 +2304,7 @@ export default function App() {
   const crosshairXRef = useRef(null);
   const crosshairYRef = useRef(null);
   const coreFrameRef = useRef(null);
+  const connectPanelRef = useRef(null);
   const gimbalRef = useRef(null);
   const caliperRef = useRef(null);
   const vernierRef = useRef(null);
@@ -1962,6 +2314,9 @@ export default function App() {
   const signalRingRef = useRef(null);
   const perfPausedRef = useRef(false);
   const perfLiteRef = useRef(false);
+  const viewRef = useRef(view);
+  const applyPauseRef = useRef(null);
+  viewRef.current = view;
   const lastSignalKickRef = useRef(0);
   const [recentSignal, setRecentSignal] = useState(null);
   const [isMaximized, setIsMaximized] = useState(false);
@@ -1990,24 +2345,30 @@ export default function App() {
     let winVisible = typeof document !== "undefined" ? !document.hidden : true;
     let winDragging = false;
     let lastPaused = null;
+    let lastUnfocused = null;
     let lastVisible = null;
 
     const applyPause = () => {
       const visible = winVisible && !document.hidden;
-      const paused = !winFocused || !visible || winDragging;
-      perfPausedRef.current = paused;
+      const isConnect = viewRef.current === "connect";
+      const unfocused = visible && !winFocused && !winDragging && isConnect;
+      const paused = !visible || winDragging || (!winFocused && !isConnect);
+      perfPausedRef.current = paused || unfocused;
       document.documentElement.classList.toggle("perf-paused", paused);
+      document.documentElement.classList.toggle("perf-unfocused", unfocused);
       document.documentElement.classList.toggle("perf-hidden", !visible);
-      if (paused !== lastPaused || visible !== lastVisible) {
+      if (paused !== lastPaused || unfocused !== lastUnfocused || visible !== lastVisible) {
         lastPaused = paused;
+        lastUnfocused = unfocused;
         lastVisible = visible;
         window.dispatchEvent(
           new CustomEvent("localmcp:perf-pause", {
-            detail: { paused, visible, focused: winFocused, dragging: winDragging },
+            detail: { paused, unfocused, visible, focused: winFocused, dragging: winDragging, isConnect },
           })
         );
       }
     };
+    applyPauseRef.current = applyPause;
 
     const onFocus = () => {
       winFocused = true;
@@ -2037,12 +2398,17 @@ export default function App() {
     window.addEventListener("blur", onBlur);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
+      applyPauseRef.current = null;
       window.removeEventListener("focus", onFocus);
       window.removeEventListener("blur", onBlur);
       document.removeEventListener("visibilitychange", onVisibility);
       offActivity?.();
     };
   }, []);
+
+  useEffect(() => {
+    applyPauseRef.current?.();
+  }, [view]);
 
   useEffect(() => {
     const el = stageRef.current;
@@ -2097,6 +2463,19 @@ export default function App() {
 
     let curDeg = -45;
     let targetDeg = -45;
+    let orbitSpeed = 0;
+    let orbitIntervalMs = 0;
+    let lastOrbitDrawMs = 0;
+    const reducedMotionMq =
+      typeof window !== "undefined" && typeof window.matchMedia === "function"
+        ? window.matchMedia("(prefers-reduced-motion: reduce)")
+        : null;
+    let isHardPaused = document.documentElement.classList.contains("perf-paused") || document.hidden;
+    let isUnfocusedOrbit = document.documentElement.classList.contains("perf-unfocused") && !isHardPaused;
+    if (isUnfocusedOrbit) {
+      orbitSpeed = 18;
+      orbitIntervalMs = 30;
+    }
 
     let frameHovered = false;
     let discHovered = false;
@@ -2175,13 +2554,46 @@ export default function App() {
 
     const step = (now) => {
       rafId = 0;
-      if (perfPausedRef.current || perfLiteRef.current) {
+      if (isHardPaused || perfLiteRef.current) {
         lastFrameTs = 0;
+        return;
+      }
+
+      const orbitWanted = isUnfocusedOrbit && !reducedMotionMq?.matches;
+      if (orbitWanted) {
+        const rawDt = lastFrameTs > 0 ? Math.min(0.15, Math.max(0.001, (now - lastFrameTs) / 1000)) : 1 / 60;
+        orbitIntervalMs += (100 - orbitIntervalMs) * (1 - Math.exp(-2.1 * rawDt));
+        if (lastOrbitDrawMs > 0 && now - lastOrbitDrawMs < orbitIntervalMs) {
+          lastFrameTs = now;
+          rafId = requestAnimationFrame(step);
+          return;
+        }
+        const orbitDt = lastOrbitDrawMs > 0 ? Math.min(0.15, Math.max(0.001, (now - lastOrbitDrawMs) / 1000)) : rawDt;
+        lastOrbitDrawMs = now;
+        lastFrameTs = now;
+        orbitSpeed += (18 - orbitSpeed) * (1 - Math.exp(-3.0 * orbitDt));
+        curDeg += orbitSpeed * orbitDt;
+        targetDeg = curDeg;
+        if (gimbalRef.current) {
+          gimbalRef.current.style.transform = `rotate(${curDeg.toFixed(2)}deg)`;
+        }
+        rafId = requestAnimationFrame(step);
         return;
       }
 
       const dt = lastFrameTs > 0 ? Math.min(0.05, Math.max(0.001, (now - lastFrameTs) / 1000)) : 1 / 60;
       lastFrameTs = now;
+      orbitIntervalMs = 0;
+      lastOrbitDrawMs = 0;
+
+      if (orbitSpeed > 0.05) {
+        orbitSpeed *= Math.exp(-8.5 * dt);
+        if (!pointerInside) {
+          curDeg += orbitSpeed * dt;
+          targetDeg = curDeg;
+        }
+        if (orbitSpeed <= 0.05) orbitSpeed = 0;
+      }
 
       const alphaPos = 1 - Math.exp(-28 * dt);
       const alphaAngle = 1 - Math.exp(-16 * dt);
@@ -2200,6 +2612,7 @@ export default function App() {
       curPress += (targetPress - curPress) * alphaPress;
 
       const settled =
+        orbitSpeed === 0 &&
         Math.abs(targetX - curX) < 0.05 &&
         Math.abs(targetY - curY) < 0.05 &&
         Math.abs(targetDeg - curDeg) < 0.02 &&
@@ -2232,7 +2645,7 @@ export default function App() {
     };
 
     const ensureLoop = () => {
-      if (!rafId && !perfPausedRef.current && !perfLiteRef.current) {
+      if (!rafId && !isHardPaused && !perfLiteRef.current) {
         rafId = requestAnimationFrame(step);
       }
     };
@@ -2323,12 +2736,12 @@ export default function App() {
     };
 
     const onPerfPause = (e) => {
-      if (e?.detail?.paused) {
-        if (rafId) {
-          cancelAnimationFrame(rafId);
-          rafId = 0;
-        }
-        lastFrameTs = 0;
+      const nextPaused = Boolean(e?.detail?.paused);
+      const nextUnfocused = Boolean(e?.detail?.unfocused) && !nextPaused;
+      const enteringOrbit = nextUnfocused && !isUnfocusedOrbit;
+      isHardPaused = nextPaused;
+      isUnfocusedOrbit = nextUnfocused;
+      if (isHardPaused || isUnfocusedOrbit) {
         pointerInside = false;
         frameHovered = false;
         discHovered = false;
@@ -2341,7 +2754,31 @@ export default function App() {
         coreFrameRef.current?.classList.remove("is-dial-hovered");
         applyVisuals();
       }
+      if (isHardPaused) {
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        lastFrameTs = 0;
+        lastOrbitDrawMs = 0;
+        orbitSpeed = 0;
+        orbitIntervalMs = 0;
+      } else if (isUnfocusedOrbit) {
+        if (enteringOrbit) {
+          lastFrameTs = 0;
+          lastOrbitDrawMs = 0;
+          orbitIntervalMs = 0;
+          targetDeg = curDeg;
+        }
+        ensureLoop();
+      } else if (orbitSpeed > 0) {
+        ensureLoop();
+      }
     };
+
+    if (isUnfocusedOrbit && !reducedMotionMq?.matches) {
+      ensureLoop();
+    }
 
     el.addEventListener("mousemove", onMove, { passive: true });
     el.addEventListener("mouseleave", onLeave, { passive: true });
@@ -2432,6 +2869,27 @@ export default function App() {
   const resolvedLang = useMemo(() => resolveUiLocale(langPref), [langPref]);
   const UI_COPY = useMemo(() => getUiCopy(langPref), [langPref]);
   const dCopy = UI_COPY.desktop;
+  const [publicShareStats, setPublicShareStats] = useState({ activeCount: 0, totalBlobBytes: 0 });
+  const [revokingAllShares, setRevokingAllShares] = useState(false);
+
+  const loadPublicShareStats = useCallback(async () => {
+    if (!api) return;
+    try {
+      const res = await api.invoke("getPublicShareStats");
+      if (res?.ok) {
+        setPublicShareStats({
+          activeCount: Number(res.activeCount || 0),
+          totalBlobBytes: Number(res.totalBlobBytes || 0),
+        });
+      }
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    if (view === "settings") {
+      void loadPublicShareStats();
+    }
+  }, [view, state?.phase, loadPublicShareStats]);
 
   useEffect(() => {
     document.documentElement.lang = resolvedLang === "zh" ? "zh-CN" : resolvedLang;
@@ -2451,6 +2909,7 @@ export default function App() {
   useEffect(() => {
     if (!api) return undefined;
     let mounted = true;
+    const cancelIdlePrewarms = [];
     api
       .invoke("getState")
       .then((initState) => {
@@ -2466,6 +2925,36 @@ export default function App() {
         setFrpDraft(initFrp);
         syncTsDraftsFromSettings(initState.settings);
         showArrivalToastForState(initState);
+
+        // Idle pre-warm high-frequency secondary tabs after first screen (01 Connect) stabilizes
+        const initLocale = resolveUiLocale(initState.settings?.language || "auto");
+        cancelIdlePrewarms.push(
+          scheduleIdleTask(
+            () => {
+              if (!mounted) return;
+              void fetchLibrarySWR(api, { force: false, autoSync: false, locale: initLocale }).catch(() => {});
+            },
+            { delayMs: 320, idleTimeoutMs: 1200 }
+          )
+        );
+        cancelIdlePrewarms.push(
+          scheduleIdleTask(
+            () => {
+              if (!mounted) return;
+              void fetchQuotasSWR(api, { forceRefresh: false }).catch(() => {});
+            },
+            { delayMs: 850, idleTimeoutMs: 2200 }
+          )
+        );
+        cancelIdlePrewarms.push(
+          scheduleIdleTask(
+            () => {
+              if (!mounted) return;
+              void loadLogs("audit", { silent: true });
+            },
+            { delayMs: 1250, idleTimeoutMs: 2600 }
+          )
+        );
       })
       .catch(() => {});
 
@@ -2481,8 +2970,9 @@ export default function App() {
       .catch(() => {});
 
     const offState = api.onState((next) => {
+      const prevPhase = lastPhaseRef.current;
       const becameConnected =
-        lastPhaseRef.current !== "connected" && next.phase === "connected";
+        prevPhase !== "connected" && next.phase === "connected";
       lastPhaseRef.current = next.phase;
       setState(next);
       syncFrpDraftFromSettings(next?.settings);
@@ -2500,6 +2990,9 @@ export default function App() {
             .then(() => pushToast(nextCopy.desktop.connect.autoCopiedToast))
             .catch(() => {});
         }
+        void refreshPeersState();
+      } else if (prevPhase !== "idle" && next?.phase === "idle") {
+        void refreshPeersState();
       }
     });
 
@@ -2509,18 +3002,135 @@ export default function App() {
       }
     });
 
+    const offPeerEvent = api.onPeerEvent?.(() => {
+      void refreshPeersState();
+    });
+
+    const offQuestionEvent = api.onQuestionEvent?.((ev) => {
+      if (ev?.type === "question_created" && ev.question) {
+        const qTitle = String(ev.question.title || "").slice(0, 60);
+        pushToastRef.current?.(`@${ev.question.callerAgent || "agent"}: ${qTitle}`, false, 4500);
+      }
+    });
+
+    void refreshPeersState();
+
+    const openProtocolConfirm = ({ parsed, trigger, targetElement, clearOnConfirm }) => {
+      if (!parsed || !parsed.ok) return;
+      setProtocolJoinState({
+        parsed,
+        trigger: trigger || "paste",
+        sourceElement: targetElement || null,
+        clearOnConfirm: Boolean(clearOnConfirm),
+        busy: false,
+        error: "",
+      });
+    };
+
+    const offProtocolUri = api.onProtocolUri?.((item) => {
+      if (!mounted || !item?.parsed?.ok) return;
+      openProtocolConfirm({
+        parsed: item.parsed,
+        trigger: item.source || "protocol",
+        clearOnConfirm: false,
+      });
+    });
+
+    api
+      .invoke("consumePendingProtocolUris")
+      .then((items) => {
+        if (!mounted || !Array.isArray(items) || items.length === 0) return;
+        const latest = items[items.length - 1];
+        if (latest?.parsed?.ok) {
+          openProtocolConfirm({
+            parsed: latest.parsed,
+            trigger: latest.source || "cold-start",
+            clearOnConfirm: false,
+          });
+        }
+      })
+      .catch(() => {});
+
+    const protocolInterceptor = installProtocolPasteInterceptor({
+      root: document,
+      win: window,
+      showConfirmPrompt: openProtocolConfirm,
+    });
+
     return () => {
       mounted = false;
+      for (const cancel of cancelIdlePrewarms) cancel?.();
       offState?.();
       offToast?.();
+      offPeerEvent?.();
+      offQuestionEvent?.();
+      offProtocolUri?.();
+      protocolInterceptor?.dispose?.();
     };
-  }, []);
+  }, [refreshPeersState]);
 
   useEffect(() => {
     if (!api) return undefined;
+    const formatAuditEventRecord = (obj) => {
+      const redact = (text) =>
+        String(text || "").replace(/(secret-key=|x-secret-key[=: ]+)[^\s&"']+/gi, "$1[REDACTED]");
+      const isError =
+        obj?.ok === false ||
+        obj?.status === "error" ||
+        (typeof obj?.exitCode === "number" && obj.exitCode !== 0);
+      const parts = [];
+      if (isError) parts.push("调用失败");
+      if (typeof obj?.durationMs === "number") parts.push(`${obj.durationMs}ms`);
+      if (obj?.authKind) {
+        parts.push(
+          obj.authKind === "secret-key"
+            ? "密钥鉴权"
+            : obj.authKind === "oauth"
+            ? "OAuth"
+            : String(obj.authKind)
+        );
+      }
+      if (obj?.caller) parts.push(String(obj.caller));
+      if (obj?.path) parts.push(obj.path);
+      if (Array.isArray(obj?.command)) parts.push(obj.command.join(" "));
+      if (obj?.target && parts.length === 0) parts.push(obj.target);
+      if (obj?.x !== undefined && obj?.y !== undefined) parts.push(`(${obj.x}, ${obj.y})`);
+      if (Array.isArray(obj?.keys)) parts.push(obj.keys.join("+"));
+      const toolName = obj?.tool || obj?.name || "call";
+      let raw = "";
+      try {
+        raw = redact(JSON.stringify(obj || {}));
+      } catch {
+        raw = redact(String(toolName));
+      }
+      const time = obj?.time || new Date().toISOString();
+      return {
+        id: `${time}|${raw}#live-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        time,
+        level: isError ? "error" : "info",
+        tool: toolName,
+        message: parts.length > 0 ? `[${toolName}]  ${parts.join(" · ")}` : `[${toolName}]`,
+        raw,
+      };
+    };
     const offAudit = api.onAuditEvent((entry) => {
       if (view === "logs" && logSource === "audit") {
-        void loadLogs("audit");
+        const nextRec = formatAuditEventRecord(entry);
+        setLogRecords((prev) => {
+          const merged = [...prev, nextRec];
+          const trimmed = merged.length > 300 ? merged.slice(-300) : merged;
+          setLogMeta((prevMeta) => {
+            const nextTotal = Math.max(trimmed.length, (Number(prevMeta?.totalCount) || prev.length) + 1);
+            const nextMeta = {
+              totalCount: nextTotal,
+              truncated: nextTotal > trimmed.length,
+              omittedCount: Math.max(0, nextTotal - trimmed.length),
+            };
+            setCachedLogs("audit", { records: trimmed, meta: nextMeta });
+            return nextMeta;
+          });
+          return trimmed;
+        });
       }
       const toolName = String(entry?.tool || entry?.name || "mcp").trim();
       const isErr =
@@ -2533,26 +3143,36 @@ export default function App() {
           toolName
         );
       const kind = isErr ? "error" : isAgent ? "agent" : isWrite ? "write" : "read";
+      const signalColor =
+        kind === "error"
+          ? "#e55353"
+          : kind === "agent"
+          ? "#a78bfa"
+          : kind === "write"
+          ? "#fba648"
+          : "#3fb984";
       const now = performance.now();
-      if (now - lastSignalKickRef.current >= 420 && !perfPausedRef.current && !perfLiteRef.current) {
+      if (now - lastSignalKickRef.current >= 260 && !perfLiteRef.current) {
         lastSignalKickRef.current = now;
+        // Dispatch GPU optical wave through the fluted-glass backdrop even on side-monitor unfocused windows
+        window.dispatchEvent(
+          new CustomEvent("localmcp:optical-pulse", {
+            detail: { kind, color: signalColor, tool: toolName },
+          })
+        );
+        const frameEl = coreFrameRef.current;
+        if (frameEl) {
+          frameEl.style.setProperty("--hg-signal-color", signalColor);
+        }
         const ringEl = signalRingRef.current;
-        if (ringEl) {
-          const color =
-            kind === "error"
-              ? "#e55353"
-              : kind === "agent"
-              ? "#a78bfa"
-              : kind === "write"
-              ? "#fba648"
-              : "#3fb984";
-          ringEl.style.setProperty("--hg-signal-color", color);
+        if (ringEl && !perfPausedRef.current) {
+          ringEl.style.setProperty("--hg-signal-color", signalColor);
           ringEl.classList.remove("is-firing");
           void ringEl.offsetWidth;
           ringEl.classList.add("is-firing");
         }
       }
-      setRecentSignal({ tool: toolName, kind, id: Date.now() });
+      setRecentSignal({ tool: toolName, kind, color: signalColor, id: Date.now() });
       if (recentSignalTimerRef.current) clearTimeout(recentSignalTimerRef.current);
       recentSignalTimerRef.current = setTimeout(() => {
         setRecentSignal(null);
@@ -2602,7 +3222,8 @@ export default function App() {
     return () => mq.removeEventListener("change", sync);
   }, [state?.settings?.theme]);
 
-  const loadLogs = async (src = logSource) => {
+  const loadLogs = async (src = logSource, { silent = false } = {}) => {
+    const reqSeq = silent ? logReqSeqRef.current : ++logReqSeqRef.current;
     try {
       const res = await api.invoke("getLogs", { source: src, limit: 300 });
       const list = Array.isArray(res?.records) ? res.records : [];
@@ -2613,18 +3234,22 @@ export default function App() {
         seenCounts.set(sig, occ);
         return { ...r, id: `${sig}#${occ}` };
       });
-      setLogMeta({
+      const meta = {
         totalCount: Number(res?.totalCount ?? list.length) || list.length,
         truncated: Boolean(res?.truncated),
         omittedCount: Number(res?.omittedCount ?? 0) || 0,
-      });
-      setLogRecords(
-        src === "audit"
-          ? withStableIds.map((r, i) => formatAuditEntry(r, i, dCopy.logs, dCopy.toolNames))
-          : withStableIds
-      );
+      };
+      setCachedLogs(src, { records: withStableIds, meta });
+      if (!silent && reqSeq === logReqSeqRef.current && src === logSourceRef.current) {
+        setLogMeta(meta);
+        setLogRecords(withStableIds);
+        setLogLoading(false);
+      }
     } catch (err) {
-      pushToast(err.message || String(err), true);
+      if (!silent && reqSeq === logReqSeqRef.current) {
+        setLogLoading(false);
+        pushToast(err.message || String(err), true);
+      }
     }
   };
 
@@ -2632,6 +3257,16 @@ export default function App() {
     if (view === "logs") {
       followTailRef.current = true;
       setFollowTail(true);
+      const cached = getCachedLogs(logSource);
+      if (cached) {
+        setLogRecords(cached.records);
+        setLogMeta(cached.meta);
+        setLogLoading(false);
+      } else {
+        setLogRecords([]);
+        setLogMeta({ totalCount: 0, truncated: false, omittedCount: 0 });
+        setLogLoading(true);
+      }
       void loadLogs(logSource);
     }
   }, [view, logSource]);
@@ -2696,8 +3331,8 @@ export default function App() {
   }, [view]);
 
   const permDefs = useMemo(
-    () => getPermDefs(state?.platform || "win32", dCopy.perms),
-    [state?.platform, dCopy.perms]
+    () => getPermDefs(state?.platform || "win32", dCopy.perms, UI_COPY),
+    [state?.platform, dCopy.perms, UI_COPY]
   );
 
   const tunnelProviders = useMemo(
@@ -2709,25 +3344,35 @@ export default function App() {
     [dCopy.connect.providers]
   );
 
+  const localizedLogRecords = useMemo(
+    () =>
+      logSource === "audit"
+        ? logRecords.map((r, i) => formatAuditEntry(r, i, dCopy.logs, UI_COPY))
+        : logRecords,
+    [logRecords, logSource, dCopy.logs, UI_COPY]
+  );
+
   const filteredLogs = useMemo(() => {
     const kw = logKeyword.trim().toLowerCase();
     const records =
       logSource === "audit" && agentsOnly
-        ? logRecords.filter(
+        ? localizedLogRecords.filter(
             (r) =>
               r.tool?.startsWith("agent_") ||
               r.tool?.startsWith("ui_session_") ||
               /\[(?:agent_|ui_session_)/.test(r.message)
           )
-        : logRecords;
+        : localizedLogRecords;
     if (!kw) return records;
     return records.filter(
       (r) =>
         String(r.message || "").toLowerCase().includes(kw) ||
         String(r.tool || "").toLowerCase().includes(kw) ||
+        String(r.auditMeta?.label || "").toLowerCase().includes(kw) ||
+        String(r.auditMeta?.description || "").toLowerCase().includes(kw) ||
         String(r.level || "").toLowerCase().includes(kw)
     );
-  }, [logRecords, logKeyword, logSource, agentsOnly]);
+  }, [localizedLogRecords, logKeyword, logSource, agentsOnly]);
 
   const displayedLogs = useMemo(
     () => (logNewestFirst ? [...filteredLogs].reverse() : filteredLogs),
@@ -2754,15 +3399,118 @@ export default function App() {
     [state?.webUiUrlMasked, state?.webUiUrl]
   );
 
+  const remoteEndpoints = useMemo(() => {
+    const raw = state?.webUiEndpoints;
+    const isLocalMode = Boolean(state?.effectiveLocalMode ?? state?.settings?.connectionMode === "local");
+    const port = Number(state?.sessionPort) || 0;
+    const hashMatch = remoteChatUrl.match(/(#k=.*)$/);
+    const secretHash = !isLocalMode && hashMatch ? hashMatch[1] : "";
+    const maskedHash = secretHash ? "#k=••••••••" : "";
+    const hasPublicFallback = Boolean(
+      !isLocalMode &&
+        remoteChatUrl &&
+        !/^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::|\/|$)/i.test(remoteChatUrl)
+    );
+    const localUrlFallback = port
+      ? `http://127.0.0.1:${port}/remote/chat${secretHash}`
+      : isLocalMode
+      ? remoteChatUrl
+      : "";
+    const localMaskedFallback = port
+      ? `http://127.0.0.1:${port}/remote/chat${maskedHash}`
+      : isLocalMode
+      ? remoteChatUrlMasked || remoteChatUrl
+      : "";
+
+    const pub = raw?.public
+      ? {
+          available: Boolean(raw.public.available && raw.public.url),
+          url: toRemoteChatUrl(raw.public.url),
+          maskedUrl: toRemoteChatUrl(raw.public.maskedUrl || raw.public.url),
+          reason: String(raw.public.reason || ""),
+        }
+      : hasPublicFallback
+      ? {
+          available: true,
+          url: remoteChatUrl,
+          maskedUrl: remoteChatUrlMasked || remoteChatUrl,
+          reason: "",
+        }
+      : { available: false, url: "", maskedUrl: "", reason: "tunnel_off" };
+
+    const lan = raw?.lan
+      ? {
+          available: Boolean(raw.lan.available && raw.lan.url),
+          url: toRemoteChatUrl(raw.lan.url),
+          maskedUrl: toRemoteChatUrl(raw.lan.maskedUrl || raw.lan.url),
+          reason: String(raw.lan.reason || "loopback_only"),
+        }
+      : { available: false, url: "", maskedUrl: "", reason: "loopback_only" };
+
+    const loc = raw?.local
+      ? {
+          available: Boolean(raw.local.available && raw.local.url),
+          url: toRemoteChatUrl(raw.local.url),
+          maskedUrl: toRemoteChatUrl(raw.local.maskedUrl || raw.local.url),
+          reason: String(raw.local.reason || ""),
+        }
+      : localUrlFallback
+      ? {
+          available: true,
+          url: localUrlFallback,
+          maskedUrl: localMaskedFallback || localUrlFallback,
+          reason: "",
+        }
+      : { available: false, url: "", maskedUrl: "", reason: "disconnected" };
+
+    return [
+      {
+        key: "public",
+        label: UI_COPY.remoteModal.endpointPublic || "公网",
+        ...pub,
+        disabledText: UI_COPY.remoteModal.tunnelOff || "未开启公网隧道",
+      },
+      {
+        key: "lan",
+        label: UI_COPY.remoteModal.endpointLan || "局域网",
+        ...lan,
+        disabledText:
+          lan.reason === "no_lan_ip"
+            ? UI_COPY.remoteModal.lanUnavailable || "未检测到局域网"
+            : UI_COPY.remoteModal.lanLoopbackOnly || "仅本机监听",
+      },
+      {
+        key: "local",
+        label: UI_COPY.remoteModal.endpointLocal || "本机",
+        ...loc,
+        disabledText: "",
+      },
+    ];
+  }, [
+    state?.webUiEndpoints,
+    state?.effectiveLocalMode,
+    state?.settings?.connectionMode,
+    state?.sessionPort,
+    remoteChatUrl,
+    remoteChatUrlMasked,
+    UI_COPY,
+  ]);
+
+  const activeRemoteEndpoint = useMemo(() => {
+    const picked = remoteEndpoints.find((item) => item.key === remoteEndpointKey && item.available);
+    if (picked) return picked;
+    return remoteEndpoints.find((item) => item.available) || null;
+  }, [remoteEndpoints, remoteEndpointKey]);
+
   const remoteQrDataUri = useMemo(() => {
-    if (!remoteQrOpen || !remoteChatUrl) return "";
+    if (!remoteQrOpen || !activeRemoteEndpoint?.url) return "";
     try {
-      const svg = renderQrSvg(remoteChatUrl, { size: 176 });
+      const svg = renderQrSvg(activeRemoteEndpoint.url, { size: 176 });
       return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
     } catch {
       return "";
     }
-  }, [remoteQrOpen, remoteChatUrl]);
+  }, [remoteQrOpen, activeRemoteEndpoint?.url]);
 
   const xQrDataUri = useMemo(() => {
     try {
@@ -2782,7 +3530,7 @@ export default function App() {
 
   useEffect(() => {
     if (!manualCommunityOpen && state?.communityPrompt?.shouldShow) {
-      setCommunityQrTab(resolvedLang === "zh" ? "wechat" : "x");
+      setCommunityQrTab(resolvedLang === "zh" || resolvedLang === "zh-Hant" ? "wechat" : "x");
     }
   }, [manualCommunityOpen, state?.communityPrompt?.shouldShow, resolvedLang]);
 
@@ -2853,7 +3601,7 @@ export default function App() {
               {UI_COPY.brand.name}
             </span>
             <span className="font-mono text-[13px] text-muted-foreground">
-              // LocalMCP · ZENITH
+              // ZENITH
             </span>
           </div>
           {!isMacBoot && (
@@ -2900,7 +3648,6 @@ export default function App() {
       : state.settings.tunnelProvider || "auto";
   const activeProviderMeta =
     tunnelProviders.find((p) => p.id === curProvider) || tunnelProviders[0];
-  const resolvedProviderMeta = tunnelProviders.find((p) => p.id === state.activeProvider);
 
   const tsStatus = state.tailscaleFunnel || {};
   const tsModalDownloading = tsDownloadModalOpen || Boolean(tsStatus.downloading);
@@ -3123,6 +3870,8 @@ export default function App() {
   const isWatchdogSyncing = state.phase === "connected" && watchdogFailures >= 2;
   const isSyncingState =
     isWatchdogSyncing || state.phase === "connecting" || state.phase === "disconnecting";
+  const showOptics = !liteEffective;
+  const isConnectView = view === "connect";
 
   const coreFrameClass =
     isSyncingState
@@ -3174,8 +3923,10 @@ export default function App() {
       ? state.errorMessage || dCopy.connect.hintError
       : dCopy.connect.hintIdle;
 
-  const navItems = [
+  const primaryNavItems = [
     { id: "connect", code: "01", label: dCopy.nav.connect, icon: Power },
+  ];
+  const advancedNavItems = [
     { id: "perms", code: "02", label: dCopy.nav.perms, icon: Shield },
     { id: "dirs", code: "03", label: dCopy.nav.dirs, icon: Folder },
     { id: "agents", code: "04", label: dCopy.nav.agents, icon: Workflow },
@@ -3184,36 +3935,67 @@ export default function App() {
     { id: "packs", code: "07", label: dCopy.nav.packs, icon: Layers },
     { id: "logs", code: "08", label: dCopy.nav.logs, icon: Terminal },
   ];
+  const isAdvancedViewActive = advancedNavItems.some((it) => it.id === view);
+  const showAdvancedNav = advancedNavOpen || isAdvancedViewActive;
+  const advancedGroupLabel = dCopy.nav.advancedGroup || "Advanced";
 
   const localizedNotes = pickLocalizedNotes(state.updateInfo, langPref);
+  const localizedUpdateSummary = pickLocalizedSummary(state.updateInfo, langPref);
+  const localizedUpdateHighlights = pickLocalizedHighlights(state.updateInfo, langPref, "", 3);
+  const updateChecksumValue = String(
+    state.updateInfo?.expectedSha256 || state.updateInfo?.downloadError?.expectedSha256 || ""
+  ).trim();
+  const updateErrorInfo = state.updateInfo?.downloadError || null;
+  const updateErrorText = String(state.updateInfo?.error || "").trim();
+  const updateErrorInfoMessage = updateErrorInfo ? String(updateErrorInfo.message || "").trim() : "";
+  const updateErrorIsDownloadSummary =
+    Boolean(updateErrorText) &&
+    Boolean(updateErrorInfoMessage) &&
+    (updateErrorText === updateErrorInfoMessage ||
+      updateErrorText === `下载或预检失败: ${updateErrorInfoMessage}`);
+  const showUpdateErrorRow = Boolean(updateErrorText) && !updateErrorIsDownloadSummary;
 
   const guideRuleCount = guideText
     .split(/\r?\n/)
     .filter((l) => l.trim()).length;
 
   return (
-    <div className="flex h-full flex-col bg-background text-foreground">
-      <div className="flex min-h-0 flex-1">
+    <div
+      className={cn(
+        "relative flex h-full flex-col bg-background text-foreground",
+        showOptics && "is-shell-optical"
+      )}
+    >
+      {showOptics && (
+        <StageOpticalBackdrop
+          dialRef={coreFrameRef}
+          panelRef={connectPanelRef}
+          isDark={isDark}
+          connected={state.phase === "connected"}
+          subtle={!isConnectView}
+          energy={isSyncingState ? 1 : state.phase === "connected" ? 0.72 : 0.36}
+        />
+      )}
+      <div className="relative z-10 flex min-h-0 flex-1">
         <aside
-          className="hg-rail flex shrink-0 flex-col border-r border-border"
+          className="hg-rail flex min-h-0 shrink-0 flex-col overflow-hidden border-r border-border"
           aria-label={dCopy.nav.ariaLabel}
         >
-          <div className="flex flex-col border-b border-border py-1.5">
-            {navItems.map((item) => {
+          <div className="hg-rail-nav flex min-h-0 flex-1 flex-col overflow-y-auto border-b border-border py-1.5">
+            {primaryNavItems.map((item) => {
               const Icon = item.icon;
               const active = view === item.id;
               return (
                 <button
                   key={item.id}
                   type="button"
-                  className={`relative flex h-10 w-full cursor-pointer items-center gap-2 px-3 text-[14px] transition-colors duration-120 ${
+                  className={`relative flex h-10 w-full shrink-0 cursor-pointer items-center gap-2 px-3 text-[14px] font-medium transition-colors duration-120 ${
                     active
-                      ? "font-semibold text-background dark:text-foreground"
-                      : "font-normal text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                      ? "text-background dark:text-foreground"
+                      : "text-muted-foreground hover:bg-accent/60 hover:text-foreground"
                   }`}
                   aria-current={active ? "page" : undefined}
                   onClick={() => {
-                    if (item.id === "skills") setSkillScopeJump("");
                     setView(item.id);
                   }}
                 >
@@ -3241,9 +4023,69 @@ export default function App() {
                 </button>
               );
             })}
+            <button
+              type="button"
+              className="relative flex h-9 w-full shrink-0 cursor-pointer items-center justify-between gap-2 px-3 text-[13px] font-medium text-muted-foreground transition-colors duration-120 hover:bg-accent/60 hover:text-foreground"
+              aria-expanded={showAdvancedNav ? "true" : "false"}
+              data-action="toggle-advanced-nav"
+              onClick={() => setAdvancedNavOpen((prev) => !prev)}
+            >
+              <span className="flex min-w-0 items-center gap-2">
+                <SlidersHorizontal size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className={ICON_CLS.sm} />
+                <span className="truncate">{advancedGroupLabel}</span>
+              </span>
+              {showAdvancedNav ? (
+                <ChevronDown size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="shrink-0 opacity-75" />
+              ) : (
+                <ChevronRight size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="shrink-0 opacity-75" />
+              )}
+            </button>
+            {showAdvancedNav &&
+              advancedNavItems.map((item) => {
+                const Icon = item.icon;
+                const active = view === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className={`relative flex h-10 w-full shrink-0 cursor-pointer items-center gap-2 px-3 text-[14px] font-medium transition-colors duration-120 ${
+                      active
+                        ? "text-background dark:text-foreground"
+                        : "text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                    }`}
+                    aria-current={active ? "page" : undefined}
+                    onClick={() => {
+                      if (item.id === "skills") setSkillScopeJump("");
+                      setView(item.id);
+                    }}
+                  >
+                    {active && (
+                      <span
+                        className="absolute inset-y-0.5 inset-x-1.5 rounded-[2px] bg-foreground dark:bg-[#dfb053]/14"
+                        aria-hidden="true"
+                      >
+                        <span className="absolute inset-y-0 left-0 w-[3px] bg-[#e0ac42] dark:bg-[#dfb053]" />
+                      </span>
+                    )}
+                    <span
+                      className={`relative z-10 w-5 shrink-0 text-left font-mono text-[13px] tabular-nums ${
+                        active ? "text-[#e0ac42] dark:text-[#dfb053]" : "opacity-65"
+                      }`}
+                    >
+                      {item.code}
+                    </span>
+                    <Icon
+                      size={ICON_SIZE.md}
+                      strokeWidth={ICON_STROKE}
+                      className={`relative z-10 ${ICON_CLS.md}`}
+                    />
+                    <span className="relative z-10 truncate">{item.label}</span>
+                  </button>
+                );
+              })}
           </div>
 
-          <div className="mt-auto flex flex-col border-t border-border py-1.5">
+          <div className="mt-auto flex shrink-0 flex-col border-t border-border py-1.5">
             {(() => {
               const themeOrder = ["auto", "light", "dark"];
               const curTheme = themeOrder.includes(state.settings.theme) ? state.settings.theme : "auto";
@@ -3285,10 +4127,10 @@ export default function App() {
             })()}
             <button
               type="button"
-              className={`relative flex h-10 w-full cursor-pointer items-center gap-2.5 px-3 text-[13.5px] transition-colors duration-120 ${
+              className={`relative flex h-10 w-full cursor-pointer items-center gap-2.5 px-3 text-[13.5px] font-medium transition-colors duration-120 ${
                 view === "settings"
-                  ? "font-semibold text-background dark:text-foreground"
-                  : "font-normal text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                  ? "text-background dark:text-foreground"
+                  : "text-muted-foreground hover:bg-accent/60 hover:text-foreground"
               }`}
               aria-current={view === "settings" ? "page" : undefined}
               onClick={() => setView("settings")}
@@ -3310,10 +4152,10 @@ export default function App() {
             </button>
             <button
               type="button"
-              className={`relative flex h-10 w-full cursor-pointer items-center gap-2.5 px-3 text-[13.5px] transition-colors duration-120 ${
+              className={`relative flex h-10 w-full cursor-pointer items-center gap-2.5 px-3 text-[13.5px] font-medium transition-colors duration-120 ${
                 view === "about"
-                  ? "font-semibold text-background dark:text-foreground"
-                  : "font-normal text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                  ? "text-background dark:text-foreground"
+                  : "text-muted-foreground hover:bg-accent/60 hover:text-foreground"
               }`}
               aria-current={view === "about" ? "page" : undefined}
               onClick={() => setView("about")}
@@ -3333,7 +4175,7 @@ export default function App() {
               />
               <span className="relative z-10 truncate">{dCopy.nav.about}</span>
               {(state.settings?.updatePolicy || "auto_hot_notify_restart") !== "disabled" &&
-                (state.updateInfo?.hasUpdate || state.updateInfo?.needsFullInstaller) && (
+                (state.updateInfo?.hasUpdate || state.updateInfo?.needsFullInstaller) ? (
                 <span
                   className="relative z-10 ml-auto size-2 shrink-0 rounded-full bg-[var(--hg-accent)]"
                   title={
@@ -3342,6 +4184,11 @@ export default function App() {
                       : dCopy.nav.needsFullTip
                   }
                 />
+              ) : (
+                <span
+                  className="pointer-events-none relative z-10 ml-auto size-2 shrink-0 rounded-full opacity-0"
+                  aria-hidden="true"
+                />
               )}
             </button>
           </div>
@@ -3349,7 +4196,11 @@ export default function App() {
 
         <main
           ref={stageRef}
-          className="hg-stage relative flex min-w-0 flex-1 flex-col overflow-hidden"
+          className={cn(
+            "hg-stage relative flex min-w-0 flex-1 flex-col overflow-hidden",
+            showOptics && "is-optical-stage",
+            showOptics && isConnectView && "is-connect-optical"
+          )}
         >
           <span ref={crosshairXRef} className="hg-crosshair-x" aria-hidden="true" />
           <span ref={crosshairYRef} className="hg-crosshair-y" aria-hidden="true" />
@@ -3361,7 +4212,11 @@ export default function App() {
                 className="hg-view-enter hg-connect-stage relative z-10 flex h-full min-h-0 items-center justify-center"
               >
                   <div className="flex flex-col items-center">
-                    <div ref={coreFrameRef} className={coreFrameClass}>
+                    <div
+                      ref={coreFrameRef}
+                      className={cn(coreFrameClass, recentSignal && "is-signal-live")}
+                      data-signal-kind={recentSignal?.kind || undefined}
+                    >
                       <span className="hg-ripple-stage" aria-hidden="true">
                         <span className="hg-ripple-ring" />
                         <span className="hg-ripple-ring" />
@@ -3508,55 +4363,113 @@ export default function App() {
                       </div>
                     </div>
                     <div className="mt-3 flex h-7 items-center justify-center">
-                      {recentSignal && (
-                        <button
-                          key={recentSignal.id}
-                          type="button"
-                          title={recentSignal.tool}
-                          onClick={() => {
-                            setLogSource("audit");
-                            setView("logs");
-                          }}
-                          className="hg-view-enter inline-flex cursor-pointer items-center gap-2 rounded-[2px] border border-border bg-card px-3 py-1 text-[13px] text-foreground shadow-xs transition-colors hover:border-foreground/40"
-                        >
-                          <span
-                            className={`size-2 shrink-0 rounded-full ${
-                              recentSignal.kind === "error"
-                                ? "bg-destructive"
-                                : recentSignal.kind === "agent"
-                                ? "bg-[#6d4aff] dark:bg-[#a78bfa]"
-                                : recentSignal.kind === "write"
-                                ? "bg-[#d87012] dark:bg-[#fba648]"
-                                : "bg-[#109488] dark:bg-[#5eead4]"
-                            }`}
-                          />
-                          <span className="max-w-[180px] truncate font-medium">
-                            {dCopy.toolNames?.[recentSignal.tool] || recentSignal.tool}
-                          </span>
-                        </button>
-                      )}
+                      {recentSignal && (() => {
+                        const sigMeta = localizeToolMeta(recentSignal.tool, UI_COPY);
+                        const sigTip = sigMeta.description
+                          ? `${sigMeta.name} (${recentSignal.tool}) — ${sigMeta.description}`
+                          : recentSignal.tool;
+                        return (
+                          <button
+                            key={recentSignal.id}
+                            type="button"
+                            title={sigTip}
+                            onClick={() => {
+                              setLogSource("audit");
+                              setView("logs");
+                            }}
+                            className="hg-signal-badge hg-view-enter inline-flex cursor-pointer items-center gap-2 rounded-[2px] border border-border bg-card px-3 py-1 text-[13px] text-foreground shadow-xs transition-colors hover:border-foreground/40"
+                          >
+                            <span
+                              className={`size-2 shrink-0 rounded-full ${
+                                recentSignal.kind === "error"
+                                  ? "bg-destructive"
+                                  : recentSignal.kind === "agent"
+                                  ? "bg-[#6d4aff] dark:bg-[#a78bfa]"
+                                  : recentSignal.kind === "write"
+                                  ? "bg-[#d87012] dark:bg-[#fba648]"
+                                  : "bg-[#109488] dark:bg-[#5eead4]"
+                              }`}
+                            />
+                            <span className="max-w-[180px] truncate font-medium">
+                              {sigMeta.name || recentSignal.tool}
+                            </span>
+                          </button>
+                        );
+                      })()}
                     </div>
                   </div>
 
-                  <div className="hg-panel hg-connect-panel relative z-10 flex max-h-full flex-col overflow-hidden rounded-[2px]">
-                    <div className="hg-hatch relative z-10 flex shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-2">
-                      <div className="flex shrink-0 items-baseline gap-2 whitespace-nowrap">
-                        <span className="font-mono text-[13px] text-muted-foreground">01 //</span>
+                  <div ref={connectPanelRef} className="hg-panel hg-connect-panel relative z-10 flex max-h-full flex-col overflow-hidden rounded-[2px]">
+                    <div className="hg-hatch relative z-10 flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border px-[var(--hg-connect-pad-x)]">
+                      <div className="flex shrink-0 items-baseline gap-1.5 whitespace-nowrap">
+                        <span className="shrink-0 font-mono text-[13px] text-muted-foreground">01 //</span>
                         <span className="text-[14px] font-semibold text-foreground">
                           {state.phase === "connected" ? dCopy.connect.panelReady : dCopy.connect.panelMethod}
                         </span>
                       </div>
-                      <span className="min-w-0 truncate whitespace-nowrap font-mono text-[13px] text-muted-foreground">
-                        [
-                        {state.phase === "connected" && resolvedProviderMeta
-                          ? curProvider === "auto"
-                            ? ` ${dCopy.connect.smartPrefix}${resolvedProviderMeta.name} `
-                            : ` ${resolvedProviderMeta.name} `
-                          : local
-                          ? ` ${UI_COPY.connection.localMode} `
-                          : ` ${UI_COPY.connection.tunnelMode} `}
-                        ]
-                      </span>
+                      <div className="flex min-w-0 items-center gap-2">
+                        {(() => {
+                          const linkedPeers = Array.isArray(peersState?.peers) ? peersState.peers : [];
+                          const onlinePeers = linkedPeers.filter((p) => p?.online || p?.status === "online");
+                          const peerCopy = dCopy.peers || {};
+                          const bestOnlineRtt = onlinePeers.reduce((best, p) => {
+                            if (typeof p?.rttMs !== "number" || !Number.isFinite(p.rttMs)) return best;
+                            return best === null ? p.rttMs : Math.min(best, p.rttMs);
+                          }, null);
+                          const label =
+                            linkedPeers.length === 0
+                              ? `+ ${peerCopy.triggerAdd || "Add Device"}`
+                              : onlinePeers.length > 0
+                              ? (peerCopy.triggerOnline || "{n} Online").replace("{n}", String(onlinePeers.length))
+                              : (peerCopy.triggerReconnecting || "{n} Waiting").replace(
+                                  "{n}",
+                                  String(linkedPeers.length)
+                                );
+                          return (
+                            <>
+                              <Button
+                                ref={peerTriggerRef}
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                data-peer-manager-trigger="true"
+                                onMouseEnter={linkedPeers.length > 0 && !peerModalOpen ? openPeerTelemetry : undefined}
+                                onMouseLeave={linkedPeers.length > 0 ? scheduleClosePeerTelemetry : undefined}
+                                onClick={() => {
+                                  setPeerTelemetryOpen(false);
+                                  setPeerModalOpen(true);
+                                }}
+                                className="h-8 w-[128px] shrink-0 justify-center gap-1.5 whitespace-nowrap bg-background/85 px-1.5 text-[13px] font-medium"
+                              >
+                                {linkedPeers.length === 0 ? (
+                                  <MonitorSmartphone
+                                    size={ICON_SIZE.sm}
+                                    strokeWidth={ICON_STROKE}
+                                    className={`${ICON_CLS.sm} shrink-0 text-muted-foreground`}
+                                  />
+                                ) : (
+                                  <PeerSignalBars online={onlinePeers.length > 0} rttMs={bestOnlineRtt} />
+                                )}
+                                <span className="truncate">{label}</span>
+                              </Button>
+                              <PeerTelemetryPopover
+                                open={peerTelemetryOpen && !peerModalOpen && linkedPeers.length > 0}
+                                anchorRect={peerTriggerRect}
+                                peers={linkedPeers}
+                                selfEndpoints={peersState?.self?.endpoints || null}
+                                copy={peerCopy}
+                                onPingPeer={handlePingPeer}
+                                onOpenManager={() => {
+                                  setPeerTelemetryOpen(false);
+                                  setPeerModalOpen(true);
+                                }}
+                                onMouseEnter={openPeerTelemetry}
+                                onMouseLeave={scheduleClosePeerTelemetry}
+                              />
+                            </>
+                          );
+                        })()}
+                      </div>
                     </div>
 
                     <div className="hg-connect-body relative z-10 flex min-h-0 flex-1 flex-col overflow-y-auto">
@@ -3683,66 +4596,71 @@ export default function App() {
                               sideOffset={8}
                               className="w-[544px] overflow-hidden p-0"
                             >
-                              {[
-                                {
-                                  key: "temp",
-                                  label: dCopy.connect.tempShelfLabel,
-                                  ids: TEMP_TUNNEL_PROVIDER_IDS,
-                                  page: tempShelfPage,
-                                  setPage: setTempShelfPage,
-                                },
-                                {
-                                  key: "fixed",
-                                  label: dCopy.connect.fixedShelfLabel,
-                                  ids: FIXED_TUNNEL_PROVIDER_IDS,
-                                  page: fixedShelfPage,
-                                  setPage: setFixedShelfPage,
-                                },
-                              ].map((shelf, shelfIdx) => {
-                                const shelfItems = shelf.ids
-                                  .map((id) => tunnelProviders.find((item) => item.id === id))
-                                  .filter(Boolean);
-                                const pageCount = Math.max(1, Math.ceil(shelfItems.length / TUNNEL_SHELF_VISIBLE));
-                                const safePage = Math.max(0, Math.min(pageCount - 1, shelf.page));
-                                const startIdx = safePage * TUNNEL_SHELF_VISIBLE;
-                                const visibleItems = shelfItems.slice(
-                                  startIdx,
-                                  startIdx + TUNNEL_SHELF_VISIBLE
-                                );
-                                const emptySlots = Math.max(0, TUNNEL_SHELF_VISIBLE - visibleItems.length);
-                                const canPage = pageCount > 1;
-                                const isAtEnd = safePage >= pageCount - 1;
-                                const cyclePage = () => {
-                                  if (!canPage) return;
-                                  shelf.setPage((prev) => (prev >= pageCount - 1 ? 0 : prev + 1));
-                                };
-                                return (
-                                  <div
-                                    key={shelf.key}
-                                    data-tunnel-shelf={shelf.key}
-                                    className={shelfIdx > 0 ? "border-t border-border" : ""}
-                                  >
-                                    <div className="hg-hatch flex items-center justify-between border-b border-border px-3.5 py-1.5 text-[13px]">
-                                      <span className="font-mono font-medium text-muted-foreground">
-                                        {shelf.label}
-                                      </span>
-                                      {canPage && (
-                                        <span
-                                          data-shelf-page-indicator={shelf.key}
-                                          className="font-mono text-[13px] tabular-nums text-muted-foreground"
-                                        >
-                                          {safePage + 1}/{pageCount}
-                                        </span>
-                                      )}
-                                    </div>
+                              {(() => {
+                                const shelves = [
+                                  {
+                                    key: "temp",
+                                    label: dCopy.connect.tempShelfLabel,
+                                    ids: TEMP_TUNNEL_PROVIDER_IDS,
+                                    page: tempShelfPage,
+                                    setPage: setTempShelfPage,
+                                  },
+                                  {
+                                    key: "fixed",
+                                    label: dCopy.connect.fixedShelfLabel,
+                                    ids: FIXED_TUNNEL_PROVIDER_IDS,
+                                    page: fixedShelfPage,
+                                    setPage: setFixedShelfPage,
+                                  },
+                                ].map((shelf) => {
+                                  const shelfItems = shelf.ids
+                                    .map((id) => tunnelProviders.find((item) => item.id === id))
+                                    .filter(Boolean);
+                                  const pageCount = Math.max(1, Math.ceil(shelfItems.length / TUNNEL_SHELF_VISIBLE));
+                                  return { ...shelf, shelfItems, pageCount, canPage: pageCount > 1 };
+                                });
+                                const showPagerRail = shelves.some((s) => s.canPage);
+                                return shelves.map((shelf, shelfIdx) => {
+                                  const { shelfItems, pageCount, canPage } = shelf;
+                                  const safePage = Math.max(0, Math.min(pageCount - 1, shelf.page));
+                                  const startIdx = safePage * TUNNEL_SHELF_VISIBLE;
+                                  const visibleItems = shelfItems.slice(
+                                    startIdx,
+                                    startIdx + TUNNEL_SHELF_VISIBLE
+                                  );
+                                  const emptySlots = Math.max(0, TUNNEL_SHELF_VISIBLE - visibleItems.length);
+                                  const isAtEnd = safePage >= pageCount - 1;
+                                  const cyclePage = () => {
+                                    if (!canPage) return;
+                                    shelf.setPage((prev) => (prev >= pageCount - 1 ? 0 : prev + 1));
+                                  };
+                                  return (
                                     <div
-                                      className={
-                                        canPage
-                                          ? "grid grid-cols-[repeat(3,minmax(0,1fr))_32px]"
-                                          : "grid grid-cols-3"
-                                      }
-                                      onWheel={(e) => {
-                                        if (!canPage) return;
+                                      key={shelf.key}
+                                      data-tunnel-shelf={shelf.key}
+                                      className={shelfIdx > 0 ? "border-t border-border" : ""}
+                                    >
+                                      <div className="hg-hatch flex items-center justify-between border-b border-border px-3.5 py-1.5 text-[13px]">
+                                        <span className="font-mono font-medium text-muted-foreground">
+                                          {shelf.label}
+                                        </span>
+                                        {canPage && (
+                                          <span
+                                            data-shelf-page-indicator={shelf.key}
+                                            className="font-mono text-[13px] tabular-nums text-muted-foreground"
+                                          >
+                                            {safePage + 1}/{pageCount}
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div
+                                        className={
+                                          showPagerRail
+                                            ? "grid grid-cols-[repeat(3,minmax(0,1fr))_32px]"
+                                            : "grid grid-cols-3"
+                                        }
+                                        onWheel={(e) => {
+                                          if (!canPage) return;
                                         const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
                                         if (Math.abs(delta) < 6) return;
                                         e.preventDefault();
@@ -3814,16 +4732,35 @@ export default function App() {
                                           className="hg-hatch border-l border-border bg-muted/10 opacity-45 pointer-events-none select-none"
                                         />
                                       ))}
-                                      {canPage && (
+                                      {showPagerRail && (
                                         <button
                                           type="button"
+                                          disabled={!canPage}
+                                          aria-disabled={!canPage}
                                           data-shelf-pager={shelf.key}
-                                          aria-label={isAtEnd ? dCopy.connect.shelfPrevPage : dCopy.connect.shelfNextPage}
-                                          title={isAtEnd ? dCopy.connect.shelfPrevPage : dCopy.connect.shelfNextPage}
-                                          onClick={cyclePage}
-                                          className="flex cursor-pointer flex-col items-center justify-center gap-1.5 border-l border-border bg-muted/25 text-muted-foreground transition-colors outline-none hover:bg-muted/70 hover:text-foreground"
+                                          data-shelf-pager-disabled={canPage ? "false" : "true"}
+                                          aria-label={
+                                            canPage
+                                              ? isAtEnd
+                                                ? dCopy.connect.shelfPrevPage
+                                                : dCopy.connect.shelfNextPage
+                                              : undefined
+                                          }
+                                          title={
+                                            canPage
+                                              ? isAtEnd
+                                                ? dCopy.connect.shelfPrevPage
+                                                : dCopy.connect.shelfNextPage
+                                              : undefined
+                                          }
+                                          onClick={canPage ? cyclePage : undefined}
+                                          className={`flex flex-col items-center justify-center gap-1.5 border-l border-border outline-none ${
+                                            canPage
+                                              ? "cursor-pointer bg-muted/25 text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground"
+                                              : "cursor-not-allowed bg-muted/15 text-muted-foreground/35"
+                                          }`}
                                         >
-                                          {isAtEnd ? (
+                                          {canPage && isAtEnd ? (
                                             <ChevronLeft
                                               size={ICON_SIZE.sm}
                                               strokeWidth={ICON_STROKE}
@@ -3841,9 +4778,11 @@ export default function App() {
                                               <span
                                                 key={dotIdx}
                                                 className={`size-1 rounded-full ${
-                                                  dotIdx === safePage
-                                                    ? "bg-[#e0ac42] dark:bg-[#dfb053]"
-                                                    : "bg-muted-foreground/35"
+                                                  !canPage
+                                                    ? "bg-muted-foreground/30"
+                                                    : dotIdx === safePage
+                                                      ? "bg-[#e0ac42] dark:bg-[#dfb053]"
+                                                      : "bg-muted-foreground/35"
                                                 }`}
                                               />
                                             ))}
@@ -3853,7 +4792,8 @@ export default function App() {
                                     </div>
                                   </div>
                                 );
-                              })}
+                              });
+                            })()}
                             </PopoverContent>
                           </Popover>
                         )}
@@ -4100,14 +5040,13 @@ export default function App() {
                               type="button"
                               variant="outline"
                               size="sm"
+                              data-remote-workbench-trigger="true"
                               disabled={state.phase !== "connected"}
-                              className="shrink-0 gap-1.5 font-medium"
+                              className="h-8 w-[128px] shrink-0 justify-center gap-1.5 px-1.5 font-medium"
                               onClick={() => {
-                                if (local && remoteChatUrl) {
-                                  void api.invoke("openExternalUrl", { url: remoteChatUrl });
-                                } else {
-                                  setRemoteQrOpen(true);
-                                }
+                                const defaultEp = remoteEndpoints.find((item) => item.available);
+                                if (defaultEp) setRemoteEndpointKey(defaultEp.key);
+                                setRemoteQrOpen(true);
                               }}
                             >
                               {local ? (
@@ -4123,7 +5062,10 @@ export default function App() {
 
                       <Separator className="mt-2" />
 
-                      <div className="flex h-9 shrink-0 items-center justify-between">
+                      <div
+                        className="flex h-9 shrink-0 items-center justify-between"
+                        title={localizePermDescription("ALLOW_WRITES", UI_COPY)}
+                      >
                         <span className="text-[14px] text-muted-foreground">{dCopy.connect.permWrites}</span>
                         <Switch
                           checked={Boolean(state.permissions.ALLOW_WRITES)}
@@ -4132,7 +5074,10 @@ export default function App() {
                       </div>
                       <Separator />
 
-                      <div className="flex h-9 shrink-0 items-center justify-between">
+                      <div
+                        className="flex h-9 shrink-0 items-center justify-between"
+                        title={localizePermDescription("ALLOW_SHELL", UI_COPY)}
+                      >
                         <span className="text-[14px] text-muted-foreground">{dCopy.connect.permShell}</span>
                         <Switch
                           checked={Boolean(state.permissions.ALLOW_SHELL)}
@@ -4141,7 +5086,10 @@ export default function App() {
                       </div>
                       <Separator />
 
-                      <div className="flex h-9 shrink-0 items-center justify-between">
+                      <div
+                        className="flex h-9 shrink-0 items-center justify-between"
+                        title={localizePermDescription("ALLOW_GUI", UI_COPY)}
+                      >
                         <span className="text-[14px] text-muted-foreground">{dCopy.connect.permScreenGui}</span>
                         <Switch
                           checked={Boolean(
@@ -4217,6 +5165,7 @@ export default function App() {
                           </Button>
                         </div>
                       )}
+                      <div className="mt-auto" aria-hidden="true" />
                       {!local && <Separator />}
 
                       <button
@@ -4225,7 +5174,7 @@ export default function App() {
                         onClick={() => setView("dirs")}
                       >
                         <span className="text-[14px] text-muted-foreground">{dCopy.connect.dirsLabel}</span>
-                        <span className="inline-flex items-center gap-1 font-mono text-[13.5px] text-foreground">
+                        <span className="inline-flex items-center gap-1 font-mono text-[13.5px] tabular-nums text-foreground">
                           {dCopy.connect.dirsCount.replace("{n}", String(state.allowedRoots.length))}
                           <ChevronRight size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className={ICON_CLS.sm} />
                         </span>
@@ -4263,12 +5212,23 @@ export default function App() {
                   </div>
                   <div className="hg-panel flex shrink-0 flex-col divide-y divide-border rounded-[2px] px-4">
                     {permDefs.map((d) => (
-                      <div key={d.key} className="flex h-12 items-center justify-between">
-                        <div className="flex items-baseline gap-3">
+                      <div
+                        key={d.key}
+                        className="flex min-h-14 items-center justify-between gap-4 py-2"
+                        title={d.desc || d.title}
+                      >
+                        <div className="flex min-w-0 flex-1 items-baseline gap-3">
                           <span className="w-[74px] shrink-0 font-mono text-[13px] text-muted-foreground">
                             {d.code}
                           </span>
-                          <span className="text-[14px] text-foreground">{d.title}</span>
+                          <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                            <span className="text-[14px] text-foreground">{d.title}</span>
+                            {d.desc && (
+                              <span className="truncate text-[13px] text-muted-foreground">
+                                {d.desc}
+                              </span>
+                            )}
+                          </div>
                         </div>
                         <Switch
                           checked={Boolean(state.permissions[d.key])}
@@ -4562,11 +5522,11 @@ export default function App() {
                                   className="flex max-h-[min(320px,calc(100vh-190px))] w-[430px] flex-col p-1.5"
                                 >
                                   <div className="mb-1 flex shrink-0 items-center justify-between gap-2 border-b border-border pb-1.5">
-                                    <div className="inline-grid h-8 shrink-0 grid-flow-col auto-cols-[64px] items-center rounded-[2px] border border-border bg-muted/40 p-0.5">
+                                    <div className="inline-grid h-8 shrink-0 grid-flow-col auto-cols-[minmax(64px,1fr)] items-center rounded-[2px] border border-border bg-muted/40 p-0.5">
                                       <Button
                                         type="button"
                                         size="xs"
-                                        className="h-full w-full px-1.5"
+                                        className="h-full w-full overflow-hidden px-1"
                                         variant={srcMode === "auto" ? "default" : "ghost"}
                                         onClick={() => void applySource("auto")}
                                       >
@@ -4575,7 +5535,7 @@ export default function App() {
                                       <Button
                                         type="button"
                                         size="xs"
-                                        className="h-full w-full px-1.5"
+                                        className="h-full w-full overflow-hidden px-1"
                                         variant={srcMode === "none" ? "default" : "ghost"}
                                         onClick={() => void applySource("none")}
                                       >
@@ -4921,17 +5881,19 @@ export default function App() {
                         </Button>
                       ))}
                     </div>
-                    {logSource === "audit" && (
-                      <Button
-                        size="xs"
-                        className="h-8"
-                        variant={agentsOnly ? "default" : "outline"}
-                        aria-pressed={agentsOnly}
-                        onClick={() => setAgentsOnly((active) => !active)}
-                      >
-                        {dCopy.logs.agentsFilter}
-                      </Button>
-                    )}
+                    <Button
+                      size="xs"
+                      className={cn("h-8 shrink-0", logSource !== "audit" && "invisible pointer-events-none")}
+                      tabIndex={logSource === "audit" ? 0 : -1}
+                      aria-hidden={logSource !== "audit" ? true : undefined}
+                      variant={agentsOnly ? "default" : "outline"}
+                      aria-pressed={agentsOnly}
+                      onClick={() => {
+                        if (logSource === "audit") setAgentsOnly((active) => !active);
+                      }}
+                    >
+                      {dCopy.logs.agentsFilter}
+                    </Button>
                     <Input
                       type="search"
                       className="h-8 max-w-[190px] text-[13.5px]"
@@ -4941,7 +5903,7 @@ export default function App() {
                     />
                     <div className="ml-auto flex items-center gap-1">
                       {logMeta.truncated && (
-                        <span className="mr-1 font-mono text-[13px] text-muted-foreground">
+                        <span className="mr-1 font-mono text-[13px] tabular-nums text-muted-foreground">
                           {logRecords.length}/{logMeta.totalCount}
                         </span>
                       )}
@@ -4994,6 +5956,7 @@ export default function App() {
                         onClick={async () => {
                           try {
                             await api.invoke("clearLogs", { source: logSource });
+                            clearLogsCache(logSource);
                             await loadLogs(logSource);
                             pushToast(dCopy.logs.clearedToast);
                           } catch (err) {
@@ -5057,13 +6020,20 @@ export default function App() {
                       }}
                     >
                       {displayedLogs.length === 0 ? (
-                        <div className="text-muted-foreground">{dCopy.logs.empty}</div>
+                        <div className="text-muted-foreground">
+                          {logLoading ? dCopy.library.loadingList || "正在加载..." : dCopy.logs.empty}
+                        </div>
                       ) : (
                         displayedLogs.map((r) =>
                           r.auditMeta ? (
                             <div
                               key={r.id}
                               className="grid grid-cols-[64px_38px_104px_156px_64px_minmax(0,1fr)] items-baseline gap-x-2.5 py-0.5 hover:bg-muted/35"
+                              title={
+                                r.auditMeta.description
+                                  ? `${r.auditMeta.label} (${r.auditMeta.tool}) — ${r.auditMeta.description}`
+                                  : r.auditMeta.tool
+                              }
                             >
                               <span className="font-mono text-muted-foreground tabular-nums">
                                 {r.time ? formatShortTime(r.time) : ""}
@@ -5077,12 +6047,19 @@ export default function App() {
                               >
                                 {r.level === "error" ? dCopy.logs.levelError : dCopy.logs.levelInfo}
                               </span>
-                              <span className="truncate font-sans text-foreground" title={r.auditMeta.label}>
+                              <span
+                                className="truncate font-sans text-foreground"
+                                title={
+                                  r.auditMeta.description
+                                    ? `${r.auditMeta.label} — ${r.auditMeta.description}`
+                                    : r.auditMeta.label
+                                }
+                              >
                                 {r.auditMeta.label}
                               </span>
                               <span
                                 className="truncate font-mono text-muted-foreground"
-                                title={r.auditMeta.tool}
+                                title={r.auditMeta.description || r.auditMeta.tool}
                               >
                                 [{r.auditMeta.tool}]
                               </span>
@@ -5143,29 +6120,34 @@ export default function App() {
                       <DeviceIconPicker lang={state.settings.language || "auto"} />
                       <div className="flex h-12 items-center justify-between gap-3">
                         <span className="text-[14px] text-foreground">{dCopy.settings.languageLabel}</span>
-                        <div className="inline-grid h-8 shrink-0 grid-flow-col auto-cols-[64px] items-center rounded-[2px] border border-border bg-muted/40 p-0.5">
-                          {[
-                            { id: "auto", label: UI_COPY.lang.auto },
-                            { id: "zh", label: UI_COPY.lang.zh },
-                            { id: "en", label: UI_COPY.lang.en },
-                            { id: "ja", label: UI_COPY.lang.ja },
-                          ].map((l) => (
-                            <Button
-                              key={l.id}
-                              type="button"
-                              variant={(state.settings.language || "auto") === l.id ? "default" : "ghost"}
-                              size="xs"
-                              className="h-full w-full px-1.5"
-                              onClick={() => updateSetting({ language: l.id })}
-                            >
-                              {l.label}
-                            </Button>
-                          ))}
-                        </div>
+                        <Select
+                          value={normalizeUiLocale(state.settings.language, "auto") || "auto"}
+                          onValueChange={(value) => updateSetting({ language: value })}
+                        >
+                          <SelectTrigger
+                            size="default"
+                            aria-label={dCopy.settings.languageLabel}
+                            className="h-8 w-[262px] shrink-0 rounded-[2px] font-sans text-[13.5px]"
+                          >
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent align="end" className="rounded-[2px]">
+                            <SelectItem value="auto">{UI_COPY.lang.auto}</SelectItem>
+                            <SelectItem value="zh">简体中文</SelectItem>
+                            <SelectItem value="zh-Hant">繁體中文</SelectItem>
+                            <SelectItem value="en">English</SelectItem>
+                            <SelectItem value="ja">日本語</SelectItem>
+                            <SelectItem value="es">Español</SelectItem>
+                            <SelectItem value="ko">한국어</SelectItem>
+                            <SelectItem value="fr">Français</SelectItem>
+                            <SelectItem value="de">Deutsch</SelectItem>
+                            <SelectItem value="pt">Português</SelectItem>
+                          </SelectContent>
+                        </Select>
                       </div>
                       <div className="flex h-12 items-center justify-between gap-3">
                         <span className="text-[14px] text-foreground">{dCopy.settings.appearanceLabel}</span>
-                        <div className="inline-grid h-8 shrink-0 grid-flow-col auto-cols-[64px] items-center rounded-[2px] border border-border bg-muted/40 p-0.5">
+                        <div className="inline-grid h-8 shrink-0 grid-flow-col auto-cols-[minmax(64px,1fr)] items-center rounded-[2px] border border-border bg-muted/40 p-0.5">
                           {[
                             { id: "auto", label: UI_COPY.theme.auto },
                             { id: "light", label: UI_COPY.theme.light },
@@ -5199,7 +6181,7 @@ export default function App() {
                             </span>
                           )}
                         </div>
-                        <div className="inline-grid h-8 shrink-0 grid-flow-col auto-cols-[64px] items-center rounded-[2px] border border-border bg-muted/40 p-0.5">
+                        <div className="inline-grid h-8 shrink-0 grid-flow-col auto-cols-[minmax(64px,1fr)] items-center rounded-[2px] border border-border bg-muted/40 p-0.5">
                           {[
                             { id: "auto", label: dCopy.settings.liteUiAuto },
                             { id: "on", label: dCopy.settings.liteUiOn },
@@ -5258,6 +6240,31 @@ export default function App() {
                           onCheckedChange={(checked) =>
                             updateSetting({ lightweightModeOnClose: checked })
                           }
+                        />
+                      </div>
+                      <div className="flex h-12 items-center justify-between">
+                        <span className="text-[14px] text-foreground">{dCopy.settings.allowLanAccessLabel}</span>
+                        <Switch
+                          checked={state.settings.allowLanAccess !== false}
+                          onCheckedChange={(checked) => updateSetting({ allowLanAccess: checked })}
+                        />
+                      </div>
+                      <div className="flex h-12 items-center justify-between">
+                        <span className="text-[14px] text-foreground">
+                          {dCopy.settings.agyOfficialAcpOnlyLabel}
+                        </span>
+                        <Switch
+                          checked={Boolean(state.settings.antigravityOfficialAcpOnly)}
+                          onCheckedChange={async (checked) => {
+                            const ok = await updateSetting({ antigravityOfficialAcpOnly: checked });
+                            if (ok) {
+                              pushToast(
+                                checked
+                                  ? dCopy.settings.agyOfficialAcpOnlyOnToast
+                                  : dCopy.settings.agyOfficialAcpOnlyOffToast
+                              );
+                            }
+                          }}
                         />
                       </div>
                       {state.platform === "win32" && (
@@ -5356,6 +6363,57 @@ export default function App() {
                           checked={Boolean(state.settings.rotateKeyEachSession)}
                           onCheckedChange={(checked) => updateSetting({ rotateKeyEachSession: checked })}
                         />
+                      </div>
+                      <div className="flex h-12 items-center justify-between">
+                        <span className="text-[14px] text-foreground">{dCopy.settings.publicShareLabel}</span>
+                        <Switch
+                          checked={state.settings.allowPublicShare !== false}
+                          onCheckedChange={async (checked) => {
+                            const ok = await updateSetting({ allowPublicShare: checked });
+                            if (ok) {
+                              pushToast(
+                                checked ? dCopy.settings.publicShareOnToast : dCopy.settings.publicShareOffToast
+                              );
+                              void loadPublicShareStats();
+                            }
+                          }}
+                        />
+                      </div>
+                      <div className="flex h-12 items-center justify-between gap-3">
+                        <div className="flex items-baseline gap-2">
+                          <span className="text-[14px] text-foreground">{dCopy.settings.publicShareActive}</span>
+                          <span className="font-mono text-[13px] tabular-nums text-muted-foreground">
+                            {publicShareStats.activeCount}
+                          </span>
+                        </div>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="xs"
+                          className="w-[128px] justify-center"
+                          disabled={revokingAllShares || publicShareStats.activeCount === 0}
+                          onClick={async () => {
+                            setRevokingAllShares(true);
+                            try {
+                              const res = await api.invoke("revokeAllPublicShares");
+                              if (res?.ok) {
+                                pushToast(
+                                  String(dCopy.settings.publicShareRevokedToast || "Revoked {n}").replace(
+                                    "{n}",
+                                    String(res.revokedCount ?? 0)
+                                  )
+                                );
+                                await loadPublicShareStats();
+                              }
+                            } catch (err) {
+                              pushToast(err?.message || String(err), true);
+                            } finally {
+                              setRevokingAllShares(false);
+                            }
+                          }}
+                        >
+                          {dCopy.settings.publicShareRevokeAll}
+                        </Button>
                       </div>
                     </div>
                   </div>
@@ -6243,6 +7301,36 @@ export default function App() {
 
                     <div className="flex flex-col divide-y divide-border border-t border-border px-4">
                       <div className="flex h-11 items-center justify-between gap-3">
+                        <span className="text-[14px] text-foreground">{dCopy.about.channelLabel}</span>
+                        <div className="inline-grid h-8 w-[262px] shrink-0 grid-cols-[128px_128px] items-center rounded-[2px] border border-border bg-muted/40 p-0.5">
+                          {[
+                            { id: "stable", label: dCopy.about.channelStable },
+                            { id: "preview", label: dCopy.about.channelPreview },
+                          ].map((opt) => {
+                            const activeChannel =
+                              state.settings.updateChannel ||
+                              state.updateChannel ||
+                              (/-(?:alpha|beta|rc|preview)\./i.test(String(state.version || "")) ? "preview" : "stable");
+                            return (
+                              <Button
+                                key={opt.id}
+                                type="button"
+                                variant={activeChannel === opt.id ? "default" : "ghost"}
+                                size="xs"
+                                className="h-full w-full whitespace-nowrap px-1.5"
+                                onClick={() => {
+                                  if (activeChannel === opt.id) return;
+                                  void updateSetting({ updateChannel: opt.id });
+                                  pushToast(dCopy.about.channelUpdatedToast.replace("{channel}", opt.label));
+                                }}
+                              >
+                                {opt.label}
+                              </Button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                      <div className="flex h-11 items-center justify-between gap-3">
                         <span className="text-[14px] text-foreground">{dCopy.about.policyLabel}</span>
                         <div className="inline-grid h-8 w-[262px] shrink-0 grid-cols-[128px_64px_64px] items-center rounded-[2px] border border-border bg-muted/40 p-0.5">
                           {[
@@ -6259,7 +7347,7 @@ export default function App() {
                                 type="button"
                                 variant={activePolicy === opt.id ? "default" : "ghost"}
                                 size="xs"
-                                className="h-full w-full whitespace-nowrap px-1.5"
+                                className="h-full w-full overflow-hidden whitespace-nowrap px-1"
                                 onClick={() => {
                                   void updateSetting({ updatePolicy: opt.id });
                                   pushToast(dCopy.about.policyUpdatedToast.replace("{policy}", opt.label));
@@ -6319,8 +7407,165 @@ export default function App() {
                               />
                             )}
                           </div>
+                          {!state.updateInfo.verifying && (
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[13px] text-muted-foreground">
+                              <span className="tabular-nums">
+                                {dCopy.about.downloadSpeedLabel.replace(
+                                  "{speed}",
+                                  formatUpdateSpeed(state.updateInfo.downloadSpeedBytesPerSec)
+                                )}
+                              </span>
+                              <span className="tabular-nums">
+                                {(() => {
+                                  const etaText = formatUpdateEta(state.updateInfo.downloadEtaSeconds);
+                                  return etaText
+                                    ? dCopy.about.downloadEtaLabel.replace("{eta}", etaText)
+                                    : dCopy.about.downloadEtaUnknown;
+                                })()}
+                              </span>
+                              {state.updateInfo.downloadSource && (
+                                <span className="max-w-[240px] truncate">
+                                  {dCopy.about.downloadSourceLabel.replace(
+                                    "{source}",
+                                    formatUpdateSourceLabel(state.updateInfo.downloadSource)
+                                  )}
+                                </span>
+                              )}
+                              {(Number(state.updateInfo.downloadRetryAttempt) > 0 ||
+                                Number(state.updateInfo.downloadAttempt) > 1) && (
+                                <span className="tabular-nums">
+                                  {dCopy.about.downloadAttemptLabel.replace(
+                                    "{n}",
+                                    String(
+                                      Number(state.updateInfo.downloadRetryAttempt) ||
+                                        Number(state.updateInfo.downloadAttempt) ||
+                                        0
+                                    )
+                                  )}
+                                </span>
+                              )}
+                            </div>
+                          )}
                         </div>
                       )}
+                      {!state.updateInfo?.downloading &&
+                        !state.updateInfo?.retrying &&
+                        !state.updateInfo?.verifying &&
+                        updateErrorInfo && (
+                          <div className="flex flex-col gap-2 py-3" data-update-download-error>
+                            <div className="border-l-2 border-destructive/70 pl-3 text-[13.5px] leading-relaxed">
+                              <div className="mb-1 font-mono text-[13px] font-semibold text-destructive">
+                                {dCopy.about.downloadFailedTitle}
+                              </div>
+                              <div className="break-words text-muted-foreground">
+                                {updateErrorInfo.message || state.updateInfo?.error}
+                              </div>
+                              {Array.isArray(updateErrorInfo.sources) && updateErrorInfo.sources.length > 1 && (
+                                <div className="mt-1 flex flex-col gap-0.5 font-mono text-[13px] text-muted-foreground">
+                                  {updateErrorInfo.sources.map((src, idx) => (
+                                    <div key={idx} className="break-all">
+                                      {formatUpdateSourceLabel(src.url)}: {src.message}
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <Button
+                                type="button"
+                                size="sm"
+                                disabled={retryingUpdateDownload}
+                                className="hg-accent-btn min-w-[128px] border border-foreground/15 px-2 font-semibold"
+                                onClick={async () => {
+                                  if (retryingUpdateDownload) return;
+                                  setRetryingUpdateDownload(true);
+                                  try {
+                                    const res = await api.invoke("retryUpdateDownload", { rotateSource: true });
+                                    if (res?.snapshot) {
+                                      setState(res.snapshot);
+                                    }
+                                    if (res && res.ok === false && !res.cancelled) {
+                                      pushToast(res.downloadError?.message || res.error || dCopy.about.downloadFailedTitle, true);
+                                    }
+                                  } catch (err) {
+                                    pushToast(err?.message || String(err), true);
+                                  } finally {
+                                    setRetryingUpdateDownload(false);
+                                  }
+                                }}
+                              >
+                                <RefreshCw
+                                  size={ICON_SIZE.sm}
+                                  strokeWidth={ICON_STROKE}
+                                  className={cn(ICON_CLS.sm, retryingUpdateDownload && "animate-spin")}
+                                />
+                                <span>{dCopy.about.switchSourceRetryBtn}</span>
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                className="min-w-[128px] px-2"
+                                onClick={() => {
+                                  const targetUrl =
+                                    updateErrorInfo?.url ||
+                                    state.updateInfo?.downloadUrl ||
+                                    state.updateInfo?.releaseUrl ||
+                                    state.updateInfo?.releasePage ||
+                                    "";
+                                  if (!targetUrl) {
+                                    pushToast(dCopy.about.downloadFailedTitle, true);
+                                    return;
+                                  }
+                                  void api.invoke("openExternalUrl", { url: targetUrl }).catch((err) => {
+                                    pushToast(err?.message || String(err), true);
+                                  });
+                                }}
+                              >
+                                <ArrowUpRight
+                                  size={ICON_SIZE.sm}
+                                  strokeWidth={ICON_STROKE}
+                                  className={ICON_CLS.sm}
+                                />
+                                <span>{dCopy.about.browserDownloadBtn}</span>
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                className="min-w-[128px] px-2"
+                                disabled={!updateChecksumValue}
+                                onClick={async () => {
+                                  if (!updateChecksumValue) return;
+                                  await api.invoke("copyText", { text: updateChecksumValue });
+                                  pushToast(dCopy.about.copiedChecksumToast);
+                                }}
+                              >
+                                <Copy
+                                  size={ICON_SIZE.sm}
+                                  strokeWidth={ICON_STROKE}
+                                  className={ICON_CLS.sm}
+                                />
+                                <span>{dCopy.about.copyChecksumBtn}</span>
+                              </Button>
+                            </div>
+                          </div>
+                        )}
+                      {!state.updateInfo?.downloading &&
+                        !state.updateInfo?.retrying &&
+                        !state.updateInfo?.verifying &&
+                        showUpdateErrorRow && (
+                          <div className="py-3" data-update-check-error>
+                            <div className="border-l-2 border-destructive/70 pl-3 text-[13.5px] leading-relaxed">
+                              <div className="mb-1 font-mono text-[13px] font-semibold text-destructive">
+                                {dCopy.about.updateErrorTitle}
+                              </div>
+                              <div className="break-words text-muted-foreground">
+                                {state.updateInfo.error}
+                              </div>
+                            </div>
+                          </div>
+                        )}
                       {state.updateInfo?.state === "ready_to_restart" &&
                         Number(state.updateInfo?.activeTaskCount || state.activeTaskCount || 0) > 0 && (
                           <div className="py-3">
@@ -6336,14 +7581,15 @@ export default function App() {
                         <div className="py-3">
                           {(() => {
                             const receipt = state.updateInfo?.justUpdated || state.justUpdated;
+                            const receiptSummary = pickLocalizedSummary(receipt, langPref);
+                            const receiptHighlights = pickLocalizedHighlights(receipt, langPref, "", 3);
                             return (
                               <div className="border-l-2 border-[var(--hg-accent)] pl-3 text-[13.5px] leading-relaxed text-muted-foreground">
                                 <div className="mb-1 font-mono text-[13px] font-semibold text-foreground">
                                   {dCopy.about.justUpdatedTitle.replace("{ver}", receipt.version)}
                                 </div>
-                                {receipt.summary && <div>{receipt.summary}</div>}
-                                {Array.isArray(receipt.highlights) &&
-                                  receipt.highlights.map((item, idx) => <div key={idx}>- {item}</div>)}
+                                {receiptSummary && <div>{receiptSummary}</div>}
+                                {receiptHighlights.map((item, idx) => <div key={idx}>- {item}</div>)}
                               </div>
                             );
                           })()}
@@ -6356,15 +7602,85 @@ export default function App() {
                           </div>
                         </div>
                       )}
-                      {state.updateInfo?.hasUpdate && localizedNotes.length > 0 && (
+                      {state.updateInfo?.hasUpdate &&
+                        state.updateInfo?.hotFallbackRecommended &&
+                        !state.updateInfo?.downloading &&
+                        !state.updateInfo?.verifying &&
+                        !state.updateInfo?.readyToApply && (
+                          <div className="flex items-center justify-between gap-3 py-3">
+                            <div className="min-w-0 border-l-2 border-destructive/70 pl-3 text-[13.5px] leading-relaxed text-muted-foreground">
+                              {dCopy.about.hotFallbackHint}
+                            </div>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              className="w-[128px] shrink-0 whitespace-nowrap px-2"
+                              onClick={async () => {
+                                try {
+                                  const activeCount = Number(
+                                    state.updateInfo?.activeTaskCount ?? state.activeTaskCount ?? 0
+                                  );
+                                  let confirmedForce = false;
+                                  if (activeCount > 0) {
+                                    const ok = window.confirm(
+                                      dCopy.about.activeTasksConfirm.replace("{n}", String(activeCount))
+                                    );
+                                    if (!ok) return;
+                                    confirmedForce = true;
+                                  }
+                                  const res = await api.invoke("installUpdate", {
+                                    force: confirmedForce,
+                                    confirmed: confirmedForce,
+                                    forceFull: true,
+                                  });
+                                  if (res?.cancelled) {
+                                    return;
+                                  } else if (res?.deferred) {
+                                    pushToast(
+                                      dCopy.about.activeTasksWarning.replace(
+                                        "{n}",
+                                        String(res.activeTaskCount || activeCount)
+                                      ),
+                                      true
+                                    );
+                                  } else if (res?.hotApplied || res?.fastSwap) {
+                                    setApplyingCutoverVer(
+                                      String(state.updateInfo?.latestVersion || state.appVersion || "")
+                                    );
+                                    pushToast(dCopy.about.restartingToast);
+                                  } else if (res?.launchedInstaller) {
+                                    setApplyingCutoverVer(
+                                      String(state.updateInfo?.latestVersion || state.appVersion || "")
+                                    );
+                                    pushToast(
+                                      res?.silent
+                                        ? dCopy.about.silentInstallingToast
+                                        : dCopy.about.autoInstallingToast
+                                    );
+                                  } else {
+                                    pushToast(dCopy.about.openedInstallerToast);
+                                  }
+                                } catch (err) {
+                                  pushToast(err?.message || String(err), true);
+                                }
+                              }}
+                            >
+                              <Download size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className={ICON_CLS.sm} />
+                              <span>{dCopy.about.useFullInstallerBtn}</span>
+                            </Button>
+                          </div>
+                        )}
+                      {state.updateInfo?.hasUpdate &&
+                        (localizedUpdateHighlights.length > 0 || localizedNotes.length > 0) && (
                           <div className="py-3">
                             <div className="border-l-2 border-[var(--hg-accent)] pl-3 text-[13.5px] leading-relaxed text-muted-foreground">
                               <div className="mb-1 font-mono text-[13px] text-foreground/85">
                                 v{state.updateInfo.latestVersion}
-                                {state.updateInfo.summary ? ` · ${state.updateInfo.summary}` : ""}
+                                {localizedUpdateSummary ? ` · ${localizedUpdateSummary}` : ""}
                               </div>
-                              {(state.updateInfo?.highlights?.length > 0
-                                ? state.updateInfo.highlights
+                              {(localizedUpdateHighlights.length > 0
+                                ? localizedUpdateHighlights
                                 : localizedNotes.slice(0, 3)
                               ).map((line, i) => (
                                 <div key={i}>- {line}</div>
@@ -6419,7 +7735,7 @@ export default function App() {
                             type="button"
                             variant="outline"
                             size="xs"
-                            className="w-full gap-1 px-1.5 text-muted-foreground hover:text-foreground"
+                            className="w-full gap-0.5 overflow-hidden px-1 text-muted-foreground hover:text-foreground"
                             title={link.title}
                             onClick={() => api.invoke("openExternalUrl", { url: link.url })}
                           >
@@ -6499,13 +7815,13 @@ export default function App() {
                           <span className="min-w-0 truncate font-mono text-[13.5px] text-muted-foreground select-text">
                             {row.value}
                           </span>
-                          <div className="grid shrink-0 grid-cols-[64px_64px] items-center gap-0.5">
+                          <div className="grid shrink-0 grid-flow-col auto-cols-[minmax(64px,auto)] items-center gap-0.5">
                             {row.onScan && (
                               <Button
                                 type="button"
                                 variant="outline"
                                 size="xs"
-                                className={row.copyText ? "w-full px-0" : "col-span-2 w-full px-0"}
+                                className="w-full min-w-[64px] px-1.5"
                                 onClick={row.onScan}
                               >
                                 {row.scanLabel}
@@ -6516,7 +7832,7 @@ export default function App() {
                                 type="button"
                                 variant="outline"
                                 size="xs"
-                                className={row.onScan ? "w-full px-0" : "col-span-2 w-full px-0"}
+                                className="w-full min-w-[64px] px-1.5"
                                 onClick={async () => {
                                   await api.invoke("copyText", { text: row.copyText });
                                   pushToast(row.copyToast);
@@ -6604,6 +7920,7 @@ export default function App() {
                             setCleaningCache(true);
                             try {
                               const res = await api.invoke("cleanCachesAndInjections");
+                              clearAllViewCaches();
                               pushToast(
                                 dCopy.settings.cleanCacheDoneToast
                                   .replace("{skills}", String(res?.removedSkills ?? 0))
@@ -6676,6 +7993,7 @@ export default function App() {
                                     const next = await api.invoke("factoryReset", {
                                       clearGuide: resetClearGuide,
                                     });
+                                    clearAllViewCaches();
                                     if (next) {
                                       setState(next);
                                       setDeviceNameDraft(next.settings?.deviceName || "");
@@ -6823,10 +8141,14 @@ export default function App() {
               )}
           </div>
 
-          <footer className="grid h-7 shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-3 border-t border-border bg-card px-3.5 font-mono text-[13px] text-muted-foreground">
-            <StageCoord coordRef={coordRef} liteEffective={liteEffective} />
-            <PerfHud resetHint={resolvedLang === "zh" ? "点击重置 1% Low 统计" : resolvedLang === "ja" ? "クリックで 1% Low をリセット" : "Click to reset 1% Low"} />
-            <span className="inline-flex min-w-0 items-center gap-1.5 justify-self-end whitespace-nowrap">
+          <footer className="flex h-7 shrink-0 items-center justify-between gap-3 overflow-hidden border-t border-border bg-card px-3.5 font-mono text-[13px] tabular-nums text-muted-foreground">
+            <div className="flex min-w-0 flex-1 items-center overflow-hidden">
+              <StageCoord coordRef={coordRef} liteEffective={liteEffective} />
+            </div>
+            <div className="flex shrink-0 items-center justify-center">
+              <PerfHud resetHint={dCopy.about.perfResetHint || "Click to reset 1% Low"} />
+            </div>
+            <span className="inline-flex min-w-0 shrink-0 items-center justify-end gap-1.5 whitespace-nowrap">
               {(() => {
                 const badge = view !== "about" ? resolveFooterUpdateBadge(state.updateInfo, state.settings, dCopy.nav) : null;
                 if (!badge) return null;
@@ -6878,19 +8200,51 @@ export default function App() {
               {UI_COPY.brand.name}
             </span>
             <span className="font-mono text-[13px] text-muted-foreground">
-              // LocalMCP · {isDark ? UI_COPY.brand.darkCode : UI_COPY.brand.lightCode}
+              // {isDark ? UI_COPY.brand.darkCode : UI_COPY.brand.lightCode}
             </span>
           </div>
         </div>
 
         <div className={`flex h-full items-center ${state.platform === "darwin" ? "pr-1" : ""}`}>
-          <div className={`flex h-full items-center gap-3 ${state.platform === "darwin" ? "" : "pr-2.5"}`}>
+          <div className={`flex h-full items-center gap-2 ${state.platform === "darwin" ? "" : "pr-2.5"}`}>
+            {(() => {
+              const pendingQ = Number(state?.pendingQuestionCount || 0);
+              return (
+                <button
+                  type="button"
+                  data-group-mesh-trigger="true"
+                  onClick={() => {
+                    setGroupMeshTab(pendingQ > 0 ? "ask" : "templates");
+                    setGroupMeshModalOpen(true);
+                  }}
+                  className={`win-no-drag inline-flex h-6 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[2px] border px-2 font-mono text-[13px] leading-none tracking-wide transition-colors ${
+                    pendingQ > 0
+                      ? "border-[#dfb053] bg-[#dfb053]/15 text-foreground hover:bg-[#dfb053]/25"
+                      : "border-transparent text-muted-foreground hover:border-border hover:bg-accent/65 hover:text-foreground"
+                  }`}
+                >
+                  <Users
+                    size={ICON_SIZE.xs}
+                    strokeWidth={ICON_STROKE}
+                    className={`${ICON_CLS.xs} text-[#b8821e]/90 dark:text-[#dfb053]/90`}
+                  />
+                  <span>{UI_COPY.workbench?.rooms?.scopeGroups || "Groups"}</span>
+                  {pendingQ > 0 && (
+                    <span className="rounded-[2px] bg-[#dfb053] px-1 text-[13px] font-bold leading-[16px] text-[#16130d]">
+                      {pendingQ}
+                    </span>
+                  )}
+                </button>
+              );
+            })()}
+
             <button
               type="button"
+              data-quick-guide-trigger="true"
               aria-label={dCopy.quickGuide.triggerAria}
               title={dCopy.quickGuide.triggerAria}
               onClick={() => setManualGuideOpen(true)}
-              className="win-no-drag inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-[2px] border border-transparent px-2 font-mono text-[13px] leading-none tracking-wide text-muted-foreground transition-colors hover:border-border hover:bg-accent/65 hover:text-foreground"
+              className="win-no-drag inline-flex h-6 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[2px] border border-transparent px-2 font-mono text-[13px] leading-none tracking-wide text-muted-foreground transition-colors hover:border-border hover:bg-accent/65 hover:text-foreground"
             >
               <BookOpen
                 size={ICON_SIZE.xs}
@@ -6984,77 +8338,392 @@ export default function App() {
       </header>
 
       {/* Remote Web Cockpit QR Modal */}
-      <QuickGuideModal
-        open={
-          manualGuideOpen ||
-          (!state.settings.onboardingDismissed && !sessionOnboardingAcked && !autoGuideClosedSession)
-        }
-        copy={dCopy.quickGuide}
-        resolvedLang={resolvedLang}
-        onCloseOnly={() => {
-          if (manualGuideOpen) {
-            setManualGuideOpen(false);
-          } else {
-            setAutoGuideClosedSession(true);
-          }
-        }}
-        onAckAndClose={() => {
-          setManualGuideOpen(false);
-          setAutoGuideClosedSession(true);
-          setSessionOnboardingAcked(true);
-          if (!state.settings.onboardingDismissed) {
-            void updateSetting({ onboardingDismissed: true });
-          }
-        }}
-        onNavigate={(stepId, slot) => {
-          setManualGuideOpen(false);
-          setAutoGuideClosedSession(true);
-          setSessionOnboardingAcked(true);
-          if (!state.settings.onboardingDismissed) {
-            void updateSetting({ onboardingDismissed: true });
-          }
-          if (stepId === "connect") {
-            setView("connect");
-          } else if (stepId === "domain") {
-            setView("settings");
-            setTimeout(() => {
-              document
-                .querySelector('[data-settings-sec="cloudflare"]')
-                ?.scrollIntoView({ behavior: "smooth", block: "start" });
-            }, 90);
-          } else if (stepId === "context") {
-            if (slot === "secondary") {
-              setSkillScopeJump("");
-              setView("skills");
-            } else {
-              setView("guide");
-            }
-          }
-        }}
-      />
+      {(manualGuideOpen || (!state.settings.onboardingDismissed && !sessionOnboardingAcked && !autoGuideClosedSession)) && (
+        <Suspense fallback={null}>
+          <QuickGuideModal
+            open={true}
+            copy={dCopy.quickGuide}
+            resolvedLang={resolvedLang}
+            onCloseOnly={() => {
+              if (manualGuideOpen) {
+                setManualGuideOpen(false);
+              } else {
+                setAutoGuideClosedSession(true);
+              }
+            }}
+            onAckAndClose={() => {
+              setManualGuideOpen(false);
+              setAutoGuideClosedSession(true);
+              setSessionOnboardingAcked(true);
+              if (!state.settings.onboardingDismissed) {
+                void updateSetting({ onboardingDismissed: true });
+              }
+            }}
+            onNavigate={(stepId, slot) => {
+              setManualGuideOpen(false);
+              setAutoGuideClosedSession(true);
+              setSessionOnboardingAcked(true);
+              if (!state.settings.onboardingDismissed) {
+                void updateSetting({ onboardingDismissed: true });
+              }
+              if (stepId === "connect") {
+                setView("connect");
+              } else if (stepId === "domain") {
+                setView("settings");
+                setTimeout(() => {
+                  document
+                    .querySelector('[data-settings-sec="cloudflare"]')
+                    ?.scrollIntoView({ behavior: "smooth", block: "start" });
+                }, 90);
+              } else if (stepId === "context") {
+                if (slot === "secondary") {
+                  setSkillScopeJump("");
+                  setView("skills");
+                } else {
+                  setView("guide");
+                }
+              }
+            }}
+          />
+        </Suspense>
+      )}
 
-      <CopySecurityModal
-        open={copySecurityOpen}
-        copy={dCopy.copySecurity}
-        isFixedEndpoint={
-          state.activeProvider === "cloudflare_auth" ||
-          state.activeProvider === "frp_custom" ||
-          state.activeProvider === "tailscale_funnel" ||
-          curProvider === "cloudflare_auth" ||
-          curProvider === "frp_custom" ||
-          curProvider === "tailscale_funnel"
-        }
-        onCloseOnly={() => setCopySecurityOpen(false)}
-        onAckAndCopy={async () => {
-          setCopySecurityOpen(false);
-          setSessionCopyAcked(true);
-          await updateSetting({ copySecurityAcked: true });
-          await api.invoke("copyConnectorUrl");
-          setCopiedFlag(true);
-          pushToast(dCopy.connect.copiedTunnelToast);
-          setTimeout(() => setCopiedFlag(false), 1600);
-        }}
-      />
+      {copySecurityOpen && (
+        <Suspense fallback={null}>
+          <CopySecurityModal
+            open={true}
+            copy={dCopy.copySecurity}
+            isFixedEndpoint={
+              state.activeProvider === "cloudflare_auth" ||
+              state.activeProvider === "frp_custom" ||
+              state.activeProvider === "tailscale_funnel" ||
+              curProvider === "cloudflare_auth" ||
+              curProvider === "frp_custom" ||
+              curProvider === "tailscale_funnel"
+            }
+            onCloseOnly={() => setCopySecurityOpen(false)}
+            onAckAndCopy={async () => {
+              setCopySecurityOpen(false);
+              setSessionCopyAcked(true);
+              await updateSetting({ copySecurityAcked: true });
+              await api.invoke("copyConnectorUrl");
+              setCopiedFlag(true);
+              pushToast(dCopy.connect.copiedTunnelToast);
+              setTimeout(() => setCopiedFlag(false), 1600);
+            }}
+          />
+        </Suspense>
+      )}
+
+      {(() => {
+        const pendingList = Array.isArray(peersState?.discovery?.pendingRequests)
+          ? peersState.discovery.pendingRequests
+          : [];
+        const topReq = !peerModalOpen ? pendingList[0] : null;
+        if (!topReq) return null;
+        const reqName = topReq.displayName || topReq.hostname || topReq.deviceId || "Device";
+        const peerCopy = dCopy.peers || {};
+        return (
+          <div
+            data-peer-lan-confirm-bar="true"
+            className="fixed top-[48px] left-1/2 z-[70] flex -translate-x-1/2 items-center gap-3 rounded-[3px] border border-[#e0ac42]/60 bg-popover px-4 py-2 text-popover-foreground shadow-[0_14px_34px_-12px_rgba(0,0,0,0.62)] dark:border-[#dfb053]/55"
+          >
+            <MonitorSmartphone size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="shrink-0 text-[#e0ac42] dark:text-[#dfb053]" />
+            <span className="whitespace-nowrap text-[13px] font-medium text-foreground">
+              {(peerCopy.incomingRequestText || "{name}").replace("{name}", reqName)}
+            </span>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                data-peer-lan-decline={topReq.requestId}
+                className="h-8 rounded-[2px] px-2.5 text-[13px]"
+                onClick={async () => {
+                  const res = await api?.invoke("approveLanPair", {
+                    requestId: topReq.requestId,
+                    approve: false,
+                    reject: true,
+                  });
+                  if (res?.ok) {
+                    pushToast((peerCopy.declinedToast || "Declined {name}").replace("{name}", reqName));
+                  }
+                  void refreshPeersState();
+                }}
+              >
+                {peerCopy.declineBtn || "Decline"}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                data-peer-lan-allow={topReq.requestId}
+                className="hg-accent-btn h-8 rounded-[2px] border border-foreground/15 px-3 text-[13px] font-semibold"
+                onClick={async () => {
+                  const res = await api?.invoke("approveLanPair", {
+                    requestId: topReq.requestId,
+                    approve: true,
+                  });
+                  if (res?.ok) {
+                    pushToast((peerCopy.pairedToast || "Paired {name}").replace("{name}", reqName));
+                  } else if (res?.error) {
+                    pushToast(res.error, true);
+                  }
+                  void refreshPeersState();
+                }}
+              >
+                {peerCopy.allowBtn || "Allow"}
+              </Button>
+            </div>
+          </div>
+        );
+      })()}
+
+      {peerModalOpen && (
+        <Suspense fallback={null}>
+          <PeerManagerModal
+            open={true}
+            onClose={handleClosePeerModal}
+            peersState={peersState}
+            dCopy={dCopy}
+            pushToast={pushToast}
+            onRefresh={refreshPeersState}
+            onLeaseDiscovery={async () => {
+              if (!api) return null;
+              const res = await api.invoke("leasePeerDiscovery", {});
+              if (res?.ok) {
+                setPeersState((prev) => ({
+                  ...prev,
+                  discovery: {
+                    ...(prev?.discovery || {}),
+                    ...res,
+                  },
+                }));
+              }
+              return res;
+            }}
+            onStopDiscovery={async () => {
+              if (!api) return null;
+              const res = await api.invoke("stopPeerDiscovery", {});
+              setPeersState((prev) => ({
+                ...prev,
+                discovery: {
+                  ...(prev?.discovery || {}),
+                  active: false,
+                  nearby: [],
+                },
+              }));
+              return res;
+            }}
+            onRequestLanPair={async (deviceId) => await api?.invoke("requestLanPair", { deviceId })}
+            onApproveLanPair={async (requestId, approve, reqName = "") => {
+              const peerCopy = dCopy.peers || {};
+              const res = await api?.invoke("approveLanPair", {
+                requestId,
+                approve: Boolean(approve),
+                ...(approve ? {} : { reject: true }),
+              });
+              if (res?.ok) {
+                pushToast(
+                  approve
+                    ? (peerCopy.pairedToast || "Paired {name}").replace("{name}", reqName || res?.peer?.alias || "")
+                    : (peerCopy.declinedToast || "Declined {name}").replace("{name}", reqName || "")
+                );
+              } else if (res?.error) {
+                pushToast(res.error, true);
+              }
+              await refreshPeersState();
+              return res;
+            }}
+            onCreateInvite={async (permission) => await api?.invoke("createPeerInvite", { permission })}
+            onJoinUri={async (uri) => {
+              const res = await api?.invoke("joinPeerUri", { uri });
+              await refreshPeersState();
+              return res;
+            }}
+            onUpdatePeer={async (deviceId, patch) => {
+              const res = await api?.invoke("updatePeer", { deviceId, ...(patch || {}) });
+              await refreshPeersState();
+              return res;
+            }}
+            onRemovePeer={async (deviceId) => {
+              const res = await api?.invoke("removePeer", { deviceId });
+              await refreshPeersState();
+              return res;
+            }}
+            onPingPeer={handlePingPeer}
+          />
+        </Suspense>
+      )}
+
+      {groupMeshModalOpen && (
+        <Suspense fallback={null}>
+          <GroupMeshModal
+            open={true}
+            initialTab={groupMeshTab}
+            onClose={() => setGroupMeshModalOpen(false)}
+            api={api}
+            rCopy={UI_COPY.workbench?.rooms || {}}
+            hasConnectorUrl={Boolean(state?.hasConnectorUrl)}
+            pushToast={pushToast}
+          />
+        </Suspense>
+      )}
+
+      {protocolJoinState?.parsed && (
+        <div
+          className="hg-modal-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !protocolJoinState.busy) {
+              setProtocolJoinState(null);
+            }
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={UI_COPY.protocolPair?.title || "设备互联配对"}
+            className="hg-modal-card w-full max-w-[440px] overflow-hidden rounded-[3px] border border-border bg-popover text-popover-foreground shadow-[0_18px_40px_-14px_rgba(0,0,0,0.62)]"
+          >
+            <span className="block h-[2px] w-full bg-[#e0ac42] dark:bg-[#dfb053]" />
+            <div className="hg-hatch flex items-center justify-between gap-3 border-b border-border px-5 py-3">
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="shrink-0 font-mono text-[13px] font-semibold text-muted-foreground">
+                  [ {UI_COPY.protocolPair?.tag || "PEER // JOIN"} ]
+                </span>
+                <span className="truncate text-[15px] font-semibold text-foreground">
+                  {UI_COPY.protocolPair?.title || "设备互联配对"}
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={protocolJoinState.busy}
+                aria-label={UI_COPY.protocolPair?.closeLabel || "关闭"}
+                className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[2px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
+                onClick={() => setProtocolJoinState(null)}
+              >
+                <X size={ICON_SIZE.md} strokeWidth={ICON_STROKE} className={ICON_CLS.md} />
+              </button>
+            </div>
+            <div className="flex flex-col gap-3.5 p-5">
+              <div className="flex items-start gap-2.5">
+                <span className="mt-0.5 inline-flex size-7 shrink-0 items-center justify-center rounded-[2px] bg-[#e0ac42]/15 text-[#c78b1b] dark:bg-[#dfb053]/15 dark:text-[#dfb053]">
+                  <Link2 size={ICON_SIZE.md} strokeWidth={ICON_STROKE} className={ICON_CLS.md} />
+                </span>
+                <p className="text-[14px] font-medium leading-relaxed text-foreground">
+                  {UI_COPY.protocolPair?.prompt || "检测到设备配对口令，是否立即关联该设备？"}
+                </p>
+              </div>
+              <div className="flex flex-col gap-1.5 rounded-[2px] border border-border bg-muted/35 px-3 py-2.5 text-[13px]">
+                {(protocolJoinState.parsed.name ||
+                  protocolJoinState.parsed.host ||
+                  protocolJoinState.parsed.origin) && (
+                  <div className="flex items-baseline justify-between gap-3">
+                    <span className="shrink-0 text-muted-foreground">
+                      {UI_COPY.protocolPair?.targetLabel || "目标节点"}
+                    </span>
+                    <span className="truncate font-mono font-medium text-foreground">
+                      {protocolJoinState.parsed.name ||
+                        protocolJoinState.parsed.host ||
+                        protocolJoinState.parsed.origin}
+                    </span>
+                  </div>
+                )}
+                {protocolJoinState.parsed.deviceId && (
+                  <div className="flex items-baseline justify-between gap-3">
+                    <span className="shrink-0 text-muted-foreground">
+                      {UI_COPY.protocolPair?.deviceLabel || "设备 ID"}
+                    </span>
+                    <span className="truncate font-mono font-medium text-foreground">
+                      {protocolJoinState.parsed.deviceId}
+                    </span>
+                  </div>
+                )}
+                {protocolJoinState.parsed.code && (
+                  <div className="flex items-baseline justify-between gap-3">
+                    <span className="shrink-0 text-muted-foreground">
+                      {UI_COPY.protocolPair?.codeLabel || "配对口令"}
+                    </span>
+                    <span className="truncate font-mono font-medium text-foreground">
+                      {protocolJoinState.parsed.code}
+                    </span>
+                  </div>
+                )}
+                <div className="flex items-baseline justify-between gap-3">
+                  <span className="shrink-0 text-muted-foreground">
+                    {UI_COPY.protocolPair?.uriLabel || "协议地址"}
+                  </span>
+                  <span className="truncate font-mono text-foreground">
+                    {protocolJoinState.parsed.protocolUri}
+                  </span>
+                </div>
+              </div>
+              {protocolJoinState.error && (
+                <p className="rounded-[2px] border-l-2 border-destructive bg-destructive/10 px-2.5 py-2 text-[13px] text-destructive">
+                  {protocolJoinState.error}
+                </p>
+              )}
+              <div className="flex items-center justify-end gap-2 pt-0.5">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={protocolJoinState.busy}
+                  onClick={() => setProtocolJoinState(null)}
+                >
+                  {UI_COPY.protocolPair?.cancelBtn || "取消"}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  className="hg-accent-btn border border-foreground/15 font-semibold"
+                  disabled={protocolJoinState.busy}
+                  onClick={async () => {
+                    const current = protocolJoinState;
+                    setProtocolJoinState((prev) =>
+                      prev ? { ...prev, busy: true, error: "" } : null
+                    );
+                    const result = await dispatchProtocolJoinRequest(current.parsed, {
+                      trigger: current.trigger,
+                      win: window,
+                      onConfirmJoin: (parsedItem) =>
+                        api.invoke("joinPeerUri", { uri: parsedItem.protocolUri }),
+                    });
+                    if (result?.ok) {
+                      if (current.clearOnConfirm && current.sourceElement) {
+                        try {
+                          current.sourceElement.value = "";
+                          current.sourceElement.dispatchEvent?.(
+                            new Event("input", { bubbles: true })
+                          );
+                        } catch {}
+                      }
+                      setProtocolJoinState(null);
+                      void refreshPeersState();
+                      const okMsg =
+                        result.pendingBackend && !result.handledByEvent
+                          ? UI_COPY.protocolPair?.pendingToast || "已检测到配对口令并派发关联事件"
+                          : UI_COPY.protocolPair?.successToast || "已发起设备关联请求";
+                      pushToast(okMsg);
+                    } else {
+                      const errMsg = String(
+                        result?.error || UI_COPY.protocolPair?.errorToast || "设备关联失败"
+                      );
+                      setProtocolJoinState((prev) =>
+                        prev ? { ...prev, busy: false, error: errMsg } : null
+                      );
+                      pushToast(errMsg, true);
+                    }
+                  }}
+                >
+                  {protocolJoinState.busy
+                    ? UI_COPY.protocolPair?.connectingBtn || "关联中..."
+                    : UI_COPY.protocolPair?.confirmBtn || "立即关联"}
+                </Button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {tsModalDownloading && (
         <div
@@ -7260,7 +8929,7 @@ export default function App() {
           </div>
         </div>
       )}
-      {remoteQrOpen && remoteChatUrl && (
+      {remoteQrOpen && activeRemoteEndpoint && (
         <div
           className="hg-modal-backdrop fixed inset-0 z-40 flex items-center justify-center bg-black/65 p-4"
           onClick={() => setRemoteQrOpen(false)}
@@ -7269,7 +8938,7 @@ export default function App() {
             role="dialog"
             aria-modal="true"
             aria-label={UI_COPY.remoteModal.title}
-            className="hg-modal-card w-full max-w-[560px] overflow-hidden rounded-[3px] border border-border bg-popover text-popover-foreground shadow-[0_18px_40px_-14px_rgba(0,0,0,0.62)]"
+            className="hg-modal-card w-full max-w-[600px] overflow-hidden rounded-[3px] border border-border bg-popover text-popover-foreground shadow-[0_18px_40px_-14px_rgba(0,0,0,0.62)]"
             onClick={(e) => e.stopPropagation()}
           >
               <span className="block h-[2px] w-full bg-[#e0ac42] dark:bg-[#dfb053]" />
@@ -7292,8 +8961,8 @@ export default function App() {
                 </button>
               </div>
 
-              <div className="flex items-center gap-5 p-5">
-                <div className="shrink-0 rounded-[3px] border border-border bg-white p-2 shadow-sm">
+              <div className="flex items-stretch gap-5 p-5">
+                <div className="flex shrink-0 items-center justify-center rounded-[3px] border border-border bg-white p-2 shadow-sm">
                   {remoteQrDataUri && (
                     <img
                       src={remoteQrDataUri}
@@ -7304,38 +8973,105 @@ export default function App() {
                   )}
                 </div>
 
-                <div className="flex min-w-0 flex-1 flex-col gap-3">
-                  <p className="text-[14px] leading-relaxed text-muted-foreground">
-                    {local ? UI_COPY.remoteModal.hintLocal : UI_COPY.remoteModal.hintTunnel}
-                  </p>
-                  <div className="rounded-[3px] border border-border bg-muted/45 px-3 py-2 font-mono text-[13px] break-all text-foreground select-text">
-                    {remoteChatUrlMasked || remoteChatUrl}
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                    <Button
-                      type="button"
-                      size="sm"
-                      className="hg-accent-btn flex-1 font-semibold"
-                      onClick={async () => {
-                        await api.invoke("copyText", { text: remoteChatUrl });
-                        setCopiedUiFlag(true);
-                        pushToast(UI_COPY.remoteModal.copiedLink);
-                        setTimeout(() => setCopiedUiFlag(false), 1600);
-                      }}
-                    >
-                      {copiedUiFlag ? UI_COPY.remoteModal.copiedLink : UI_COPY.remoteModal.copyLink}
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      onClick={() =>
-                        api.invoke("openExternalUrl", { url: remoteChatUrl })
-                      }
-                    >
-                      {UI_COPY.remoteModal.openBrowser}
-                    </Button>
-                  </div>
+                <div
+                  className="flex min-w-0 flex-1 flex-col justify-between gap-2.5"
+                  role="radiogroup"
+                  aria-label={UI_COPY.remoteModal.title}
+                >
+                  {remoteEndpoints.map((ep) => {
+                    const isSelected = activeRemoteEndpoint.key === ep.key;
+                    const isDisabled = !ep.available;
+                    const isCopied = copiedEndpointKey === ep.key;
+                    return (
+                      <div
+                        key={ep.key}
+                        role="radio"
+                        tabIndex={isDisabled ? -1 : 0}
+                        aria-checked={isSelected}
+                        aria-disabled={isDisabled}
+                        data-workbench-endpoint={ep.key}
+                        onClick={() => {
+                          if (!isDisabled) {
+                            setRemoteEndpointKey(ep.key);
+                          }
+                        }}
+                        onKeyDown={(e) => {
+                          if (!isDisabled && (e.key === "Enter" || e.key === " ")) {
+                            e.preventDefault();
+                            setRemoteEndpointKey(ep.key);
+                          }
+                        }}
+                        className={`flex min-h-[52px] flex-1 items-center gap-2.5 rounded-[3px] border px-2.5 transition-colors ${
+                          isSelected
+                            ? "border-[#e0ac42] bg-[#e0ac42]/10 dark:border-[#dfb053] dark:bg-[#dfb053]/12"
+                            : isDisabled
+                            ? "cursor-not-allowed border-border/60 bg-muted/20 opacity-60"
+                            : "cursor-pointer border-border bg-muted/35 hover:border-foreground/30 hover:bg-muted/60"
+                        }`}
+                      >
+                        <span
+                          className={`inline-flex h-[24px] min-w-[54px] shrink-0 items-center justify-center rounded-[2px] px-1.5 font-mono text-[13px] ${
+                            isSelected
+                              ? "bg-[#e0ac42] font-semibold text-[#16130d] dark:bg-[#dfb053] dark:text-[#16130d]"
+                              : "border border-border/70 bg-muted text-muted-foreground"
+                          }`}
+                        >
+                          {ep.label}
+                        </span>
+                        <span
+                          className={`min-w-0 flex-1 truncate font-mono text-[13px] ${
+                            isDisabled ? "text-muted-foreground" : "text-foreground"
+                          }`}
+                          title={isDisabled ? ep.disabledText : ep.maskedUrl}
+                        >
+                          {isDisabled ? ep.disabledText : ep.maskedUrl}
+                        </span>
+                        {!isDisabled && (
+                          <div className="flex shrink-0 items-center gap-1">
+                            <button
+                              type="button"
+                              data-workbench-copy={ep.key}
+                              title={isCopied ? UI_COPY.remoteModal.copiedLink : UI_COPY.remoteModal.copyLink}
+                              aria-label={isCopied ? UI_COPY.remoteModal.copiedLink : UI_COPY.remoteModal.copyLink}
+                              className={`inline-flex size-7 cursor-pointer items-center justify-center rounded-[2px] border transition-colors ${
+                                isCopied
+                                  ? "border-[#e0ac42] bg-[#e0ac42]/15 text-[#b58118] dark:border-[#dfb053] dark:bg-[#dfb053]/20 dark:text-[#dfb053]"
+                                  : "border-border/70 bg-background/80 text-muted-foreground hover:border-foreground/35 hover:bg-accent hover:text-foreground"
+                              }`}
+                              onClick={async (e) => {
+                                e.stopPropagation();
+                                await api.invoke("copyText", { text: ep.url });
+                                setCopiedEndpointKey(ep.key);
+                                pushToast(UI_COPY.remoteModal.copiedLink);
+                                setTimeout(() => {
+                                  setCopiedEndpointKey((prev) => (prev === ep.key ? "" : prev));
+                                }, 1600);
+                              }}
+                            >
+                              {isCopied ? (
+                                <Check size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className={ICON_CLS.sm} />
+                              ) : (
+                                <Copy size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className={ICON_CLS.sm} />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              data-workbench-open={ep.key}
+                              title={UI_COPY.remoteModal.openBrowser}
+                              aria-label={UI_COPY.remoteModal.openBrowser}
+                              className="inline-flex size-7 cursor-pointer items-center justify-center rounded-[2px] border border-border/70 bg-background/80 text-muted-foreground transition-colors hover:border-foreground/35 hover:bg-accent hover:text-foreground"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void api.invoke("openExternalUrl", { url: ep.url });
+                              }}
+                            >
+                              <ExternalLink size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className={ICON_CLS.sm} />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
           </div>
@@ -7393,7 +9129,7 @@ export default function App() {
               <div className="flex items-start gap-5 p-5">
                 <div className="flex w-[196px] shrink-0 flex-col items-center gap-2">
                   <div className="flex h-8 w-full items-center rounded-[2px] border border-border bg-muted/40 p-0.5">
-                    {(resolvedLang === "zh"
+                    {(resolvedLang === "zh" || resolvedLang === "zh-Hant"
                       ? [
                           { id: "wechat", label: dCopy.community.tabWechat },
                           { id: "qq", label: dCopy.community.tabQq },
@@ -7491,7 +9227,7 @@ export default function App() {
                   </div>
 
                   <div className="divide-y divide-border rounded-[3px] border border-border bg-muted/25 px-3 text-[13.5px]">
-                    {(resolvedLang === "zh"
+                    {(resolvedLang === "zh" || resolvedLang === "zh-Hant"
                       ? ["wechatGroup", "qq", "wechat", "x"]
                       : ["x", "wechatGroup", "wechat", "qq"]
                     ).map((rowKey) => {
