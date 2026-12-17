@@ -124,7 +124,7 @@ fi
 
 # 4. 语法检查与 OpenViking 二开冒烟校验
 echo "[sync] 运行核心文件语法检查..."
-for f in src/core/config.js src/server.js src/tools/openviking.js src/tools/registry.js src/core/ov-archiver.js; do
+for f in src/core/config.js src/server.js src/tools/openviking.js src/tools/batch.js src/tools/apply-patch.js src/tools/registry.js src/core/ov-archiver.js src/core/gemini-web-bridge.js bin/gemini-web-acp.mjs; do
   if [[ -f "$f" ]]; then
     node --check "$f"
   fi

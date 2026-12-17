@@ -17,12 +17,12 @@ const MAX_RETRY_BACKOFF_MS = 300_000;
 const SECRET_PATTERNS = [
   [/(bearer\s+)[A-Za-z0-9._\-]{8,}/gi, "$1***REDACTED***"],
   [/((?:api[_-]?key|secret[_-]?key|token|secret|password|authorization)\s*[:=]\s*["']?)[^\s"',;}{]{6,}/gi, "$1***REDACTED***"],
-  [/wc_(?:pat|agent)_[A-Za-z0-9_\-]{8,}/g, "wc_***REDACTED***"],
-  [/ov-local-[A-Za-z0-9_\-]{6,}/g, "ov-***REDACTED***"],
-  [/sk-[A-Za-z0-9_\-]{16,}/g, "sk-***REDACTED***"],
-  [/AIza[0-9A-Za-z_\-]{24,}/g, "AIza***REDACTED***"],
-  [/gh[pousr]_[A-Za-z0-9_]{20,}/g, "gh_***REDACTED***"],
-  [/xox[baprs]-[A-Za-z0-9\-]{16,}/g, "xox-***REDACTED***"],
+  [/(?<![A-Za-z0-9_-])wc_(?:pat|agent)_[A-Za-z0-9_\-]{8,}/g, "wc_***REDACTED***"],
+  [/(?<![A-Za-z0-9_-])ov-local-[A-Za-z0-9_\-]{6,}/g, "ov-***REDACTED***"],
+  [/(?<![A-Za-z0-9_-])sk-(?:proj-|ant-|live-|test-|svcacct-)?(?=[A-Za-z0-9_\-]*[0-9A-Z])[A-Za-z0-9_\-]{16,}/g, "sk-***REDACTED***"],
+  [/(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_\-]{24,}/g, "AIza***REDACTED***"],
+  [/(?<![A-Za-z0-9_-])gh[pousr]_[A-Za-z0-9_]{20,}/g, "gh_***REDACTED***"],
+  [/(?<![A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9\-]{16,}/g, "xox-***REDACTED***"],
 ];
 
 const READONLY_PREFIX_RE =
@@ -257,6 +257,7 @@ export function createOpenVikingArchiver({ config, dbPath = undefined, autoStart
   const createdDirs = new Set();
   let flushTimer = null;
   let debounceTimer = null;
+  let followupTimer = null;
   let flushing = false;
   let closed = false;
   let lastFlushAt = 0;
@@ -283,6 +284,45 @@ export function createOpenVikingArchiver({ config, dbPath = undefined, autoStart
       void flushPending();
     }, DEBOUNCE_FLUSH_MS);
     debounceTimer.unref?.();
+  }
+
+  function scheduleFollowupFlush(delayMs) {
+    if (closed || !autoStart || !db) return;
+    const clamped = Math.max(1_000, Math.min(Math.ceil(Number(delayMs) || 30_000), MAX_RETRY_BACKOFF_MS));
+    if (followupTimer) {
+      clearTimeout(followupTimer);
+      followupTimer = null;
+    }
+    followupTimer = setTimeout(() => {
+      followupTimer = null;
+      void flushPending();
+    }, clamped);
+    followupTimer.unref?.();
+  }
+
+  function scheduleNextPendingWork() {
+    if (closed || !autoStart || !db) return;
+    const now = Date.now();
+    let nextDueAt = Infinity;
+    try {
+      const retryRow = db
+        .prepare("SELECT MIN(next_retry_at) AS next_at FROM web_sessions WHERE dirty = 1 AND next_retry_at > ?")
+        .get(now);
+      if (retryRow?.next_at) {
+        nextDueAt = Math.min(nextDueAt, Number(retryRow.next_at));
+      }
+      const extractRow = db
+        .prepare(
+          "SELECT MIN(last_turn_at) AS oldest_at FROM web_sessions WHERE dirty = 0 AND last_synced_hash <> '' AND last_extracted_hash <> last_synced_hash"
+        )
+        .get();
+      if (extractRow?.oldest_at) {
+        nextDueAt = Math.min(nextDueAt, Number(extractRow.oldest_at) + AUTO_EXTRACT_IDLE_MS + 1_000);
+      }
+    } catch {}
+    if (Number.isFinite(nextDueAt)) {
+      scheduleFollowupFlush(nextDueAt - now);
+    }
   }
 
   function migrateSessionKey(oldKey, newKey, site, newSessionId, title, url, now) {
@@ -323,7 +363,7 @@ export function createOpenVikingArchiver({ config, dbPath = undefined, autoStart
   }
 
   function ingestWebTurns(payload) {
-    if (!db) {
+    if (!db || closed) {
       return { ok: false, error: "SQLite archiver unavailable" };
     }
     const now = Date.now();
@@ -345,21 +385,31 @@ export function createOpenVikingArchiver({ config, dbPath = undefined, autoStart
     }
 
     const existingSession = db.prepare("SELECT * FROM web_sessions WHERE session_key = ?").get(sessionKey);
+    let metaChanged = false;
     if (!existingSession) {
       db.prepare(
         "INSERT INTO web_sessions (session_key, site, session_id, title, url, first_seen_at, updated_at, last_turn_at, dirty) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)"
       ).run(sessionKey, site, sessionId, title, url, now, now, now);
-    } else if (title || url) {
-      db.prepare(
-        "UPDATE web_sessions SET title = CASE WHEN ? <> '' THEN ? ELSE title END, url = CASE WHEN ? <> '' THEN ? ELSE url END, updated_at = ? WHERE session_key = ?"
-      ).run(title, title, url, url, now, sessionKey);
+    } else {
+      const nextTitle = title || existingSession.title || "";
+      const nextUrl = url || existingSession.url || "";
+      if (nextTitle !== (existingSession.title || "") || nextUrl !== (existingSession.url || "")) {
+        metaChanged = true;
+        db.prepare("UPDATE web_sessions SET title = ?, url = ?, updated_at = ? WHERE session_key = ?").run(
+          nextTitle,
+          nextUrl,
+          now,
+          sessionKey
+        );
+      }
     }
 
     const existingTurns = db
-      .prepare("SELECT turn_key, turn_order, role, content_hash FROM web_turns WHERE session_key = ?")
+      .prepare("SELECT turn_key, turn_order, role, content, content_hash FROM web_turns WHERE session_key = ?")
       .all(sessionKey);
     const byTurnKey = new Map(existingTurns.map((r) => [r.turn_key, r]));
     const byRoleHash = new Map(existingTurns.map((r) => [`${r.role}:${r.content_hash}`, r]));
+    const byOrderRole = new Map(existingTurns.map((r) => [`${r.turn_order}:${r.role}`, r]));
 
     let inserted = 0;
     let updated = 0;
@@ -395,9 +445,15 @@ export function createOpenVikingArchiver({ config, dbPath = undefined, autoStart
           skipped += 1;
           continue;
         }
+        if (!explicitKey && existingByKey.content && existingByKey.content.startsWith(clippedText)) {
+          skipped += 1;
+          continue;
+        }
         upsertStmt.run(sessionKey, turnKey, turnOrder, role, clippedText, contentHash, now, now);
-        byTurnKey.set(turnKey, { turn_key: turnKey, turn_order: turnOrder, role, content_hash: contentHash });
-        byRoleHash.set(`${role}:${contentHash}`, { turn_key: turnKey, turn_order: turnOrder, role, content_hash: contentHash });
+        const recObj = { turn_key: turnKey, turn_order: turnOrder, role, content: clippedText, content_hash: contentHash };
+        byTurnKey.set(turnKey, recObj);
+        byRoleHash.set(`${role}:${contentHash}`, recObj);
+        byOrderRole.set(`${turnOrder}:${role}`, recObj);
         updated += 1;
         continue;
       }
@@ -407,9 +463,30 @@ export function createOpenVikingArchiver({ config, dbPath = undefined, autoStart
         continue;
       }
 
+      if (!explicitKey) {
+        const sameSlot = byOrderRole.get(`${turnOrder}:${role}`);
+        if (sameSlot && sameSlot.content) {
+          if (sameSlot.content.startsWith(clippedText)) {
+            skipped += 1;
+            continue;
+          }
+          if (clippedText.startsWith(sameSlot.content)) {
+            upsertStmt.run(sessionKey, sameSlot.turn_key, turnOrder, role, clippedText, contentHash, now, now);
+            const recObj = { turn_key: sameSlot.turn_key, turn_order: turnOrder, role, content: clippedText, content_hash: contentHash };
+            byTurnKey.set(sameSlot.turn_key, recObj);
+            byRoleHash.set(`${role}:${contentHash}`, recObj);
+            byOrderRole.set(`${turnOrder}:${role}`, recObj);
+            updated += 1;
+            continue;
+          }
+        }
+      }
+
       upsertStmt.run(sessionKey, turnKey, turnOrder, role, clippedText, contentHash, now, now);
-      byTurnKey.set(turnKey, { turn_key: turnKey, turn_order: turnOrder, role, content_hash: contentHash });
-      byRoleHash.set(`${role}:${contentHash}`, { turn_key: turnKey, turn_order: turnOrder, role, content_hash: contentHash });
+      const recObj = { turn_key: turnKey, turn_order: turnOrder, role, content: clippedText, content_hash: contentHash };
+      byTurnKey.set(turnKey, recObj);
+      byRoleHash.set(`${role}:${contentHash}`, recObj);
+      byOrderRole.set(`${turnOrder}:${role}`, recObj);
       inserted += 1;
     }
 
@@ -417,6 +494,12 @@ export function createOpenVikingArchiver({ config, dbPath = undefined, autoStart
       db.prepare(
         "UPDATE web_sessions SET dirty = 1, last_turn_at = ?, updated_at = ?, next_retry_at = 0 WHERE session_key = ?"
       ).run(now, now, sessionKey);
+      scheduleDebouncedFlush();
+    } else if (metaChanged) {
+      db.prepare("UPDATE web_sessions SET dirty = 1, updated_at = ?, next_retry_at = 0 WHERE session_key = ?").run(
+        now,
+        sessionKey
+      );
       scheduleDebouncedFlush();
     }
 
@@ -430,7 +513,7 @@ export function createOpenVikingArchiver({ config, dbPath = undefined, autoStart
       updated,
       skipped,
       totalTurns,
-      queued: inserted > 0 || updated > 0 || !existingSession,
+      queued: inserted > 0 || updated > 0 || metaChanged || !existingSession,
     };
   }
 
@@ -545,7 +628,13 @@ export function createOpenVikingArchiver({ config, dbPath = undefined, autoStart
   }
 
   function buildExtractionMessages(session, turns) {
-    const header = `AI Studio 会话记忆提炼（标题：${session.title || session.session_id}，会话ID：${session.session_id}）`;
+    const siteLabel =
+      session.site === "aistudio"
+        ? "AI Studio"
+        : session.site === "gemini"
+          ? "Gemini Web"
+          : String(session.site || "Web").toUpperCase();
+    const header = `${siteLabel} 会话记忆提炼（标题：${session.title || session.session_id}，会话ID：${session.session_id}）`;
     const selected = turns.slice(-16);
     const lines = [header, ""];
     let budget = 8000;
@@ -561,7 +650,7 @@ export function createOpenVikingArchiver({ config, dbPath = undefined, autoStart
   }
 
   async function extractSessionNow({ site = "aistudio", sessionId, force = true } = {}) {
-    if (!db) return { ok: false, error: "SQLite archiver unavailable" };
+    if (!db || closed) return { ok: false, error: "SQLite archiver unavailable" };
     if (config.state.openVikingEnabled === false) return { ok: false, error: "OpenViking is disabled" };
     const sessionKey = `${safeSlug(site, "aistudio").toLowerCase()}:${safeSlug(sessionId, "session")}`;
     const session = db.prepare("SELECT * FROM web_sessions WHERE session_key = ?").get(sessionKey);
@@ -620,6 +709,7 @@ export function createOpenVikingArchiver({ config, dbPath = undefined, autoStart
       const health = await checkOpenVikingHealth(config);
       if (!health.ok) {
         lastFlushError = health.error || "OpenViking unreachable";
+        scheduleFollowupFlush(30_000);
         return { ok: false, error: lastFlushError };
       }
 
@@ -753,12 +843,10 @@ export function createOpenVikingArchiver({ config, dbPath = undefined, autoStart
             .all(session.session_key);
           const decision = shouldAutoExtractSession(session, turns, session.last_synced_hash, Date.now());
           if (!decision.eligible) {
-            if (decision.reason === "recently_remembered_by_agent") {
-              db.prepare("UPDATE web_sessions SET last_extracted_hash = ? WHERE session_key = ?").run(
-                session.last_synced_hash,
-                session.session_key
-              );
-            }
+            db.prepare("UPDATE web_sessions SET last_extracted_hash = ? WHERE session_key = ?").run(
+              session.last_synced_hash,
+              session.session_key
+            );
             continue;
           }
           const messages = buildExtractionMessages(session, turns);
@@ -777,13 +865,14 @@ export function createOpenVikingArchiver({ config, dbPath = undefined, autoStart
       return { ok: true, syncedSessions, syncedToolDays, extractedSessions };
     } finally {
       flushing = false;
+      scheduleNextPendingWork();
     }
   }
 
   async function getStatus({ checkHealth = false } = {}) {
     const space = resolveOpenVikingSpace(config.state);
     const health = checkHealth ? await checkOpenVikingHealth(config) : null;
-    if (!db) {
+    if (!db || closed) {
       return { ok: false, available: false, space, ...(health ? { openVikingHealth: health } : {}) };
     }
     const sessionStats = db
@@ -835,8 +924,10 @@ export function createOpenVikingArchiver({ config, dbPath = undefined, autoStart
     closed = true;
     if (flushTimer) clearInterval(flushTimer);
     if (debounceTimer) clearTimeout(debounceTimer);
+    if (followupTimer) clearTimeout(followupTimer);
     flushTimer = null;
     debounceTimer = null;
+    followupTimer = null;
     try {
       db?.close();
     } catch {}

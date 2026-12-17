@@ -317,7 +317,7 @@ export function createFilesystemTools({ config, auth }) {
     {
       name: "read_file",
       title: "Read file",
-      description: "Read file by 1-based startLine/endLine (or offset/limit) or raw byteOffset/maxBytes.",
+      description: "Read file by 1-based startLine/endLine (or offset/limit) or raw byteOffset/maxBytes. Use batch_tools to read multiple files/slices in 1 turn.",
       inputSchema: {
         type: "object",
         properties: {

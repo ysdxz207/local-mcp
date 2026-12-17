@@ -288,6 +288,26 @@ function findSequence(haystack, needle, startAt, { fuzzy = false, preferEnd = fa
   return -1;
 }
 
+function formatMismatchHint(lines, hunk, searchStart) {
+  if (!Array.isArray(lines) || lines.length === 0) return "";
+  const candidates = (hunk.oldLines || [])
+    .map((ln) => String(ln || "").trim())
+    .filter((ln) => ln.length >= 6)
+    .sort((a, b) => b.length - a.length);
+  let anchor = -1;
+  for (const cand of candidates.slice(0, 4)) {
+    anchor = findSequence(lines, [cand], searchStart, { fuzzy: true });
+    if (anchor !== -1) break;
+  }
+  if (anchor === -1) {
+    anchor = Math.max(0, Math.min(searchStart, lines.length - 1));
+  }
+  const from = Math.max(0, anchor - 3);
+  const to = Math.min(lines.length, anchor + 7);
+  const snippet = lines.slice(from, to).map((ln, i) => `${from + i + 1}: ${ln}`).join("\n");
+  return `\nNearby actual lines (${from + 1}-${to}):\n${snippet}`;
+}
+
 function applyHunksToLines(originalLines, hunks, displayPath) {
   let lines = [...originalLines];
   let cursor = 0;
@@ -317,8 +337,9 @@ function applyHunksToLines(originalLines, hunks, displayPath) {
     }
     if (matchIdx === -1) {
       const preview = hunk.oldLines.slice(0, 3).join(" | ");
+      const hint = formatMismatchHint(lines, hunk, searchStart);
       throw new Error(
-        `Failed to match hunk #${idx + 1} in "${displayPath}". Expected context starting with: ${preview}`
+        `Failed to match hunk #${idx + 1} in "${displayPath}". Expected context starting with: ${preview}${hint}`
       );
     }
 

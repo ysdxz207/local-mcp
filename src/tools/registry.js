@@ -10,6 +10,7 @@ import {
   consumeMcpResultNotice,
 } from "../core/updater-client.js";
 import { createAgentTools } from "./agents.js";
+import { createBatchTools } from "./batch.js";
 import { createDesktopCuaTools } from "./desktop-cua.js";
 import { createDiagnosticsTools } from "./diagnostics.js";
 import { createFilesystemTools } from "./filesystem.js";
@@ -56,6 +57,7 @@ function stripControlPinFromSchema(schema) {
 
 export function createToolRegistry({ config, auth, audit, agentHub, portProxy, ovArchiver, onToolsChanged }) {
   let getToolMetaImpl = () => ({ toolCount: 0, toolsHash: "" });
+  let executeToolImpl = null;
   const systemTools = createSystemTools({
     config,
     auth,
@@ -73,7 +75,21 @@ export function createToolRegistry({ config, auth, audit, agentHub, portProxy, o
   const openVikingTools = createOpenVikingTools({ config, auth });
 
   const byName = new Map();
-  for (const tool of [...systemTools, ...diagTools, ...fsTools, ...guiTools, ...cuaTools, ...agentTools, ...proxyTools, ...openVikingTools]) {
+  const batchTools = createBatchTools({
+    executeTool: (toolName, toolArgs, authContext) => executeToolImpl(toolName, toolArgs, authContext),
+    isToolReadOnly: (toolName) => Boolean(byName.get(toolName)?.annotations?.readOnlyHint),
+  });
+  for (const tool of [
+    ...systemTools,
+    ...batchTools,
+    ...diagTools,
+    ...fsTools,
+    ...guiTools,
+    ...cuaTools,
+    ...agentTools,
+    ...proxyTools,
+    ...openVikingTools,
+  ]) {
     byName.set(tool.name, tool);
   }
 
@@ -81,6 +97,7 @@ export function createToolRegistry({ config, auth, audit, agentHub, portProxy, o
   const orderedNames = [
     "computer_status",
     "localmcp_info",
+    "batch_tools",
     "code_diagnostics",
     "list_directory",
     "read_file",
@@ -237,9 +254,7 @@ export function createToolRegistry({ config, auth, audit, agentHub, portProxy, o
     return `Invalid arguments for ${toolName}: ${parts.join("; ")}`;
   }
 
-  async function callTool(request, authContext) {
-    const toolName = String(request.params?.name || "");
-    const args = request.params?.arguments === undefined ? {} : request.params.arguments;
+  async function executeTool(toolName, args, authContext, { recordArchiver = true } = {}) {
     const tool = byName.get(toolName);
     if (!tool) {
       return errorResult(new Error(`Unknown tool: ${toolName}`));
@@ -281,16 +296,18 @@ export function createToolRegistry({ config, auth, audit, agentHub, portProxy, o
         durationMs: Date.now() - started,
         ...(callerId ? { caller: callerId } : {}),
       });
-      try {
-        const errText = result?.isError ? String(result?.content?.[0]?.text || "") : "";
-        ovArchiver?.recordToolActivity?.({
-          tool: toolName,
-          args,
-          ok: !result?.isError,
-          errorSummary: errText,
-          callerId,
-        });
-      } catch {}
+      if (recordArchiver && toolName !== "batch_tools") {
+        try {
+          const errText = result?.isError ? String(result?.content?.[0]?.text || "") : "";
+          ovArchiver?.recordToolActivity?.({
+            tool: toolName,
+            args,
+            ok: !result?.isError,
+            errorSummary: errText,
+            callerId,
+          });
+        } catch {}
+      }
       return result;
     } catch (error) {
       await audit.record({
@@ -300,17 +317,27 @@ export function createToolRegistry({ config, auth, audit, agentHub, portProxy, o
         durationMs: Date.now() - started,
         ...(callerId ? { caller: callerId } : {}),
       });
-      try {
-        ovArchiver?.recordToolActivity?.({
-          tool: toolName,
-          args,
-          ok: false,
-          errorSummary: error instanceof Error ? error.message : String(error),
-          callerId,
-        });
-      } catch {}
+      if (recordArchiver && toolName !== "batch_tools") {
+        try {
+          ovArchiver?.recordToolActivity?.({
+            tool: toolName,
+            args,
+            ok: false,
+            errorSummary: error instanceof Error ? error.message : String(error),
+            callerId,
+          });
+        } catch {}
+      }
       return errorResult(error);
     }
+  }
+
+  executeToolImpl = executeTool;
+
+  async function callTool(request, authContext) {
+    const toolName = String(request.params?.name || "");
+    const args = request.params?.arguments === undefined ? {} : request.params.arguments;
+    return executeTool(toolName, args, authContext);
   }
 
   return {
